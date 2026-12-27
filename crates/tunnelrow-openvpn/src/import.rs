@@ -64,18 +64,12 @@ const NOTHING: &[&str] = &[
     "route-delay",
     "route-method",
     "server-poll-timeout",
-    "setenv",
     "setenv-safe",
     "sndbuf",
     "socket-flags",
-    "tls-cipher",
-    "tls-ciphersuites",
     "tls-client",
     "tls-exit",
-    "tls-groups",
     "tls-timeout",
-    "tls-version-max",
-    "tls-version-min",
     "topology",
     "tran-window",
     "tun-mtu-extra",
@@ -149,6 +143,12 @@ const OPTIONS: &[&str] = &[
 ];
 
 const IMPOSSIBLE: &[&str] = &[
+    "capath",
+    "ns-cert-type",
+    "remote-cert-ku",
+    "tls-remote",
+    "verify-hash",
+    "x509-username-field",
     "cryptoapicert",
     "fragment",
     "http-proxy",
@@ -162,6 +162,7 @@ const IMPOSSIBLE: &[&str] = &[
 ];
 
 #[derive(Default)]
+#[expect(clippy::struct_excessive_bools, reason = "each is one line of a file")]
 struct Read {
     remotes: Vec<(String, Option<String>, Option<String>, usize)>,
     port: Option<String>,
@@ -179,6 +180,7 @@ struct Read {
     framing: Option<Framing>,
     options: Vec<String>,
     own_routes: bool,
+    newest_only: bool,
     ignored: Vec<String>,
     left_out: Vec<LeftOut>,
 }
@@ -232,7 +234,15 @@ fn block(name: &str) -> Option<&'static str> {
     .find(|known| *known == name)
 }
 
-pub fn read(name: Name, group: Option<Name>, bytes: &[u8]) -> Result<Imported, ImportError> {
+/// Gives a file that is next to the one that is read, by its bare name.
+pub type Beside<'a> = &'a dyn Fn(&str) -> Option<Zeroizing<Vec<u8>>>;
+
+pub fn read(
+    name: Name,
+    group: Option<Name>,
+    bytes: &[u8],
+    beside: Beside<'_>,
+) -> Result<Imported, ImportError> {
     let whole = |problem| ImportError {
         line: None,
         problem,
@@ -277,7 +287,7 @@ pub fn read(name: Name, group: Option<Name>, bytes: &[u8]) -> Result<Imported, I
         let words = words(line)
             .ok_or_else(|| here(Problem::Unsupported("a quote without an end".to_owned())))?;
         if let Some((setting, values)) = words.split_first() {
-            read.take(setting.trim_start_matches("--"), values, number)
+            read.take(setting.trim_start_matches("--"), values, number, beside)
                 .map_err(here)?;
         }
     }
@@ -295,7 +305,13 @@ impl Read {
     }
 
     #[expect(clippy::too_many_lines, reason = "one line for each setting")]
-    fn take(&mut self, key: &str, values: &[String], line: usize) -> Result<(), Problem> {
+    fn take(
+        &mut self,
+        key: &str,
+        values: &[String],
+        line: usize,
+        beside: Beside<'_>,
+    ) -> Result<(), Problem> {
         let value = |at: usize| values.get(at).map_or("", String::as_str);
         match key {
             "remote" => self.remotes.push((
@@ -312,12 +328,23 @@ impl Read {
             "dev-type" if value(0) != "tun" => {
                 return Err(Problem::Unsupported("dev-type tap".to_owned()));
             }
-            "ca" | "cert" | "key" | "extra-certs" | "tls-auth" | "tls-crypt" | "tls-crypt-v2" => {
+            "ca" | "cert" | "key" | "extra-certs" | "tls-auth" | "tls-crypt" | "tls-crypt-v2"
+            | "crl-verify" => {
                 if key == "tls-auth" && !value(1).is_empty() {
                     self.direction = Some(direction(value(1))?);
                 }
+                let known = block(key).unwrap_or("a key");
                 if value(0) != "[inline]" {
-                    return Err(Problem::OtherFile(block(key).unwrap_or("a key")));
+                    // Only from the same place, whatever the path says, and only what is a key or a certificate.
+                    let bare = value(0).rsplit(['/', '\\']).next().unwrap_or_default();
+                    let content = beside(bare).ok_or(Problem::OtherFile(known))?;
+                    let content =
+                        std::str::from_utf8(&content).map_err(|_| Problem::OtherFile(known))?;
+                    if !content.contains("-----BEGIN ") {
+                        return Err(Problem::OtherFile(known));
+                    }
+                    self.blocks
+                        .insert(known, Zeroizing::new(content.to_owned()));
                 }
             }
             "key-direction" => self.direction = Some(direction(value(0))?),
@@ -375,6 +402,16 @@ impl Read {
                 prints.push_str(value(0));
                 prints.push('\n');
             }
+            "ns-cert-type" if value(0) == "server" => self.server_only = true,
+            "tls-version-min" => match value(0) {
+                "1.0" | "1.1" | "1.2" => {}
+                "1.3" => self.newest_only = true,
+                other => return Err(bad("tls-version-min", shown(other))),
+            },
+            "tls-cert-profile" if value(0) == "suiteb" => {
+                return Err(Problem::Unsupported("tls-cert-profile suiteb".to_owned()));
+            }
+            "tls-cert-profile" => {}
             "comp-lzo" => self.framing = Some(Framing::Lzo),
             "compress" => {
                 self.framing = Some(match value(0) {
@@ -491,9 +528,7 @@ impl Read {
             .map(|text| Fingerprint::try_from(text.to_owned()))
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| whole(bad("peer-fingerprint", error)))?;
-        if take("crl-verify").is_some() {
-            self.leave(0, "crl-verify", &[], Why::Unknown);
-        }
+        let revoked = take("crl-verify").map(|list| list.to_string());
         let user = texts
             .remove(&Purpose::User)
             .map(|user| user.text().to_owned());
@@ -502,6 +537,8 @@ impl Read {
             protocol,
             authorities,
             fingerprints,
+            revoked,
+            newest_only: self.newest_only,
             certificate,
             ciphers: self.allowed().map_err(whole)?,
             server_name: self.server_name,

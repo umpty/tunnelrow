@@ -129,6 +129,22 @@ impl Wrap {
         })
     }
 
+    /// The same wrap from the side of the server.
+    #[cfg(any(test, feature = "lab"))]
+    pub(crate) fn turn(&mut self) {
+        self.how = match std::mem::replace(&mut self.how, How::Plain) {
+            How::Plain => How::Plain,
+            How::Signed { out, back } => How::Signed {
+                out: back,
+                back: out,
+            },
+            How::Encrypted { out, back } => How::Encrypted {
+                out: back,
+                back: out,
+            },
+        };
+    }
+
     pub(crate) fn sealed(&self) -> Option<&[u8]> {
         self.sealed.as_deref()
     }
@@ -203,19 +219,8 @@ mod tests {
         format!("-----BEGIN OpenVPN Static key V1-----\n{lines}-----END OpenVPN Static key V1-----")
     }
 
-    /// The same wrap from the side of the server.
     fn turned(mut wrap: Wrap) -> Wrap {
-        wrap.how = match wrap.how {
-            How::Plain => How::Plain,
-            How::Signed { out, back } => How::Signed {
-                out: back,
-                back: out,
-            },
-            How::Encrypted { out, back } => How::Encrypted {
-                out: back,
-                back: out,
-            },
-        };
+        wrap.turn();
         wrap
     }
 

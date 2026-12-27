@@ -1,6 +1,7 @@
 //! The packets themselves: numbered, encrypted, and with a mark that they are not compressed.
 
 use crate::keys::{self, Block};
+use crate::lzo;
 use crate::wrap::{Window, signer};
 use aes::cipher::block_padding::Pkcs7;
 use aes::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
@@ -16,6 +17,8 @@ const TAG: usize = 16;
 pub(crate) const OVERHEAD: u16 = 4 + 1 + 4 + 16 + 16;
 const NOT_COMPRESSED: u8 = 0xfa;
 const NOT_COMPRESSED_SWAPPED: u8 = 0xfb;
+const LZO: u8 = 0x66;
+const LZ4_SWAPPED: u8 = 0x69;
 const SECOND_MARK: u8 = 0x50;
 /// From here on new keys are needed: a number is never used twice.
 const MOST_PACKETS: u32 = 0xf000_0000;
@@ -267,17 +270,34 @@ pub(crate) fn frame(framing: Option<Framing>, packet: &[u8]) -> Vec<u8> {
     }
 }
 
-/// Takes that mark away. `None` for a packet that is compressed.
+/// The largest packet that comes out of a compressed one.
+const LARGEST: usize = 1 << 16;
+
+fn lz4(data: &[u8]) -> Option<Vec<u8>> {
+    let packet = lz4_flex::block::decompress(data, LARGEST).ok()?;
+    (!packet.is_empty()).then_some(packet)
+}
+
+/// Takes that mark away, and opens what an old server compressed although nobody asked for it.
 pub(crate) fn unframe(framing: Option<Framing>, mut data: Vec<u8>) -> Option<Vec<u8>> {
     let first = *data.first()?;
     match framing {
         None => Some(data),
         Some(Framing::Stub2) if first != SECOND_MARK => Some(data),
-        Some(Framing::Stub2) => (data.get(1) == Some(&0)).then(|| data.split_off(2)),
+        Some(Framing::Stub2) => match *data.get(1)? {
+            0 => Some(data.split_off(2)),
+            1 => lz4(&data[2..]),
+            _ => None,
+        },
+        Some(Framing::Lzo | Framing::Stub) if first == LZO => lzo::open(&data[1..], LARGEST),
         Some(Framing::Lzo | Framing::Stub) if first == NOT_COMPRESSED => Some(data.split_off(1)),
         Some(Framing::Lzo | Framing::Stub) if first == NOT_COMPRESSED_SWAPPED => {
             data[0] = data.pop().filter(|_| !data.is_empty())?;
             Some(data)
+        }
+        Some(Framing::Lzo | Framing::Stub) if first == LZ4_SWAPPED => {
+            data[0] = data.pop().filter(|_| !data.is_empty())?;
+            lz4(&data)
         }
         Some(_) => None,
     }
@@ -348,9 +368,9 @@ mod tests {
                 assert_eq!(unframe(framing, frame(framing, packet)).unwrap(), packet);
             }
         }
-        for bad in [&[0x66, 1, 2][..], &[0x69, 1], &[0xfb], &[]] {
+        for bad in [&[0x66, 1, 2][..], &[0x69, 1], &[0x70, 1], &[0xfb], &[]] {
             assert!(unframe(Some(Framing::Stub), bad.to_vec()).is_none());
         }
-        assert!(unframe(Some(Framing::Stub2), vec![0x50, 1, 2]).is_none());
+        assert!(unframe(Some(Framing::Stub2), vec![0x50, 2, 2]).is_none());
     }
 }

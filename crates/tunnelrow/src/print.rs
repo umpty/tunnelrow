@@ -291,7 +291,7 @@ impl Printer {
                 let what = if left.script {
                     "a script, never run"
                 } else if left.unknown {
-                    "not known here"
+                    "it has no effect here"
                 } else {
                     "arranged by tunnelrow itself"
                 };

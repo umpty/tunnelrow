@@ -204,6 +204,69 @@ is "the last sees the one before it" 1 "$(grep -c 'Peer Connection Initiated wit
 is "a large file comes through" 5000000 "$(home curl --silent --max-time 30 --output /dev/null --write-out '%{size_download}' http://198.51.100.7/5000000)"
 tr off --all
 
+echo "== keys with a passphrase, in files of their own"
+server 8 --tls-auth shared.key --push "route 198.51.100.0 255.255.255.0"
+mkdir apart
+cp ca.crt client.crt shared.key apart/
+openssl rsa -in client.key -aes256 -passout pass:open -traditional -out apart/old.key 2> /dev/null
+openssl pkcs8 -topk8 -in client.key -passout pass:open -out apart/new.key
+for form in old new; do
+  printf 'client\ndev tun\nremote 192.0.2.1 1202\nca ca.crt\ncert /somewhere/else/client.crt\nkey %s.key\ntls-auth shared.key\nauth-user-pass ../../../etc/passwd\n' "$form" |
+    { [ "$form" = old ] && cat || grep -v auth-user-pass; } | grep -v auth-user-pass > "apart/$form-key.ovpn"
+done
+tr import apart > import8.log 2>&1 || true
+asked() { tr --json status | jq -c ".lines[] | select(.name == \"$1\").asked.question"; }
+for form in old new; do
+  tr on "$form-key" < /dev/null > /dev/null 2>&1 || true
+  is "asks for the passphrase of the $form form" '{"text":{"purpose":"passphrase","user":null}}' "$(asked "$form-key")"
+  printf 'wrong\n' | tr answer "$form-key" > /dev/null 2>&1 || true
+  is "a wrong one is asked again" '{"text":{"purpose":"passphrase","user":null}}' "$(asked "$form-key")"
+  printf 'open\n' | tr answer "$form-key" > /dev/null 2>&1 || true
+  reaches "the right one connects" 8
+  tr off --all
+done
+
+number=10
+for old in ${OLD:-}; do
+  echo "== $(chroot "$old" openvpn --version | head -1 | cut -d' ' -f1-2)"
+  mkdir -p "$old/keys"
+  cp ca.crt server.example.crt server.example.key shared.key "$old/keys/"
+  far chroot "$old" sh -c "cd /keys && exec openvpn --dev tun$number --dev-node /dev/net/tun --port $((1194 + number)) --server 10.8.$number.0 255.255.255.0 \
+    --topology net30 --ca ca.crt --cert server.example.crt --key server.example.key --dh none --keepalive 2 8 --verb 3 \
+    --tls-auth shared.key 0 --cipher AES-256-CBC --auth SHA512 --comp-lzo adaptive --push 'route 198.51.100.0 255.255.255.0'" > "server$number.log" 2>&1 &
+  servers[number]=$!
+  sleep 2
+  file "$number" client 'key-direction 1' "$(block tls-auth shared.key)" 'cipher AES-256-CBC' 'auth SHA512' 'comp-lzo'
+  try "$number" || true
+  is "it works with what it wants" 10.8.$number.6 "$(get 198.51.100.7)"
+  is "a large file comes through" 5000000 "$(home curl --silent --max-time 30 --output /dev/null --write-out '%{size_download}' http://198.51.100.7/5000000)"
+  tr off --all
+  file "$((number + 20))" client 'key-direction 1' "$(block tls-auth shared.key)" 'data-ciphers AES-256-CBC' 'auth SHA512' 'comp-lzo'
+  sed -i "s/$((1194 + number + 20))/$((1194 + number))/" "vpn$((number + 20)).ovpn"
+  try "$((number + 20))" || true
+  is "also with nothing but CBC" 10.8.$number.6 "$(get 198.51.100.7)"
+  tr off --all
+  number=$((number + 1))
+done
+
+echo "== a server whose certificate was revoked"
+mkdir -p list
+: > list/index.txt
+printf '[ca]\ndefault_ca=d\n[d]\ndatabase=list/index.txt\ndefault_md=sha256\ndefault_crl_days=30\ncrlnumber=list/number\n' > list/config
+echo 01 > list/number
+openssl ca -config list/config -keyfile ca.key -cert ca.crt -gencrl -out list/none.pem 2> /dev/null
+openssl ca -config list/config -keyfile ca.key -cert ca.crt -revoke server.example.crt 2> /dev/null
+openssl ca -config list/config -keyfile ca.key -cert ca.crt -gencrl -out list/revoked.pem 2> /dev/null
+file 40 client "$(block tls-auth shared.key)" "$(block crl-verify list/none.pem)"
+file 41 client "$(block tls-auth shared.key)" "$(block crl-verify list/revoked.pem)"
+sed -i 's/remote 192.0.2.1 .*/remote 192.0.2.1 1202/' vpn40.ovpn vpn41.ovpn
+try 40 || true
+reaches "one that is not in the list is taken" 8
+tr off --all
+try 41 || true
+is "one that is in the list is not" "the certificate of the server was revoked" "$(tr --json status | jq -r '.lines[] | select(.name == "vpn41").problem')"
+tr off --all
+
 echo "== the wrong server"
 issue client-as-server rsa:2048 clientAuth > /dev/null
 far openvpn --dev tun5 --port 1199 --server 10.8.5.0 255.255.255.0 --topology subnet --ca ca.crt --cert client-as-server.crt \

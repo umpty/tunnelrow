@@ -42,6 +42,23 @@ struct Server {
     awake: bool,
 }
 
+/// The answer to a ping of IPv4.
+fn echo(bytes: &[u8]) -> Option<Vec<u8>> {
+    let start = usize::from(bytes.first()? & 15) * 4;
+    if bytes[0] >> 4 != 4 || bytes[9] != packet::ICMP || *bytes.get(start)? != 8 {
+        return None;
+    }
+    let mut answer = bytes.to_vec();
+    answer[12..20].rotate_left(4);
+    answer[start] = 0;
+    // The first byte of the sum was 8 more, so the check of all has to be that much less.
+    let sum = u16::from_be_bytes([bytes[start + 2], bytes[start + 3]]);
+    let (sum, over) = sum.overflowing_add(0x0800);
+    let sum = sum + u16::from(over);
+    answer[start + 2..start + 4].copy_from_slice(&sum.to_be_bytes());
+    Some(answer)
+}
+
 /// What a server is made of.
 pub struct Setup<'a> {
     pub seed: u8,
@@ -296,7 +313,7 @@ impl World {
     fn serve(&mut self, bytes: &[u8]) -> Option<Vec<u8>> {
         let parsed = packet::parse(bytes)?;
         let Kind::Ports(from, to) = packet::kind(bytes, &parsed)? else {
-            return None;
+            return echo(bytes);
         };
         let data = packet::datagram_data(bytes, &parsed)?;
         let (near, far) = (

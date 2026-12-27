@@ -249,6 +249,7 @@ pub struct ServerName {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[expect(clippy::struct_excessive_bools, reason = "each is one line of a file")]
 pub struct OpenVpn {
     /// Servers that lead to the same VPN, in the order in which they are tried.
     pub remotes: Vec<Endpoint>,
@@ -258,6 +259,12 @@ pub struct OpenVpn {
     /// Fingerprints of the server instead of somebody who vouches for it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fingerprints: Vec<Fingerprint>,
+    /// Certificates that do not count any more, as PEM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked: Option<String>,
+    /// Nothing older than TLS 1.3.
+    #[serde(default)]
+    pub newest_only: bool,
     /// The certificate of this client, as PEM.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certificate: Option<String>,

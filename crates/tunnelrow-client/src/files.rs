@@ -1,14 +1,17 @@
 //! Finding the files of a service: one file, a folder, a zip, or standard input.
 
 use anyhow::{Context, bail};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Cursor, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tunnelrow_core::import::LARGEST_FILE;
 use tunnelrow_core::profile::MOST_VPNS;
 use tunnelrow_core::text::shown;
 use zeroize::Zeroizing;
 
+/// Keys, certificates and lists of revoked ones in an archive.
+const LARGEST_KEY: usize = 1 << 16;
 const LARGEST_ZIP: usize = 64 << 20;
 const MOST_ENTRIES: usize = 10_000;
 
@@ -24,6 +27,8 @@ pub struct Found {
     pub name: String,
     pub form: Form,
     pub bytes: Zeroizing<Vec<u8>>,
+    /// The directory of the archive that it is in.
+    pub place: String,
 }
 
 /// Files, and the names of those that are of another kind.
@@ -31,6 +36,50 @@ pub struct Found {
 pub struct Files {
     pub found: Vec<Found>,
     pub others: Vec<String>,
+    beside: Beside,
+}
+
+/// Where keys and certificates are that a file names but does not hold.
+#[derive(Default)]
+enum Beside {
+    #[default]
+    Nowhere,
+    Folder(PathBuf),
+    /// Those of an archive, by their whole name.
+    Archive(BTreeMap<String, Zeroizing<Vec<u8>>>),
+}
+
+impl Files {
+    /// A key or certificate next to one of the files. Never anything else, and never from another place.
+    pub fn beside(&self, found: &Found, name: &str) -> Option<Zeroizing<Vec<u8>>> {
+        if !is_key(name) || name.contains(['/', '\\']) {
+            return None;
+        }
+        match &self.beside {
+            Beside::Nowhere => None,
+            Beside::Folder(folder) => {
+                let path = folder.join(name);
+                let kind = fs::symlink_metadata(&path).ok()?;
+                if !kind.is_file() {
+                    return None;
+                }
+                limited(fs::File::open(path).ok()?, LARGEST_FILE, name).ok()
+            }
+            Beside::Archive(files) => files.get(&format!("{}{name}", found.place)).cloned(),
+        }
+    }
+}
+
+fn is_key(name: &str) -> bool {
+    let end = name.to_ascii_lowercase();
+    [".ca", ".cer", ".crl", ".crt", ".key", ".pem"]
+        .iter()
+        .any(|known| end.ends_with(known))
+}
+
+/// The directory in the name of a file, with its last stroke.
+fn directory(name: &str) -> String {
+    name.rfind('/').map_or("", |at| &name[..=at]).to_owned()
 }
 
 fn stem(path: &str) -> String {
@@ -76,12 +125,18 @@ impl Form {
 }
 
 fn from_folder(path: &Path) -> anyhow::Result<Files> {
-    let mut files = Files::default();
+    let mut files = Files {
+        beside: Beside::Folder(path.to_owned()),
+        ..Files::default()
+    };
     let mut entries: Vec<_> = fs::read_dir(path)?.collect::<Result<_, _>>()?;
     entries.sort_by_key(fs::DirEntry::file_name);
     for entry in entries {
         let name = entry.file_name().to_string_lossy().into_owned();
         if name.starts_with('.') || entry.file_type()?.is_dir() {
+            continue;
+        }
+        if is_key(&name) {
             continue;
         }
         if !wanted(&name) {
@@ -93,6 +148,7 @@ fn from_folder(path: &Path) -> anyhow::Result<Files> {
             name: stem(&name),
             form: Form::of(&bytes),
             bytes,
+            place: String::new(),
         });
     }
     Ok(files)
@@ -105,6 +161,7 @@ fn from_zip(bytes: &[u8]) -> anyhow::Result<Files> {
         bail!("this zip has more than {MOST_ENTRIES} files");
     }
     let mut files = Files::default();
+    let mut keys = BTreeMap::new();
     for at in 0..archive.len() {
         let entry = archive.by_index(at).context("this zip cannot be read")?;
         if entry.is_dir() {
@@ -114,6 +171,11 @@ fn from_zip(bytes: &[u8]) -> anyhow::Result<Files> {
             .name()
             .context("this zip cannot be read")?
             .into_owned();
+        if is_key(&name) && keys.len() < MOST_VPNS {
+            let bytes = limited(entry, LARGEST_KEY, &name)?;
+            keys.insert(name, bytes);
+            continue;
+        }
         if !wanted(&name) {
             files.others.push(name);
             continue;
@@ -126,8 +188,10 @@ fn from_zip(bytes: &[u8]) -> anyhow::Result<Files> {
             name: stem(&name),
             form: Form::of(&bytes),
             bytes,
+            place: directory(&name),
         });
     }
+    files.beside = Beside::Archive(keys);
     Ok(files)
 }
 
@@ -140,8 +204,9 @@ pub fn read(path: &str) -> anyhow::Result<Files> {
                 name: String::new(),
                 form: Form::of(&bytes),
                 bytes,
+                place: String::new(),
             }],
-            others: Vec::new(),
+            ..Files::default()
         });
     }
     let place = Path::new(path);
@@ -165,8 +230,12 @@ pub fn read(path: &str) -> anyhow::Result<Files> {
             name: stem(path),
             form: Form::of(&bytes),
             bytes,
+            place: String::new(),
         }],
-        others: Vec::new(),
+        beside: place
+            .parent()
+            .map_or(Beside::Nowhere, |folder| Beside::Folder(folder.to_owned())),
+        ..Files::default()
     })
 }
 
@@ -204,6 +273,41 @@ mod tests {
             ["nl-1", "de"]
         );
         assert_eq!(files.others, ["readme.txt", "__MACOSX/._x.conf"]);
+    }
+
+    #[test]
+    fn only_keys_from_the_same_place_belong_to_a_file() {
+        let place = tempfile::tempdir().unwrap();
+        for name in ["a.ovpn", "ca.crt", "passwords.txt"] {
+            fs::write(place.path().join(name), "client").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/passwd", place.path().join("link.key")).unwrap();
+        let folder = read(place.path().to_str().unwrap()).unwrap();
+        let file = read(place.path().join("a.ovpn").to_str().unwrap()).unwrap();
+        for files in [folder, file] {
+            let has = |name| files.beside(&files.found[0], name).is_some();
+            assert!(has("ca.crt"));
+            for bad in [
+                "passwords.txt",
+                "link.key",
+                "../ca.crt",
+                "none.crt",
+                "/etc/ssl/cert.pem",
+            ] {
+                assert!(!has(bad), "{bad}");
+            }
+        }
+        let files = from_zip(&zip(&[
+            ("nl/a.ovpn", b"client"),
+            ("nl/ca.crt", b"n"),
+            ("de/b.ovpn", b"client"),
+            ("de/ca.crt", b"d"),
+        ]))
+        .unwrap();
+        for (found, content) in files.found.iter().zip([b"n", b"d"]) {
+            assert_eq!(files.beside(found, "ca.crt").unwrap().as_slice(), content);
+        }
     }
 
     #[test]
