@@ -575,3 +575,260 @@ impl Ppp {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SMALL: u16 = 1393;
+
+    struct Scene {
+        ppp: Ppp,
+        now: Instant,
+        sent: Vec<Vec<u8>>,
+        heard: Vec<Event>,
+    }
+
+    impl Scene {
+        fn new() -> Self {
+            let login = Login {
+                user: "eva".to_owned(),
+                password: Secret::new(b"pw".to_vec()),
+            };
+            let (now, mut events) = (Instant::now(), Vec::new());
+            let ppp = Ppp::new(login, SMALL, now, &mut events);
+            let mut talk = Self {
+                ppp,
+                now,
+                sent: Vec::new(),
+                heard: Vec::new(),
+            };
+            talk.sort(events);
+            talk
+        }
+
+        fn sort(&mut self, events: Vec<Event>) {
+            for event in events {
+                match event {
+                    Event::Send(data) => self.sent.push(data),
+                    other => self.heard.push(other),
+                }
+            }
+        }
+
+        /// Says something as the server and gives what came back, without the headers of PPP.
+        fn say(&mut self, protocol: u16, code: u8, id: u8, body: &[u8]) -> Vec<Vec<u8>> {
+            self.raw(&frame(protocol, &message(code, id, body)))
+        }
+
+        fn raw(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
+            let mut events = Vec::new();
+            self.sent.clear();
+            self.ppp.take(data, self.now, &mut events);
+            self.sort(events);
+            self.sent.iter().map(|data| data[2..].to_vec()).collect()
+        }
+
+        fn wait(&mut self, seconds: u64) {
+            for _ in 0..seconds {
+                self.now += Duration::from_secs(1);
+                let mut events = Vec::new();
+                self.ppp.tick(self.now, &mut events);
+                self.sort(events);
+            }
+        }
+
+        fn agree(&mut self, method: &[u8]) {
+            let wishes = [&[1, 4, 5, 0x78, 5, 6, 9, 9, 9, 9], method].concat();
+            let back = self.say(LINK, REQUEST, 1, &wishes);
+            assert_eq!(back[0][2], ACK);
+            let id = self.ppp.link.id;
+            self.say(LINK, ACK, id, &[]);
+        }
+
+        fn addresses(&mut self) {
+            let id = self.ppp.address.id;
+            let given = [
+                3, 6, 10, 20, 12, 5, 129, 6, 10, 20, 12, 53, 131, 6, 0, 0, 0, 0,
+            ];
+            let back = self.say(ADDRESS, NAK, id, &given);
+            assert_eq!(back[0][6..], given);
+            self.say(ADDRESS, ACK, id + 1, &given);
+            let back = self.say(ADDRESS, REQUEST, 1, &[3, 6, 10, 255, 255, 0]);
+            assert_eq!(back[0][2], ACK);
+        }
+
+        fn fault(&self) -> Option<&Fault> {
+            self.heard.iter().find_map(|event| match event {
+                Event::Down(fault) => Some(fault),
+                _ => None,
+            })
+        }
+    }
+
+    const PLAIN: &[u8] = &[3, 4, 0xc0, 0x23];
+    const HASHED: &[u8] = &[3, 5, 0xc2, 0x23, MD5];
+    const BOTH: &[u8] = &[3, 5, 0xc2, 0x23, MICROSOFT];
+
+    #[test]
+    fn the_password_goes_out_once_the_link_stands() {
+        let mut talk = Scene::new();
+        talk.agree(PLAIN);
+        assert_eq!(talk.sent[0][4..], *b"\x01\x01\x00\x0b\x03eva\x02pw");
+        assert!(talk.ppp.packet(b"x").is_none());
+        talk.say(PAP, ACK, 9, &[0]);
+        assert_eq!(talk.ppp.stage, Stage::Proof);
+        talk.say(PAP, ACK, 1, &[0]);
+        talk.addresses();
+        let Some(Event::Up(given)) = talk.heard.pop() else {
+            panic!("it is up")
+        };
+        assert_eq!(given.address, Ipv4Addr::new(10, 20, 12, 5));
+        assert_eq!(given.dns, [Ipv4Addr::new(10, 20, 12, 53)]);
+        assert_eq!(given.most, 1400);
+        assert_eq!(talk.ppp.packet(b"x").unwrap(), [0xff, 3, 0, 0x21, b'x']);
+        for packet in [&[0x21, b'y'][..], &[0xff, 3, 0, 0x21, b'y']] {
+            talk.raw(packet);
+            assert!(matches!(talk.heard.pop(), Some(Event::Packet(data)) if data == b"y"));
+        }
+        let echoed = talk.say(LINK, ECHO, 7, &[9, 9, 9, 9, 1, 2]);
+        assert_eq!(echoed[0][2..4], [ECHOED, 7]);
+        assert_eq!(echoed[0][6..10], talk.ppp.magic);
+        assert_eq!(echoed[0][10..], [1, 2]);
+        let refused = talk.say(0x8057, REQUEST, 1, &[1, 10, 0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(refused[0][..3], [0xc0, 0x21, STRANGE]);
+        assert_eq!(refused[0][6..8], [0x80, 0x57]);
+        talk.say(LINK, REQUEST, 2, PLAIN);
+        assert!(matches!(talk.heard.pop(), Some(Event::Again)));
+        assert!(talk.ppp.packet(b"x").is_none());
+    }
+
+    #[test]
+    fn a_wrong_password_ends_it() {
+        let mut talk = Scene::new();
+        talk.agree(PLAIN);
+        talk.say(PAP, NAK, 1, &[0]);
+        assert_eq!(talk.fault(), Some(&Fault::Password));
+        for (said, fault) in [
+            (&b"E=691 R=1 C=00 V=3 M=no"[..], Fault::Password),
+            (b"E=648 R=0", Fault::Expired),
+            (b"E=649 R=0", Fault::Forbidden),
+            (b"no", Fault::Password),
+        ] {
+            let mut talk = Scene::new();
+            talk.agree(BOTH);
+            let challenge = [&[16], &[7; 16][..], b"server"].concat();
+            assert_eq!(talk.say(CHAP, REQUEST, 1, &challenge).len(), 1);
+            talk.say(CHAP, REJECT, 1, said);
+            assert_eq!(talk.fault(), Some(&fault));
+        }
+    }
+
+    #[test]
+    fn a_server_that_does_not_know_the_password_gets_nothing() {
+        for said in [&b""[..], b"S=0123", &[b'S'; 60]] {
+            let mut talk = Scene::new();
+            talk.agree(BOTH);
+            talk.say(CHAP, REQUEST, 1, &[&[16], &[7; 16][..]].concat());
+            talk.say(CHAP, NAK, 1, said);
+            assert_eq!(talk.fault(), Some(&Fault::Impostor));
+        }
+        let mut talk = Scene::new();
+        talk.agree(BOTH);
+        talk.say(CHAP, NAK, 1, b"S=");
+        assert_eq!(talk.fault(), Some(&Fault::Impostor));
+    }
+
+    #[test]
+    fn a_hash_answers_a_challenge() {
+        let mut talk = Scene::new();
+        talk.agree(HASHED);
+        assert!(talk.say(CHAP, REQUEST, 5, &[9, 1]).is_empty());
+        let back = talk.say(CHAP, REQUEST, 5, &[2, 1, 2, b's']);
+        assert_eq!(back[0][6], 16);
+        assert_eq!(back[0][7..23], password::chap(5, b"pw", &[1, 2]));
+        assert_eq!(back[0][23..], *b"eva");
+        talk.say(CHAP, NAK, 5, b"welcome");
+        assert_eq!(talk.ppp.stage, Stage::Address);
+    }
+
+    #[test]
+    fn what_is_not_known_is_refused_and_what_is_wrong_corrected() {
+        let mut talk = Scene::new();
+        let back = talk.say(LINK, REQUEST, 1, &[13, 3, 6, 5, 6, 1, 2, 3, 4]);
+        assert_eq!(back[0][2..], [REJECT, 1, 0, 7, 13, 3, 6]);
+        let back = talk.say(LINK, REQUEST, 2, &[3, 5, 0xc2, 0x23, 0x80]);
+        assert_eq!(back[0][2], NAK);
+        assert_eq!(back[0][6..], *BOTH);
+        let back = talk.say(LINK, REQUEST, 3, &[1, 4, 0, 100]);
+        assert_eq!(back[0][6..], [1, 4, 2, 64]);
+        for id in 4..20 {
+            talk.say(LINK, REQUEST, id, &[3, 4, 0xc2, 0x27]);
+        }
+        assert_eq!(talk.fault(), Some(&Fault::Method));
+        let id = talk.ppp.link.id;
+        let back = talk.say(LINK, REJECT, id, &[5, 6, 0, 0, 0, 0]);
+        assert_eq!(back[0][6..], [1, 4, 5, 113]);
+        assert!(talk.say(LINK, NAK, id, &[1, 4, 1, 1]).is_empty());
+    }
+
+    #[test]
+    fn a_silent_or_useless_server_is_given_up() {
+        let mut talk = Scene::new();
+        talk.wait(60);
+        assert_eq!(talk.fault(), Some(&Fault::Silent));
+        for method in [PLAIN, BOTH, &[]] {
+            let mut talk = Scene::new();
+            talk.agree(method);
+            talk.wait(60);
+            assert_eq!(talk.fault(), Some(&Fault::Silent));
+        }
+        let mut talk = Scene::new();
+        talk.agree(&[]);
+        let (id, zero) = (talk.ppp.address.id, [3, 6, 0, 0, 0, 0]);
+        talk.say(ADDRESS, REQUEST, 1, &zero);
+        talk.say(ADDRESS, ACK, id, &zero);
+        assert_eq!(talk.fault(), Some(&Fault::Address));
+        for (protocol, code, body, fault) in [
+            (LINK, END, &[][..], Fault::Ended),
+            (ADDRESS, END, &[], Fault::Ended),
+            (LINK, STRANGE, &[0x80, 0x21, 1], Fault::Address),
+        ] {
+            let mut talk = Scene::new();
+            talk.agree(&[]);
+            talk.say(protocol, code, 1, body);
+            assert_eq!(talk.fault(), Some(&fault));
+        }
+    }
+
+    #[test]
+    fn an_address_that_changes_is_told() {
+        let mut talk = Scene::new();
+        talk.agree(&[]);
+        talk.addresses();
+        talk.heard.clear();
+        let back = talk.say(ADDRESS, REQUEST, 2, &[2, 6, 0, 45, 15, 1]);
+        assert_eq!(back[1][2], REJECT);
+        assert!(matches!(talk.heard[..], [Event::Again]));
+        talk.addresses();
+        assert!(matches!(talk.heard.last(), Some(Event::Up(_))));
+    }
+
+    #[test]
+    fn lengths_that_lie_are_dropped() {
+        let mut talk = Scene::new();
+        for bad in [
+            &[][..],
+            &[0xff],
+            &[0xc0, 0x21, 1],
+            &[0xc0, 0x21, 1, 1, 0, 3],
+            &[0xc0, 0x21, 1, 1, 0, 90, 1],
+            &[0xc0, 0x21, 1, 1, 0, 6, 1, 1],
+            &[0xc0, 0x21, 1, 1, 0, 6, 1, 0],
+            &[0xc0, 0x21, 2, 1, 0, 6, 1, 9],
+        ] {
+            assert!(talk.raw(bad).is_empty(), "{bad:?}");
+        }
+        assert!(talk.heard.is_empty());
+    }
+}

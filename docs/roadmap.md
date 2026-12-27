@@ -8,7 +8,7 @@
 | 4. Window | A window and a menu in the bar | |
 | 5. OpenVPN | `.ovpn` files with certificates, user name and password | |
 | 6. SSL VPNs | Those that openconnect speaks, first the one of FortiGate, with one-time codes | A check that wants a managed machine |
-| 7. IPsec | IKEv2, and L2TP where the system allows it | |
+| 7. IPsec | L2TP with a shared secret, then IKEv2 with a password or a certificate | |
 | 8. Domains and applications | Rules for names, then for programs | |
 | 9. Hopping | Another VPN of a group after some time, or when one stops | |
 | 10. Windows | The same on Windows | |

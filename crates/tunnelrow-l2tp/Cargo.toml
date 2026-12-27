@@ -19,3 +19,6 @@ sha1.workspace = true
 thiserror.workspace = true
 tunnelrow-ipsec.workspace = true
 zeroize.workspace = true
+
+[package.metadata.cargo-machete]
+ignored = ["md-5"]

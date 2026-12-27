@@ -45,9 +45,34 @@ jobs:
       - run: sudo live/linux target/release/tunnelrow
       - run: cargo build --locked --package tunnelrow --features made-up
       - run: sudo live/kinds target/debug/tunnelrow
+  l2tp:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - server: strongswan
+            packages: strongswan-charon strongswan-swanctl libcharon-extra-plugins libcharon-extauth-plugins libstrongswan-extra-plugins libstrongswan-standard-plugins
+          - server: libreswan
+            packages: libreswan
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build --release --locked --package tunnelrow-l2tp --example probe
+      - run: sudo apt-get update && sudo apt-get install -y "linux-modules-extra-$(uname -r)" && sudo modprobe -a l2tp_ppp esp4 xfrm_user
+      - run: docker run --rm --privileged --volume "$PWD:/work:ro" --workdir /work --env PACKAGES --env SERVER --env GITHUB_ACTIONS debian:trixie-slim sh -c 'apt-get update -q && apt-get install -yq --no-install-recommends $PACKAGES xl2tpd ppp iproute2 iptables tcpdump procps && live/l2tp target/release/examples/probe "$SERVER"'
+        env:
+          PACKAGES: ${{ matrix.packages }}
+          SERVER: ${{ matrix.server }}
   gate:
     if: ${{ always() }}
-    needs: [repo, check, live]
+    needs: [repo, check, live, l2tp]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:

@@ -4,7 +4,7 @@
 
 Runs several VPNs at the same time, each for its own part of the traffic, also one through another.
 
-Not released yet, see the [roadmap](docs/roadmap.md). Today it runs WireGuard files from the command line, on Linux and macOS. A window comes next.
+Not released yet, see the [roadmap](docs/roadmap.md). Today it runs WireGuard files and L2TP over IPsec from the command line, on Linux and macOS. A window comes next.
 
 ## Install and update
 
@@ -39,6 +39,19 @@ tunnelrow off nl-1
 | `remove <name>` | Removes a VPN and its keys |
 
 `--json` writes one document. Exit codes: 0 done, 1 not done, 2 wrong usage, 3 switched on and not connected yet.
+
+### L2TP over IPsec
+
+The kind that many routers offer, with a shared secret, a user name and a password:
+
+```sh
+tunnelrow add l2tp office --server vpn.example.com --user eva --network 10.20.0.0/16
+tunnelrow on office
+```
+
+It asks for the secret and the password when it is switched on. `--network` can be given several times, `0.0.0.0/0` is everything, and `--domain office.example` sends the names of that domain to the DNS server of the VPN. Rules, chains and the protection below work as for every VPN.
+
+A server that only knows 3DES or keys of 1024 bits is refused. `--old-ciphers` allows them for one VPN, and `status` calls it weak while they are used. The server has to support IPsec in UDP (NAT traversal), as nearly all do. Certificates and IPv6 inside the VPN are not supported.
 
 ### Rules
 

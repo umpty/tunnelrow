@@ -21,7 +21,10 @@ It connects to nothing else.
 | `settings`, `plan` | Rules, and the table that is made of them | `profile` |
 | `adapter`, `wireguard` | What the router needs of a VPN, and the first kind | `boringtun` |
 | `kind` | What a kind with a protocol of its own has to do, and what it can ask | `profile` |
+| `l2tp` | L2TP over IPsec as an adapter | `tunnelrow-l2tp` |
 | `engine` | The router between the interface and all VPNs | All of the above |
+| `crates/tunnelrow-ipsec` | IKE and ESP for one server. No sockets and no clock. For every kind that uses IPsec | RustCrypto |
+| `crates/tunnelrow-l2tp` | L2TP and PPP inside it, and connecting again | `tunnelrow-ipsec` |
 | `crates/tunnelrow-system` | The interface, routes, firewall, DNS, sockets around our own routes, and the journal | The core |
 | `crates/tunnelrow-client` | Finding files, and talking to the service | The core |
 | `crates/tunnelrow` | The command line and the service in one program | All of the above |
@@ -89,6 +92,8 @@ A private network that the machine is in does not win from the same network of a
 | The machine | A VPN server | Server to machine | Connections to services here, answers that nobody asked for, broken packets | Only answers to known flows, of the VPN that was asked. Every length is checked. Limits on flows and pieces |
 | Keys | Files, logs, messages | Root to user | Reading them | One file for root. The types hide themselves. Values of keys are never in a message |
 | The program | Its own file | User to root | Replacing what root runs | `service install` copies it to a place that only root can write |
+
+| Passwords | A server that only pretends | Server to machine | Asking for the password in the open | Only inside IPsec, after both sides proved the shared secret. With MS-CHAPv2 the server proves the password too. A wrong password is never sent again by itself |
 
 Out of scope: somebody who is root already, a VPN service that looks at its own traffic, and hiding that a VPN is used.
 

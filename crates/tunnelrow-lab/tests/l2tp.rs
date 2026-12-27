@@ -354,6 +354,33 @@ mod l2tp {
     }
 
     #[test]
+    fn it_stays_up_for_a_day_with_new_keys() {
+        let mut lab = Lab::new();
+        let id = lab.add(known(SECRET, PASSWORD), None);
+        lab.everything_through(id);
+        for hour in 0..24 {
+            lab.wait(Duration::from_hours(1));
+            assert_eq!(lab.ask(b"who").unwrap(), GATEWAY.as_bytes(), "hour {hour}");
+            let agreed = lab.engine.health(id, lab.now).unwrap().agreed.unwrap();
+            assert!(agreed < Duration::from_hours(1), "{agreed:?}");
+        }
+        let offers = lab.news.iter();
+        let offers = offers.filter(|news| matches!(news, News::Offer(_)));
+        assert_eq!(offers.count(), 1);
+    }
+
+    #[test]
+    fn it_says_goodbye() {
+        let mut lab = Lab::new();
+        let id = lab.add(known(SECRET, PASSWORD), None);
+        let mut output = Vec::new();
+        lab.engine.close(id, lab.now, &mut output);
+        // The tunnel, the keys of ESP and the agreement.
+        assert_eq!(output.len(), 3);
+        assert_eq!(lab.state(id), State::Ended);
+    }
+
+    #[test]
     fn a_profile_says_what_goes_through_it() {
         for broken in [
             L2tp {
