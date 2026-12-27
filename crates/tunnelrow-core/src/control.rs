@@ -122,6 +122,9 @@ pub struct Line {
     pub agreed: Option<u64>,
     pub received: u64,
     pub sent: u64,
+    /// It is on and did not say yet what it carries, so nothing is held back for it.
+    #[serde(default)]
+    pub open: bool,
     /// What it, or a VPN of the chain, wants to know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked: Option<Asked>,

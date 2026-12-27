@@ -115,7 +115,7 @@ function door({ kind, question }: { kind: string; question: unknown }): void {
           {
             file: 'home',
             added: { name: 'home' },
-            left_out: [{ line: 4, key: 'PostUp', script: true }],
+            left_out: [{ line: 4, key: 'PostUp', script: true, unknown: false }],
           },
         ];
       default:

@@ -549,10 +549,10 @@ impl System {
         true
     }
 
-    /// Puts everything back.
-    pub fn restore(mut self) -> Result<(), SystemError> {
+    /// Puts everything back. `guard` leaves the firewall, for whoever comes after this.
+    pub fn restore(mut self, guard: bool) -> Result<(), SystemError> {
         self.close_store();
-        recover(self.journal, false).map(drop)
+        recover(self.journal, guard).map(drop)
     }
 }
 

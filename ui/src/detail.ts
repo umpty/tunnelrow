@@ -270,6 +270,13 @@ export function detail(desk: Desk, line: Line): Detail {
     { class: 'detail' },
     head(desk, line, now),
     line.problem === undefined ? undefined : el('p', { class: 'trouble' }, line.problem),
+    line.open
+      ? el(
+          'p',
+          { class: 'state lost', with: { role: 'note' } },
+          'Traffic goes directly until it is known what this one carries',
+        )
+      : undefined,
     waiting(desk, line),
     path(desk, line),
     el(

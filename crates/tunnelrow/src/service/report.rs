@@ -101,6 +101,7 @@ impl Service {
             since: last
                 .and_then(|node| node.since)
                 .map(|since| since.elapsed().as_secs()),
+            open: on && networks.is_empty() && condition != Condition::On,
             condition,
             agreed: id
                 .and_then(|id| self.engine.health(id, Instant::now())?.agreed)

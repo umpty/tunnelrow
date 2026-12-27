@@ -59,6 +59,7 @@ const line = z.object({
   since: z.number().optional(),
   received: z.number(),
   sent: z.number(),
+  open: z.boolean().default(false),
   asked: asked.optional(),
   problem: z.string().optional(),
 });
@@ -123,7 +124,9 @@ export type Answer = z.infer<typeof answer>;
 const outcome = z.object({
   file: z.string(),
   added: z.object({ name: z.string() }).optional(),
-  left_out: z.array(z.object({ line: z.number(), key: z.string(), script: z.boolean() })),
+  left_out: z.array(
+    z.object({ line: z.number(), key: z.string(), script: z.boolean(), unknown: z.boolean() }),
+  ),
   problem: z.string().optional(),
 });
 export type Outcome = z.infer<typeof outcome>;

@@ -115,6 +115,13 @@ fn row(text: &mut String, line: &Line, width: usize) {
             amount(line.sent)
         );
     }
+    if line.open {
+        let _ = write!(
+            text,
+            "\n{:width$}  goes directly until it is known what this one carries",
+            ""
+        );
+    }
     if let Some(asked) = &line.asked {
         let _ = write!(
             text,
@@ -199,8 +206,13 @@ impl Printer {
                 .problem
                 .as_deref()
                 .map_or_else(|| condition(line.condition).to_owned(), shown);
+            let traffic = if line.open {
+                "Traffic goes directly until it is known what it carries"
+            } else {
+                "Its traffic is stopped until it is, or until: tunnelrow off"
+            };
             complain(&format!(
-                "{} is not connected: {reason}. Its traffic is stopped until it is, or until: tunnelrow off",
+                "{} is not connected: {reason}. {traffic}",
                 line.name
             ));
         }

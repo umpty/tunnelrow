@@ -420,13 +420,13 @@ impl System {
         true
     }
 
-    /// Puts everything back.
-    pub fn restore(self) -> Result<(), SystemError> {
+    /// Puts everything back. `guard` leaves the firewall, for whoever comes after this.
+    pub fn restore(self, guard: bool) -> Result<(), SystemError> {
         if resolved() && self.dns.is_some() {
             // Goes away with the interface as well.
             let _ = run("resolvectl", &["revert", &self.interface], None);
         }
-        recover(self.journal, false).map(drop)
+        recover(self.journal, guard).map(drop)
     }
 }
 

@@ -171,7 +171,7 @@ impl Service {
         let (resolvers, dns) = self.resolvers(&table);
         self.engine.arrange(table.clone(), names, resolvers);
         if table.entries().iter().all(|entry| entry.way == Way::Direct) && self.nodes.is_empty() {
-            return self.leave();
+            return self.leave(false);
         }
         let mtu = self
             .nodes
@@ -230,7 +230,7 @@ impl Service {
     }
 
     /// Takes everything back that was changed in the system.
-    pub(super) fn leave(&mut self) -> Result<(), String> {
+    pub(super) fn leave(&mut self, guard: bool) -> Result<(), String> {
         self.applied = None;
         self.mtu = None;
         self.guarded = false;
@@ -245,7 +245,7 @@ impl Service {
         self.problem = None;
         self.failed = None;
         match self.system.take() {
-            Some(system) => system.restore().map_err(|error| {
+            Some(system) => system.restore(guard).map_err(|error| {
                 self.problem = Some(error.to_string());
                 error.to_string()
             }),

@@ -26,6 +26,7 @@ import {
 
 const line = (name: string, more: Partial<Line> = {}): Line => ({
   name,
+  open: false,
   hops: [],
   servers: [],
   condition: 'off',
@@ -135,14 +136,27 @@ describe('notes', () => {
   });
 });
 
-test('tells about problems and scripts, not about the rest', () => {
-  const left = (key: string, script: boolean) => ({ line: 3, key, script });
+test('tells about problems, scripts and what has no effect', () => {
+  const left = (key: string, script: boolean, unknown = false) => ({
+    line: 3,
+    key,
+    script,
+    unknown,
+  });
   expect(
     report([
-      { file: 'a', added: { name: 'a' }, left_out: [left('PostUp', true), left('Table', false)] },
+      {
+        file: 'a',
+        added: { name: 'a' },
+        left_out: [left('PostUp', true), left('Table', false), left('x', false, true)],
+      },
       { file: 'b', left_out: [], problem: 'line 1: no' },
     ]),
-  ).toEqual(['a: script left out, line 3 (PostUp)', 'b: line 1: no']);
+  ).toEqual([
+    'a: script left out, line 3 (PostUp)',
+    'a: no effect here, line 3 (x)',
+    'b: line 1: no',
+  ]);
 });
 
 test('chains come and go', () => {

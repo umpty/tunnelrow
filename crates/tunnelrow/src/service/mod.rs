@@ -472,7 +472,9 @@ pub(crate) fn run(owner: u32) -> anyhow::Result<()> {
         service.close(&name);
     }
     service.nodes.clear();
-    let left = service.leave();
+    // The machine shuts down, or a new version takes over. Nothing of a VPN that is on may leave in between.
+    let guard = keeps_guard(&service.store) && service.guarded;
+    let left = service.leave(guard);
     let _ = std::fs::remove_file(places::socket());
     threads::log("stopped");
     left.map_err(|problem| anyhow::Error::new(io::Error::other(problem)))
