@@ -142,10 +142,12 @@ impl Service {
                     Some(Secrets::Texts(texts)) => texts,
                     _ => BTreeMap::new(),
                 };
+                let profile = self.store.profile(name);
+                let promised = profile.map_or_default(|profile| profile.offer.clone());
                 let (Some(server), Some(local)) = (servers.first(), local) else {
                     return Err("no way to the server".to_owned());
                 };
-                let device = L2tp::new(l2tp.clone(), texts, server.ip(), local);
+                let device = L2tp::new(l2tp.clone(), promised, texts, server.ip(), local);
                 Ok(Speaker::Adapter(Box::new(device)))
             }
             #[cfg(feature = "made-up")]

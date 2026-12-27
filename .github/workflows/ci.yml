@@ -43,6 +43,8 @@ jobs:
           sudo systemctl stop systemd-resolved
           sudo rm -r /run/systemd/resolve
       - run: sudo live/linux target/release/tunnelrow
+      - run: cargo build --locked --package tunnelrow --features made-up
+      - run: sudo live/kinds target/debug/tunnelrow
   gate:
     if: ${{ always() }}
     needs: [repo, check, live]

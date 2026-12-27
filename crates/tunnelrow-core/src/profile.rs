@@ -185,8 +185,9 @@ pub struct WireGuard {
 
 /// How a VPN is spoken to. How to add one is in `docs/architecture.md`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum Kind {
+    #[serde(rename = "wireguard")]
     WireGuard(WireGuard),
     L2tp(L2tp),
     /// Only for tests: it connects to nothing, asks for a password, and answers by itself.
@@ -266,6 +267,11 @@ impl Offer {
         if self.addresses.is_empty() {
             return Err(BadProfile::NoAddress);
         }
+        self.check_promise()
+    }
+
+    /// The same for what is known before a VPN has an address. Its networks are guarded from the first moment.
+    fn check_promise(&self) -> Result<(), BadProfile> {
         if [self.addresses.len(), self.dns.len(), self.domains.len()]
             .iter()
             .any(|count| *count > MOST_ADDRESSES)
@@ -405,14 +411,19 @@ impl Profile {
         offer: Offer,
         kind: Kind,
     ) -> Result<Self, BadProfile> {
-        if kind.knows_offer() || offer != Offer::default() {
+        if kind.knows_offer() {
             offer.check()?;
+        } else {
+            offer.check_promise()?;
         }
         if let Some(wireguard) = kind.wireguard() {
             wireguard.check()?;
         }
         if let Kind::L2tp(l2tp) = &kind {
             l2tp.check()?;
+            if offer.networks.is_empty() {
+                return Err(BadProfile::NoNetwork);
+            }
         }
         Ok(Self {
             name,

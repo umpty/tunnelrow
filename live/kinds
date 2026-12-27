@@ -47,7 +47,7 @@ python3 - << 'END'
 import json, socket
 s = socket.socket(socket.AF_UNIX)
 s.connect("/run/tunnelrow/control")
-profile = {"name": "work", "offer": {"addresses": []}, "kind": {"made-up": {"user": "eva"}}}
+profile = {"name": "work", "offer": {"addresses": [], "networks": []}, "kind": {"made-up": {"user": "eva"}}}
 s.sendall(json.dumps({"add": {"profile": profile, "secrets": {"texts": {}}, "replace": False}}).encode() + b"\n")
 print(s.makefile().readline(), end="")
 END

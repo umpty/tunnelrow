@@ -269,14 +269,14 @@ fn routes(table: &Table, link: &Link, six: bool) -> BTreeSet<(IpNet, Option<IpAd
     routes
 }
 
-/// The routes of the system: where to, over what, which kind and which card.
+/// The routes of the system: where to, over what and which card.
 fn listed(own: &str) -> BTreeSet<String> {
     run("netstat", &["-rn"], None)
         .unwrap_or_default()
         .lines()
         .map(|line| line.split_whitespace().take(4).collect::<Vec<_>>())
         .filter(|words| words.len() == 4 && words[3] != own)
-        .map(|words| words.join(" "))
+        .map(|words| [words[0], words[1], words[3]].join(" "))
         .collect()
 }
 
@@ -470,12 +470,28 @@ impl System {
             .map_err(file)
     }
 
+    /// Takes back the routes over the network of this machine, so that the next arrangement makes them again. One that
+    /// was made for an address that is gone can still be there, and does not work.
+    pub fn renew(&mut self) {
+        let over: Vec<Route> = self
+            .routes
+            .iter()
+            .filter(|route| route.stays)
+            .cloned()
+            .collect();
+        for route in over {
+            let _ = act(&route.with("delete"));
+            self.routes.remove(&route);
+        }
+        self.listed.clear();
+    }
+
     /// False when routes of ours went away with an address of this machine, also when that is back since.
     pub fn complete(&mut self) -> bool {
         let now = listed(&self.interface);
         let complete = self.listed.is_subset(&now);
         if !complete {
-            self.routes.clear();
+            self.renew();
         }
         complete
     }

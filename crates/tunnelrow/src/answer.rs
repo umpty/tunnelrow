@@ -49,9 +49,9 @@ fn yes(question: &str) -> anyhow::Result<bool> {
     Ok(matches!(line()?.trim(), "y" | "Y" | "yes"))
 }
 
-fn text(prompt: &str) -> anyhow::Result<Option<SecretText>> {
+fn text(prompt: &str, shown: bool) -> anyhow::Result<Option<SecretText>> {
     ask(prompt)?;
-    let mut text = hidden()?;
+    let mut text = if shown { line() } else { hidden() }?;
     Ok((!text.is_empty()).then(|| SecretText::new(std::mem::take(&mut *text))))
 }
 
@@ -61,14 +61,17 @@ pub(crate) fn answer(asked: Asked, keep: bool) -> anyhow::Result<()> {
     let answer = match &asked.question {
         Question::Text { purpose, user } => {
             let what = match purpose {
+                Purpose::User => "user name",
                 Purpose::Password => "password",
                 Purpose::SharedSecret => "shared secret",
                 Purpose::Passphrase => "passphrase of the key",
+                Purpose::PrivateKey | Purpose::TunnelKey => "key",
             };
             let user = user
                 .as_ref()
                 .map_or_else(String::new, |user| format!(" for {}", shown(user)));
-            match text(&format!("{name}: {what}{user}: "))? {
+            let prompt = format!("{name}: {what}{user}: ");
+            match text(&prompt, *purpose == Purpose::User)? {
                 Some(text) => Answer::Text {
                     text,
                     keep: keep || io::stdin().is_terminal() && yes("Keep it for the next time?")?,
@@ -76,7 +79,7 @@ pub(crate) fn answer(asked: Asked, keep: bool) -> anyhow::Result<()> {
                 None => Answer::Cancel {},
             }
         }
-        Question::Code { text: told } => match text(&format!("{name}: {} ", shown(told)))? {
+        Question::Code { text: told } => match text(&format!("{name}: {} ", shown(told)), false)? {
             Some(text) => Answer::Text { text, keep: false },
             None => Answer::Cancel {},
         },

@@ -2,9 +2,7 @@
 
 use crate::adapter::{Action, Adapter, Health, State};
 use crate::kind::{Answer, News, Purpose, Question};
-use crate::profile::{BadProfile, Endpoint, MOST_ADDRESSES, MOST_NETWORKS, Offer, SecretText};
-use crate::text::Domain;
-use ipnet::IpNet;
+use crate::profile::{BadProfile, Endpoint, Offer, SecretText};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
@@ -15,7 +13,8 @@ use tunnelrow_l2tp::{Client, Config, Fault, Output, Secret, State as Stage};
 
 const LONGEST: usize = 255;
 
-/// What the user says about such a VPN. The server only tells an address and its DNS servers.
+/// What the user says about such a VPN. The server only tells an address and its DNS servers, so the networks are in
+/// the offer of the profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct L2tp {
@@ -25,10 +24,6 @@ pub struct L2tp {
     /// How this side calls itself, for a server that finds the shared secret by a name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_name: Option<String>,
-    pub networks: Vec<IpNet>,
-    /// Names that the DNS servers of this VPN know.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub domains: Vec<Domain>,
     /// Takes ciphers that can be broken, when the server knows nothing better.
     #[serde(default)]
     pub old_ciphers: bool,
@@ -49,15 +44,6 @@ impl L2tp {
         if !fits(&self.user) || !self.local_name.as_deref().is_none_or(fits) {
             return Err(BadProfile::User);
         }
-        if self.networks.is_empty() {
-            return Err(BadProfile::NoNetwork);
-        }
-        if self.networks.len() > MOST_NETWORKS {
-            return Err(BadProfile::ManyNetworks);
-        }
-        if self.domains.len() > MOST_ADDRESSES {
-            return Err(BadProfile::ManyAddresses);
-        }
         Ok(())
     }
 
@@ -71,6 +57,7 @@ impl L2tp {
 
 pub struct Device {
     settings: L2tp,
+    promised: Offer,
     texts: BTreeMap<Purpose, SecretText>,
     server: IpAddr,
     local: IpAddr,
@@ -83,15 +70,18 @@ pub struct Device {
 }
 
 impl Device {
-    /// `local` is the address that this machine has towards the server.
+    /// `promised` is what the user says that is behind it. `local` is the address that this machine has towards the
+    /// server.
     pub fn new(
         settings: L2tp,
+        promised: Offer,
         texts: BTreeMap<Purpose, SecretText>,
         server: IpAddr,
         local: IpAddr,
     ) -> Self {
         Self {
             settings,
+            promised,
             texts,
             server,
             local,
@@ -157,11 +147,9 @@ impl Device {
         match state {
             Stage::Up(given) => actions.push(Action::Tell(News::Offer(Offer {
                 addresses: vec![given.address.into()],
-                networks: self.settings.networks.clone(),
-                excluded: Vec::new(),
                 dns: given.dns.into_iter().map(IpAddr::from).collect(),
-                domains: self.settings.domains.clone(),
                 mtu: Some(given.mtu),
+                ..self.promised.clone()
             }))),
             // Whoever has another secret does not say so, but falls silent. The one that was kept may well be right.
             Stage::Refused(Fault::Ipsec(Ipsec::Secret)) => {

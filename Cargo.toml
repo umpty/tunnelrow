@@ -73,6 +73,9 @@ missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 must_use_candidate = "allow"
 
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+
 [profile.release]
 codegen-units = 1
 lto = "thin"

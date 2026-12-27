@@ -277,7 +277,7 @@ impl Service {
         // Everything that this network has to know is told again.
         self.applied = None;
         if let Some(system) = self.system.as_mut() {
-            system.complete();
+            system.renew();
         }
         let elsewhere = (
             &link.interface,

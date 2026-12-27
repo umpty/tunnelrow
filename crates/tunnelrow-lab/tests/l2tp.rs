@@ -13,7 +13,7 @@ mod l2tp {
     use tunnelrow_core::l2tp::{Device, L2tp};
     use tunnelrow_core::packet::{self, Kind};
     use tunnelrow_core::plan::{Active, plan};
-    use tunnelrow_core::profile::{Offer, SecretText, Secrets};
+    use tunnelrow_core::profile::{Offer, Profile, SecretText, Secrets};
     use tunnelrow_core::settings::Settings;
     use tunnelrow_core::text::Name;
     use tunnelrow_core::wireguard;
@@ -38,9 +38,14 @@ mod l2tp {
             server: format!("{GATEWAY}:500").try_into().unwrap(),
             user: USER.to_owned(),
             local_name: None,
-            networks: vec!["0.0.0.0/0".parse().unwrap()],
-            domains: Vec::new(),
             old_ciphers: false,
+        }
+    }
+
+    fn everything() -> Offer {
+        Offer {
+            networks: vec!["0.0.0.0/0".parse().unwrap()],
+            ..Offer::default()
         }
     }
 
@@ -89,13 +94,14 @@ mod l2tp {
             let local = if via.is_some() { "10.2.0.2" } else { MACHINE };
             let device = Device::new(
                 settings(),
+                everything(),
                 texts,
                 GATEWAY.parse().unwrap(),
                 local.parse().unwrap(),
             );
             let id = self
                 .engine
-                .add(Box::new(device), Offer::default(), via, 1500)
+                .add(Box::new(device), everything(), via, 1500)
                 .unwrap();
             self.wait(Duration::from_secs(2));
             id
@@ -196,6 +202,10 @@ mod l2tp {
                 .arrange(table, [(name.clone(), id)].into(), Vec::new());
         }
 
+        #[expect(
+            clippy::unwrap_in_result,
+            reason = "nothing is an answer, and a broken packet is a fault"
+        )]
         fn ask(&mut self, data: &[u8]) -> Option<Vec<u8>> {
             let near = SocketAddr::new(NEAR4.into(), 4000);
             let far = SocketAddr::new(HOST.parse().unwrap(), WHO);
@@ -347,10 +357,6 @@ mod l2tp {
     fn a_profile_says_what_goes_through_it() {
         for broken in [
             L2tp {
-                networks: Vec::new(),
-                ..settings()
-            },
-            L2tp {
                 user: String::new(),
                 ..settings()
             },
@@ -364,11 +370,14 @@ mod l2tp {
             },
         ] {
             let kind = tunnelrow_core::profile::Kind::L2tp(broken);
-            let name = "it".parse().unwrap();
-            assert!(
-                tunnelrow_core::profile::Profile::new(name, None, Offer::default(), kind).is_err()
-            );
+            assert!(Profile::new("it".parse().unwrap(), None, everything(), kind).is_err());
         }
+        let new = |offer| {
+            let kind = tunnelrow_core::profile::Kind::L2tp(settings());
+            Profile::new("it".parse().unwrap(), None, offer, kind)
+        };
+        assert!(new(Offer::default()).is_err());
+        assert!(new(everything()).is_ok());
     }
 
     proptest! {

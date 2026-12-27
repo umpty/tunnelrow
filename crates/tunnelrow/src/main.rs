@@ -171,11 +171,14 @@ fn add(kind: AddKind) -> anyhow::Result<()> {
         server,
         user,
         local_name,
-        networks,
-        domains,
         old_ciphers,
     });
-    let profile = Profile::new(name, group, Offer::default(), kind)?;
+    let offer = Offer {
+        networks,
+        domains,
+        ..Offer::default()
+    };
+    let profile = Profile::new(name, group, offer, kind)?;
     client::order(&Request::Add {
         profile: Box::new(profile),
         secrets: Secrets::Texts(BTreeMap::new()),
