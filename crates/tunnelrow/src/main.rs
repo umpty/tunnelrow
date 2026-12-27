@@ -11,15 +11,16 @@ mod store;
 #[cfg(unix)]
 mod threads;
 
-use anyhow::{bail, ensure};
+use anyhow::{Context, bail, ensure};
 use clap::{CommandFactory, Parser};
-use options::{Command, Options, ServiceOrder};
+use options::{Command, GuardChoice, Options, RuleOrder, ServiceOrder};
 use print::Printer;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use tunnelrow_client::bring::{Wish, bring};
 use tunnelrow_client::{files, service as client};
 use tunnelrow_core::control::{Condition, Reply, Request};
+use tunnelrow_core::settings::{Guard, Otherwise, Rule, Target, What};
 use tunnelrow_core::text::{Name, shown};
 
 const NOT_CONNECTED: u8 = 3;
@@ -33,6 +34,27 @@ fn main() -> ExitCode {
             print::complain(&format!("{error:#}"));
             ExitCode::FAILURE
         }
+    }
+}
+
+fn target(text: &str) -> anyhow::Result<Target> {
+    Ok(match text {
+        "direct" => Target::Direct,
+        "block" => Target::Block,
+        name => Target::Through(named(name)?),
+    })
+}
+
+fn named(text: &str) -> anyhow::Result<Name> {
+    text.parse()
+        .with_context(|| format!("\"{}\" cannot be a name", shown(text)))
+}
+
+fn guard(choice: GuardChoice) -> Guard {
+    match choice {
+        GuardChoice::WhileOn => Guard::WhileOn,
+        GuardChoice::Always => Guard::Always,
+        GuardChoice::Never => Guard::Never,
     }
 }
 
@@ -63,11 +85,40 @@ fn act(command: Command, printer: &mut Printer) -> anyhow::Result<ExitCode> {
         Command::Off { all: true, .. } => client::order(&Request::AllOff {})?,
         Command::Off { names, .. } => client::order(&Request::Off { names })?,
         Command::Status => printer.status(&client::status()?)?,
+        Command::Which { address } => match client::ask(&Request::Which { address })? {
+            Reply::Which(answer) => printer.which(&answer)?,
+            Reply::Refused { reason } => bail!("{reason}"),
+            _ => bail!("the service gave an answer to something else"),
+        },
         Command::Exit { name } => match client::ask(&Request::Exit { name })? {
             Reply::Exit { address } => printer.exit(address)?,
             Reply::Refused { reason } => bail!("{reason}"),
             _ => bail!("the service gave an answer to something else"),
         },
+        Command::Rule { order } => rule(order, printer)?,
+        Command::Rest { to, guard: choice } => client::change(|settings| {
+            let target = if to == "own" {
+                None
+            } else {
+                Some(target(&to)?)
+            };
+            settings.otherwise = Otherwise {
+                target,
+                guard: choice.map(guard),
+            };
+            Ok(())
+        })?,
+        Command::Guard { name, choice } => {
+            let status = client::status()?;
+            ensure!(
+                status.lines.iter().any(|line| line.name == name),
+                "there is no VPN or chain called {name}"
+            );
+            client::change(|settings| {
+                settings.guards.insert(name, guard(choice));
+                Ok(())
+            })?;
+        }
         Command::Service { order } => service(order)?,
         Command::Completions { shell } => {
             clap_complete::generate(
@@ -79,6 +130,53 @@ fn act(command: Command, printer: &mut Printer) -> anyhow::Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn rule(order: RuleOrder, printer: &mut Printer) -> anyhow::Result<()> {
+    match order {
+        RuleOrder::List => printer.settings(&client::settings()?.0),
+        RuleOrder::Add {
+            networks,
+            to,
+            at,
+            guard: choice,
+        } => client::change(|settings| {
+            let last = settings.rules.len() + 1;
+            let at = at.unwrap_or(last);
+            ensure!(
+                (1..=last).contains(&at),
+                "a new rule can have place 1 to {last}"
+            );
+            settings.rules.insert(
+                at - 1,
+                Rule {
+                    what: What::Networks(networks),
+                    to: target(&to)?,
+                    guard: choice.map(guard),
+                },
+            );
+            Ok(())
+        }),
+        RuleOrder::Remove { place } => client::change(|settings| {
+            ensure!(
+                (1..=settings.rules.len()).contains(&place),
+                "there is no rule {place}"
+            );
+            settings.rules.remove(place - 1);
+            Ok(())
+        }),
+        RuleOrder::Move { from, to } => client::change(|settings| {
+            let places = 1..=settings.rules.len();
+            ensure!(
+                places.contains(&from) && places.contains(&to),
+                "there are {} rules",
+                settings.rules.len()
+            );
+            let rule = settings.rules.remove(from - 1);
+            settings.rules.insert(to - 1, rule);
+            Ok(())
+        }),
+    }
 }
 
 /// Reads files and hands what is in them to the service.

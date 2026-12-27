@@ -22,7 +22,7 @@ mod mac {
     use tunnelrow_lab::world::{Setup, World, keys};
 
     const ROUTER: [u8; 6] = [2, 0, 0, 0, 0, 1];
-    const ROUTER4: [u8; 4] = [192, 0, 2, 1];
+    const ROUTER4: [u8; 4] = [10, 77, 0, 1];
     const ROUTER6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0xfe);
     const HEAD: usize = 14;
 
@@ -92,7 +92,7 @@ mod mac {
         }
         let interface = arguments.first().ok_or(io::ErrorKind::InvalidInput)?;
         let mut card = Card::open(interface)?;
-        let mut world = World::new(&["192.0.2.2", "192.0.2.9", "2001:db8::2"]);
+        let mut world = World::new(&["10.77.0.2", "10.77.0.9", "2001:db8::2"]);
         for (seed, addresses) in [
             (1, ["203.0.113.1", "2001:db8:113::1"]),
             (2, ["203.0.114.1", "2001:db8:114::1"]),

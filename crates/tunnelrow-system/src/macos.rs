@@ -558,6 +558,14 @@ pub fn recover(mut journal: Journal, guard: bool) -> Result<Journal, SystemError
     if !guard {
         clear_firewall(&mut journal)?;
     }
+    // The packet filter forgets everybody who switched it on when the Mac starts again. Without this it would stay off.
+    let known = run("pfctl", &["-s", "References"], None).unwrap_or_default();
+    let is_known = |token: &String| known.split_whitespace().any(|word| word == token);
+    if !journal.changes.token.as_ref().is_some_and(is_known) {
+        journal
+            .update(|changes| changes.token = None)
+            .map_err(|error| SystemError::File("the journal", error))?;
+    }
     Ok(journal)
 }
 
@@ -566,7 +574,7 @@ mod tests {
     use super::*;
     use tunnelrow_core::plan::{Active, plan};
     use tunnelrow_core::profile::Offer;
-    use tunnelrow_core::settings::{Guard, Rule, Settings, Target, What};
+    use tunnelrow_core::settings::{Rule, Settings, Target, What};
 
     #[test]
     fn reads_interfaces() {
@@ -618,7 +626,7 @@ mod tests {
             .map(|(network, to)| Rule {
                 what: What::Networks(vec![network.parse().unwrap()]),
                 to: to.clone(),
-                guard: Guard::WhileOn,
+                guard: None,
             })
             .collect();
         plan(
@@ -630,6 +638,7 @@ mod tests {
                 name: &name,
                 offer: &offer,
                 lost: false,
+                on: true,
             }],
             local,
         )

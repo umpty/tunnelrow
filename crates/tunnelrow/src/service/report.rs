@@ -3,6 +3,9 @@
 use super::{Answer, Condition, Instant, IpAddr, Kind, Line, Name, Reply, Service, State, Status};
 use tunnelrow_core::control::Hop;
 
+/// More networks than this are only counted.
+const SHOWN: usize = 12;
+
 impl Service {
     pub(super) fn which(&self, address: IpAddr) -> Reply {
         match self.table().find(address) {
@@ -65,6 +68,8 @@ impl Service {
                 .map(|peer| peer.endpoint.to_string())
                 .collect()
         });
+        let offer = self.last(name).map(|(_, offer)| offer);
+        let networks = offer.map_or(&[][..], |offer| &offer.networks);
         Line {
             name: name.clone(),
             group: profile.and_then(|profile| profile.group.clone()),
@@ -86,6 +91,13 @@ impl Service {
                 })
                 .collect(),
             servers: servers.unwrap_or_default(),
+            networks: networks.iter().take(SHOWN).copied().collect(),
+            networks_in_all: networks.len(),
+            dns: offer.map_or_default(|offer| offer.dns.clone()),
+            guard: self.store.settings().guard(name),
+            since: last
+                .and_then(|node| node.since)
+                .map(|since| since.elapsed().as_secs()),
             condition,
             agreed: id
                 .and_then(|id| self.engine.health(id, Instant::now())?.agreed)

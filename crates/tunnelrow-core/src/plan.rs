@@ -37,13 +37,15 @@ pub struct Entry {
     pub guarded: bool,
 }
 
-/// A VPN that is switched on, in the order in which they were.
+/// A VPN that counts, in the order in which they were switched on.
 #[derive(Debug, Clone)]
 pub struct Active<'a> {
     pub name: &'a Name,
     pub offer: &'a Offer,
     /// It does not answer any more.
     pub lost: bool,
+    /// False for one that is off and still stops its traffic.
+    pub on: bool,
 }
 
 /// Networks with what happens to them. The longest network that holds an address counts.
@@ -128,13 +130,22 @@ impl Table {
             .max_by_key(|entry| entry.network.prefix_len())
     }
 
-    fn own(&mut self, active: &[Active<'_>], guard: Guard) {
+    fn own(&mut self, active: &[Active<'_>], settings: &Settings) {
+        let guard = |vpn: &Active<'_>| {
+            settings
+                .otherwise
+                .guard
+                .unwrap_or_else(|| settings.guard(vpn.name))
+        };
+        let counts = |vpn: &&Active<'_>| !(vpn.lost && guard(vpn) == Guard::Never);
         // Of two VPNs with the same network the one that was switched on first keeps it.
-        for vpn in active
-            .iter()
-            .rev()
-            .filter(|vpn| !(vpn.lost && guard == Guard::Never))
-        {
+        for vpn in active.iter().rev().filter(counts) {
+            let way = if vpn.on {
+                Way::Through(vpn.name.clone())
+            } else {
+                Way::Block
+            };
+            let guarded = guard(vpn) != Guard::Never;
             let mut networks: Vec<IpNet> = vpn.offer.networks.clone();
             let (most4, most6) = (most_of(&networks, false), most_of(&networks, true));
             // A VPN for everything that knows only one family would let the other one out.
@@ -147,9 +158,9 @@ impl Table {
             for network in networks {
                 self.fill(Entry {
                     network,
-                    way: Way::Through(vpn.name.clone()),
+                    way: way.clone(),
                     reason: Reason::Own(vpn.name.clone()),
-                    guarded: guard != Guard::Never,
+                    guarded,
                 });
             }
         }
@@ -189,14 +200,19 @@ impl Table {
 }
 
 /// Where a target leads now. `None` when the rule does not count at the moment.
-fn resolve(target: &Target, guard: Guard, active: &[Active<'_>]) -> Option<(Way, bool)> {
+fn resolve(
+    target: &Target,
+    guard: Option<Guard>,
+    settings: &Settings,
+    active: &[Active<'_>],
+) -> Option<(Way, bool)> {
     let name = match target {
         Target::Direct => return Some((Way::Direct, false)),
         Target::Block => return Some((Way::Block, true)),
         Target::Through(name) => name,
     };
-    let vpn = active.iter().find(|vpn| vpn.name == name);
-    match (vpn, guard) {
+    let guard = guard.unwrap_or_else(|| settings.guard(name));
+    match (active.iter().find(|vpn| vpn.on && vpn.name == name), guard) {
         (Some(vpn), Guard::Never) if vpn.lost => None,
         (Some(vpn), _) => Some((Way::Through(vpn.name.clone()), guard != Guard::Never)),
         (None, Guard::Always) => Some((Way::Block, true)),
@@ -219,14 +235,15 @@ pub fn plan(settings: &Settings, active: &[Active<'_>], local: &[IpNet]) -> Tabl
         table.fill(entry);
     }
     let target = settings.otherwise.target.as_ref();
-    let chosen = target.and_then(|target| resolve(target, settings.otherwise.guard, active));
+    let chosen =
+        target.and_then(|target| resolve(target, settings.otherwise.guard, settings, active));
     if let Some((way, guarded)) = &chosen {
         for entry in everything(way.clone(), Reason::Otherwise, *guarded) {
             table.fill(entry);
         }
     }
     if target.is_none() {
-        table.own(active, settings.otherwise.guard);
+        table.own(active, settings);
     } else {
         // Small networks of a VPN still go through it: only the rest was decided by hand.
         let small: Vec<(&Active<'_>, Offer)> = active
@@ -248,13 +265,14 @@ pub fn plan(settings: &Settings, active: &[Active<'_>], local: &[IpNet]) -> Tabl
                 name: vpn.name,
                 offer,
                 lost: vpn.lost,
+                on: vpn.on,
             })
             .collect();
-        table.own(&small, settings.otherwise.guard);
+        table.own(&small, settings);
     }
     table.local(local);
     for (at, rule) in settings.rules.iter().enumerate().rev() {
-        let Some((way, guarded)) = resolve(&rule.to, rule.guard, active) else {
+        let Some((way, guarded)) = resolve(&rule.to, rule.guard, settings, active) else {
             continue;
         };
         let What::Networks(networks) = &rule.what;
@@ -292,7 +310,7 @@ mod tests {
         Rule {
             what: What::Networks(vec![network.parse().unwrap()]),
             to,
-            guard,
+            guard: Some(guard),
         }
     }
 
@@ -325,6 +343,7 @@ mod tests {
                     name,
                     offer,
                     lost: *lost,
+                    on: true,
                 })
                 .collect();
             let local: Vec<IpNet> = local.iter().map(|text| text.parse().unwrap()).collect();
@@ -437,7 +456,7 @@ mod tests {
             let rest = Settings {
                 otherwise: Otherwise {
                     target: Some(through("vpn")),
-                    guard,
+                    guard: Some(guard),
                 },
                 ..Settings::default()
             };
@@ -462,7 +481,7 @@ mod tests {
         let settings = Settings {
             otherwise: Otherwise {
                 target: Some(through("other")),
-                guard: Guard::WhileOn,
+                guard: None,
             },
             ..Settings::default()
         };
@@ -477,6 +496,57 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_vpn_says_itself_what_happens_without_it() {
+        let work = name("work");
+        let own = offer(&["10.9.0.0/16"]);
+        for (guard, on, lost, wanted) in [
+            (Guard::WhileOn, true, true, "work!"),
+            (Guard::Never, true, true, "direct"),
+            (Guard::Never, true, false, "work"),
+            (Guard::Always, false, false, "block!"),
+        ] {
+            let settings = Settings {
+                guards: [(work.clone(), guard)].into(),
+                ..Settings::default()
+            };
+            let table = plan(
+                &settings,
+                &[Active {
+                    name: &work,
+                    offer: &own,
+                    lost,
+                    on,
+                }],
+                &[],
+            );
+            assert_eq!(at(&table, "10.9.0.1"), wanted, "{guard:?}");
+            let rule = rule("1.1.1.1/32", through("work"), Guard::WhileOn);
+            let settings = Settings {
+                rules: vec![Rule {
+                    guard: None,
+                    ..rule
+                }],
+                ..settings
+            };
+            let table = plan(
+                &settings,
+                &[Active {
+                    name: &work,
+                    offer: &own,
+                    lost,
+                    on,
+                }],
+                &[],
+            );
+            assert_eq!(
+                at(&table, "1.1.1.1"),
+                wanted,
+                "a rule through it, {guard:?}"
+            );
+        }
+    }
+
     proptest! {
         /// The table is made of longest networks. A plain walk through the rules has to say the same.
         #[test]
@@ -488,7 +558,7 @@ mod tests {
                 // Few different bits, so that networks lie in each other.
                 let network = Ipv4Net::new((bits & 0xc3c3_c3c3).into(), *length).unwrap().trunc();
                 let to = [Target::Direct, Target::Block, through("vpn")][usize::from(*to)].clone();
-                Rule { what: What::Networks(vec![network.into()]), to, guard: Guard::WhileOn }
+                Rule { what: What::Networks(vec![network.into()]), to, guard: None }
             }).collect();
             let settings = Settings { rules, ..Settings::default() };
             let table = On(vec![(name("vpn"), offer(&[]), false)]).plan(&settings, &[]);

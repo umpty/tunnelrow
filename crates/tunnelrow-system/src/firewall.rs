@@ -162,7 +162,7 @@ mod tests {
         };
         let name = "vpn".parse().unwrap();
         let mut settings = Settings::default();
-        settings.otherwise.guard = guard;
+        settings.otherwise.guard = Some(guard);
         Arrangement {
             table: plan(
                 &settings,
@@ -170,6 +170,7 @@ mod tests {
                     name: &name,
                     offer: &offer,
                     lost: false,
+                    on: true,
                 }],
                 &["192.168.1.0/24".parse().unwrap()],
             ),

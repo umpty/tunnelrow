@@ -3,6 +3,7 @@
 use crate::text::Name;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub const MOST_RULES: usize = 1000;
 pub const MOST_HOPS: usize = 4;
@@ -39,8 +40,9 @@ pub enum What {
 pub struct Rule {
     pub what: What,
     pub to: Target,
+    /// `None`: as the VPN itself has it.
     #[serde(default)]
-    pub guard: Guard,
+    pub guard: Option<Guard>,
 }
 
 /// What happens to traffic that no rule is about.
@@ -51,7 +53,7 @@ pub struct Otherwise {
     #[serde(default)]
     pub target: Option<Target>,
     #[serde(default)]
-    pub guard: Guard,
+    pub guard: Option<Guard>,
 }
 
 /// VPNs one through another. The first one talks to its server directly, the last one lets the traffic out.
@@ -71,6 +73,9 @@ pub struct Settings {
     pub otherwise: Otherwise,
     #[serde(default)]
     pub chains: Vec<Chain>,
+    /// VPNs and chains for which it is not the usual choice.
+    #[serde(default)]
+    pub guards: BTreeMap<Name, Guard>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -88,6 +93,19 @@ pub enum BadSettings {
 }
 
 impl Settings {
+    /// What counts for a VPN when a rule says nothing about it.
+    pub fn guard(&self, name: &Name) -> Guard {
+        self.guards.get(name).copied().unwrap_or_default()
+    }
+
+    /// Forgets what is said about VPNs and chains that are gone.
+    pub fn tidy(&mut self, vpns: &[&Name]) {
+        let chains: Vec<Name> = self.chains.iter().map(|chain| chain.name.clone()).collect();
+        self.guards.retain(|name, guard| {
+            *guard != Guard::default() && (vpns.contains(&name) || chains.contains(name))
+        });
+    }
+
     /// Checks that everything named exists. `vpns` are the names of the VPNs that are there.
     pub fn check(&self, vpns: &[&Name]) -> Result<(), BadSettings> {
         if self.rules.len() > MOST_RULES || self.chains.len() > MOST_RULES {
@@ -171,7 +189,7 @@ mod tests {
         );
         let rest = |name: &Name| Otherwise {
             target: Some(Target::Through(name.clone())),
-            guard: Guard::default(),
+            guard: None,
         };
         assert_eq!(
             Settings {
@@ -192,7 +210,7 @@ mod tests {
         let empty = Rule {
             what: What::Networks(Vec::new()),
             to: Target::Block,
-            guard: Guard::default(),
+            guard: None,
         };
         assert_eq!(
             Settings {
