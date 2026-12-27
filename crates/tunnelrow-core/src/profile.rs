@@ -184,8 +184,9 @@ pub struct WireGuard {
 
 /// How a VPN is spoken to. How to add one is in `docs/architecture.md`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum Kind {
+    #[serde(rename = "wireguard")]
     WireGuard(WireGuard),
     /// Only for tests: it connects to nothing, asks for a password, and answers by itself.
     #[cfg(feature = "made-up")]

@@ -45,6 +45,8 @@ pub struct System {
     routes: BTreeSet<Route>,
     /// How the routes show in the list of the system, without those into our interface.
     listed: BTreeSet<String>,
+    /// Some of them are gone, so all are added again.
+    again: bool,
     dns: Option<Dns>,
     /// Holds the DNS servers in the store. They leave it when this program ends, however it ends.
     store: Option<Child>,
@@ -269,14 +271,14 @@ fn routes(table: &Table, link: &Link, six: bool) -> BTreeSet<(IpNet, Option<IpAd
     routes
 }
 
-/// The routes of the system: where to, over what, which kind and which card.
+/// The routes of the system: where to, over what and which card.
 fn listed(own: &str) -> BTreeSet<String> {
     run("netstat", &["-rn"], None)
         .unwrap_or_default()
         .lines()
         .map(|line| line.split_whitespace().take(4).collect::<Vec<_>>())
         .filter(|words| words.len() == 4 && words[3] != own)
-        .map(|words| words.join(" "))
+        .map(|words| [words[0], words[1], words[3]].join(" "))
         .collect()
 }
 
@@ -295,6 +297,7 @@ impl System {
             journal,
             routes: BTreeSet::new(),
             listed: BTreeSet::new(),
+            again: false,
             dns: None,
             store: None,
         }
@@ -454,7 +457,9 @@ impl System {
             // It can be gone already, with the network it belonged to.
             let _ = act(&route.with("delete"));
         }
-        for route in wanted.difference(&self.routes) {
+        let again = std::mem::take(&mut self.again);
+        let missing = |route: &&Route| again || !self.routes.contains(*route);
+        for route in wanted.iter().filter(missing) {
             if act(&route.with("add"))?.contains("File exists") {
                 act(&route.with("change"))?;
             }
@@ -475,7 +480,7 @@ impl System {
         let now = listed(&self.interface);
         let complete = self.listed.is_subset(&now);
         if !complete {
-            self.routes.clear();
+            self.again = true;
         }
         complete
     }
