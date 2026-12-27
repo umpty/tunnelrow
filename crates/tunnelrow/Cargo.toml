@@ -1,0 +1,15 @@
+[package]
+name = "tunnelrow"
+description = "Runs several VPNs at the same time, each for its own part of the traffic, also one through another"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+tunnelrow-core.workspace = true
+
+[lints]
+workspace = true
