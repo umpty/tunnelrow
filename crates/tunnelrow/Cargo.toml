@@ -25,12 +25,12 @@ serde_json.workspace = true
 thiserror.workspace = true
 tunnelrow-client.workspace = true
 tunnelrow-core.workspace = true
-tunnelrow-lab = { workspace = true, optional = true }
 zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 nix.workspace = true
 signal-hook.workspace = true
+tunnelrow-lab = { workspace = true, optional = true }
 tunnelrow-system.workspace = true
 
 [dev-dependencies]
