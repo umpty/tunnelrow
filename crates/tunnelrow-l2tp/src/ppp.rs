@@ -743,7 +743,7 @@ mod tests {
     fn a_hash_answers_a_challenge() {
         let mut talk = Scene::new();
         talk.agree(HASHED);
-        assert!(talk.say(CHAP, REQUEST, 5, &[9, 1]).is_empty());
+        assert_eq!(talk.say(CHAP, REQUEST, 5, &[9, 1]).len(), 0);
         let back = talk.say(CHAP, REQUEST, 5, &[2, 1, 2, b's']);
         assert_eq!(back[0][6], 16);
         assert_eq!(back[0][7..23], password::chap(5, b"pw", &[1, 2]));
@@ -769,7 +769,7 @@ mod tests {
         let id = talk.ppp.link.id;
         let back = talk.say(LINK, REJECT, id, &[5, 6, 0, 0, 0, 0]);
         assert_eq!(back[0][6..], [1, 4, 5, 113]);
-        assert!(talk.say(LINK, NAK, id, &[1, 4, 1, 1]).is_empty());
+        assert_eq!(talk.say(LINK, NAK, id, &[1, 4, 1, 1]).len(), 0);
     }
 
     #[test]
