@@ -45,8 +45,12 @@ hdiutil detach -quiet "$mount"
 codesign --verify --strict "$app"
 is "the program has both parts" "tunnelrow tunnelrow-app" "$(ls "$app/Contents/MacOS" | xargs)"
 
+# The first picture can make the system ask whether pictures are allowed, over everything else. A person clicks Allow.
+picture first
+sleep 3
+osascript -e 'tell application "System Events" to tell process "UserNotificationCenter" to click button "Allow" of window 1' > /dev/null || true
 open "$app"
-sleep 5
+sleep 8
 picture empty
 is "a window is there without the service" 1 "$(ask 'count windows')"
 sudo "$app/Contents/MacOS/tunnelrow" service install
@@ -73,6 +77,17 @@ echo "menu: $names"
 is "the menu has what is on first" "1 on, quiet" "$(echo "$names" | cut -d, -f1-2 | sed 's/^ *//')"
 ask 'key code 53' > /dev/null
 
+osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to true'
+sleep 2
+picture dark
+printf 'client\nremote 192.0.2.1\nauth-user-pass\n<ca>\n%s\n</ca>\n' "$(openssl req -x509 -newkey rsa:2048 -nodes -keyout /dev/null -subj /CN=Test 2> /dev/null)" > "$work/signs-in.ovpn"
+if tr import "$work/signs-in.ovpn" > /dev/null 2>&1; then
+  tr on signs-in < /dev/null > /dev/null 2>&1
+  sleep 2
+  picture question
+  ask 'key code 53' > /dev/null
+  tr off signs-in
+fi
 usage | tee "$out/start.txt"
 for _ in $(seq $((minutes * 2))); do
   curl --silent --max-time 20 --output /dev/null http://198.51.100.1/size/2000000
