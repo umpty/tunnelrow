@@ -5,7 +5,7 @@ use crate::channel::{
 };
 use crate::data::{self, Cipher, Keys, frame, unframe};
 use crate::push::Pushed;
-use crate::trust;
+use crate::trust::{self, BadCertificate};
 use crate::wrap::{HEAD, Wrap};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -84,7 +84,10 @@ enum Asked {
 
 pub struct Session {
     profile: OpenVpn,
-    config: Arc<rustls::ClientConfig>,
+    /// Made once everything for it is known.
+    config: Option<Arc<rustls::ClientConfig>>,
+    private_key: Option<SecretText>,
+    passphrase: Option<SecretText>,
     tunnel_key: Option<SecretText>,
     servers: Vec<SocketAddr>,
     at: usize,
@@ -117,9 +120,6 @@ fn text(secret: Option<&SecretText>) -> &str {
 
 impl Session {
     pub fn new(start: Start<'_>) -> Result<Self, String> {
-        let key = start.texts.get(&Purpose::PrivateKey);
-        let config = trust::config(start.profile, key.map(SecretText::text))
-            .map_err(|error| error.to_string())?;
         let tunnel_key = start.texts.get(&Purpose::TunnelKey).cloned();
         let hidden = start
             .profile
@@ -133,7 +133,9 @@ impl Session {
             .get(&Purpose::User)
             .map(|user| user.text().to_owned());
         Ok(Self {
-            config,
+            config: None,
+            private_key: start.texts.get(&Purpose::PrivateKey).cloned(),
+            passphrase: start.texts.get(&Purpose::Passphrase).cloned(),
             tunnel_key,
             servers: start.servers,
             at: 0,
@@ -154,6 +156,14 @@ impl Session {
 
     /// What has to be known before connecting, if anything is missing.
     fn missing(&self) -> Option<(Asked, Question)> {
+        let locked = self
+            .private_key
+            .as_ref()
+            .is_some_and(|key| trust::is_locked(key.text()));
+        if locked && self.passphrase.is_none() {
+            let (purpose, user) = (Purpose::Passphrase, None);
+            return Some((Asked::Text(purpose), Question::Text { purpose, user }));
+        }
         if !self.profile.signs_in || self.token.is_some() {
             return None;
         }
@@ -215,6 +225,19 @@ impl Session {
                 actions,
             );
         }
+        if self.config.is_none() {
+            let private = self.private_key.as_ref().map(SecretText::text);
+            let private = private.map(|key| (key, self.passphrase.as_ref().map(SecretText::text)));
+            match trust::config(&self.profile, private) {
+                Ok(config) => self.config = Some(config),
+                Err(BadCertificate::Passphrase) => {
+                    self.passphrase = None;
+                    actions.push(Action::Tell(News::Refused(Purpose::Passphrase)));
+                    return self.begin(now, actions);
+                }
+                Err(error) => return self.end(error.to_string(), actions),
+            }
+        }
         let made = self.connect(now);
         match made {
             Ok(connection) => {
@@ -226,6 +249,7 @@ impl Session {
     }
 
     fn connect(&self, now: Instant) -> Result<Connection, String> {
+        let config = self.config.as_ref().ok_or("its certificates are gone")?;
         let server = self.servers.get(self.at % self.servers.len().max(1));
         let server = *server.ok_or("it has no server")?;
         let hidden = self
@@ -249,7 +273,7 @@ impl Session {
             seconds: u32::try_from(since.unwrap_or_default().as_secs()).unwrap_or(u32::MAX),
             own,
             remote: None,
-            channels: vec![Channel::new(&self.config, 0, opening, now)?],
+            channels: vec![Channel::new(config, 0, opening, now)?],
             keys: Vec::new(),
             pushed: None,
             got: Pushed::default(),
@@ -306,8 +330,13 @@ impl Session {
         } else {
             "linux"
         };
+        // To servers of 2.4 this says that both of these are known, which they then choose.
+        let both = ["AES-256-GCM", "AES-128-GCM"]
+            .iter()
+            .all(|name| ciphers.contains(name));
+        let old = if both { "IV_NCP=2\n" } else { "" };
         let about = format!(
-            "IV_VER=2.6.0\nIV_PLAT={system}\nIV_PROTO={ABLE}\nIV_NCP=2\nIV_CIPHERS={}\nIV_LZO_STUB=1\nIV_COMP_STUB=1\nIV_COMP_STUBv2=1\nIV_SSO=webauth,openurl,crtext\nIV_GUI_VER=tunnelrow\n",
+            "IV_VER=2.6.0\nIV_PLAT={system}\nIV_PROTO={ABLE}\n{old}IV_CIPHERS={}\nIV_LZO_STUB=1\nIV_COMP_STUB=1\nIV_COMP_STUBv2=1\nIV_SSO=webauth,openurl,crtext\nIV_GUI_VER=tunnelrow\n",
             ciphers.join(":")
         );
         (options, about)
@@ -357,7 +386,7 @@ impl Session {
         let Stage::Tries(connection) = &mut self.stage else {
             return Ok(());
         };
-        let Some(message) = connection.wrap.open(data) else {
+        let (Some(config), Some(message)) = (&self.config, connection.wrap.open(data)) else {
             return Ok(());
         };
         match connection.remote {
@@ -373,8 +402,8 @@ impl Session {
             if connection.keys.is_empty() || message.key == 0 {
                 return Ok(());
             }
-            let channel = Channel::new(&self.config, message.key, SOFT_RESET, now)
-                .map_err(|_| Trouble::Again)?;
+            let channel =
+                Channel::new(config, message.key, SOFT_RESET, now).map_err(|_| Trouble::Again)?;
             connection.renewing(channel);
         }
         if !matches!(
@@ -642,7 +671,7 @@ impl Session {
     }
 
     fn act(&mut self, now: Instant, actions: &mut Vec<Action>) -> Result<(), Trouble> {
-        let Stage::Tries(connection) = &mut self.stage else {
+        let (Some(config), Stage::Tries(connection)) = (&self.config, &mut self.stage) else {
             return Ok(());
         };
         if let Some(pushed) = &connection.pushed {
@@ -666,8 +695,8 @@ impl Session {
                 let age = now.duration_since(newest.began);
                 if newest.is_agreed() && (age > RENEW || used) {
                     let key = newest.key % 7 + 1;
-                    let channel = Channel::new(&self.config, key, SOFT_RESET, now)
-                        .map_err(|_| Trouble::Again)?;
+                    let channel =
+                        Channel::new(config, key, SOFT_RESET, now).map_err(|_| Trouble::Again)?;
                     connection.renewing(channel);
                 } else if !newest.is_agreed() && age > PATIENCE * 3 {
                     return Err(Trouble::Again);
@@ -839,6 +868,9 @@ impl Adapter for Session {
             (Asked::Text(Purpose::User), Answer::Text { text, .. }) => {
                 self.user = Some(text.text().to_owned());
             }
+            (Asked::Text(Purpose::Passphrase), Answer::Text { text, .. }) => {
+                self.passphrase = Some(text);
+            }
             (Asked::Text(_), Answer::Text { text, .. }) => self.password = Some(text),
             (Asked::Code, Answer::Text { text, .. }) => self.code = Some(text),
             (Asked::Reply, Answer::Text { text, .. }) => {
@@ -879,7 +911,12 @@ pub(crate) fn fits(
     key: Option<&str>,
     tunnel_key: Option<&str>,
 ) -> Result<(), String> {
-    trust::config(profile, key).map_err(|error| error.to_string())?;
+    let mut open = profile.clone();
+    if key.is_some_and(trust::is_locked) {
+        // The passphrase is asked for when it is needed.
+        open.certificate = None;
+    }
+    trust::config(&open, key.map(|key| (key, None))).map_err(|error| error.to_string())?;
     let hidden = profile.hidden.zip(tunnel_key);
     if Wrap::new(hidden, profile.digest).is_none() {
         return Err("the key that hides the connection cannot be read".to_owned());

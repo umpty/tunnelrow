@@ -5,6 +5,7 @@ mod channel;
 mod data;
 pub mod import;
 mod keys;
+mod lzo;
 mod push;
 mod session;
 mod trust;

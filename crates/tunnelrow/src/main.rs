@@ -224,10 +224,10 @@ fn bring_in(paths: &[String], wish: &Wish<'_>, printer: &mut Printer) -> anyhow:
             "standard input has no name. Give one with --name"
         );
         for other in &files.others {
-            print::complain(&format!("{}: not a .conf file, left out", shown(other)));
+            print::complain(&format!("{}: not a file of a VPN, left out", shown(other)));
         }
         if files.found.is_empty() {
-            print::complain(&format!("{}: no .conf file in it", shown(path)));
+            print::complain(&format!("{}: no file of a VPN in it", shown(path)));
             failed = true;
         }
         for outcome in bring(&files, wish) {

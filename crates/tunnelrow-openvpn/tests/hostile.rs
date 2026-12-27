@@ -20,7 +20,7 @@ mod hostile {
     }
 
     fn openvpn(text: &str) -> (OpenVpn, BTreeMap<Purpose, SecretText>, Vec<(String, Why)>) {
-        let read = read("a".parse().unwrap(), None, text.as_bytes()).unwrap();
+        let read = read("a".parse().unwrap(), None, text.as_bytes(), &|_| None).unwrap();
         let (Kind::OpenVpn(openvpn), Secrets::Texts(texts)) = (read.profile.kind, read.secrets)
         else {
             panic!("another kind")
@@ -34,7 +34,7 @@ mod hostile {
     }
 
     fn problem(more: &str) -> Problem {
-        read("a".parse().unwrap(), None, file(more).as_bytes())
+        read("a".parse().unwrap(), None, file(more).as_bytes(), &|_| None)
             .unwrap_err()
             .problem
     }
@@ -171,8 +171,8 @@ mod hostile {
     proptest! {
         #[test]
         fn no_file_breaks_the_reader(text in "\\PC{0,200}", lines in proptest::collection::vec("(remote|proto|ca|<ca>|</ca>|cipher|route|auth|dev|key-direction|verify-x509-name|tls-auth)( [a-z0-9\"'.:/-]{0,9}){0,4}", 0..12)) {
-            let _ = read("a".parse().unwrap(), None, text.as_bytes());
-            let _ = read("a".parse().unwrap(), None, file(&lines.join("\n")).as_bytes());
+            let _ = read("a".parse().unwrap(), None, text.as_bytes(), &|_| None);
+            let _ = read("a".parse().unwrap(), None, file(&lines.join("\n")).as_bytes(), &|_| None);
         }
 
         #[test]

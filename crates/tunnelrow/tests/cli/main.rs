@@ -88,11 +88,11 @@ fn a_bad_file_is_named_and_shows_no_key() {
 #[test]
 fn a_folder_without_files_is_not_a_success() {
     let place = tempfile::tempdir().unwrap();
-    std::fs::write(place.path().join("client.ovpn"), "client\n").unwrap();
+    std::fs::write(place.path().join("client.txt"), "client\n").unwrap();
     let output = run(&["import", place.path().to_str().unwrap()], "");
     assert_eq!(output.status.code(), Some(1));
     assert!(
-        said(&output).contains("client.ovpn: not a .conf file, left out"),
+        said(&output).contains("client.txt: not a file of a VPN, left out"),
         "{}",
         said(&output)
     );
