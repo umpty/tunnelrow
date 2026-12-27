@@ -75,7 +75,9 @@ is "the copy belongs to root" "root root 755" "$(stat -c '%U %G %a' /usr/local/l
 is "a name of the company" 10.9.0.7 "$(address db.corp.example)"
 is "is reached through the VPN" 10.2.0.2 "$(curl --silent --max-time 5 http://10.9.0.53/)"
 is "other names go on" "$outside" "$(address one.one.one.one)"
-kill -9 "$(systemctl show --property MainPID --value tunnelrow)"
+crashed=$(systemctl show --property MainPID --value tunnelrow)
+kill -9 "$crashed"
+while [ -d "/proc/$crashed" ]; do sleep 0.05; done
 for _ in {1..100}; do [ "$(address db.corp.example)" != 10.9.0.7 ] || break; sleep 0.2; done
 is "systemd starts it again after a crash" 10.9.0.7 "$(address db.corp.example)"
 "$program" off work
