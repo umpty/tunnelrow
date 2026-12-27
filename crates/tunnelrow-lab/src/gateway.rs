@@ -169,6 +169,11 @@ impl Gateway {
         [header.ours, header.theirs].concat()
     }
 
+    /// Forgets the tunnel that was closed.
+    pub fn lets_go(&mut self) {
+        self.closed = None;
+    }
+
     /// Asks the client whether it is there.
     pub fn are_you_there(&mut self) -> Said {
         let body = [

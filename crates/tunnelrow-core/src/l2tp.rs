@@ -73,6 +73,8 @@ pub struct Device {
     /// What the user is asked, since nothing goes on without it.
     asked: Option<Purpose>,
     ended: bool,
+    /// It says goodbye, which is no news for anybody.
+    leaving: bool,
     /// The password worked before, so a server that refuses it may mean something else.
     proven: bool,
 }
@@ -102,6 +104,7 @@ impl Device {
             told: None,
             asked: None,
             ended: false,
+            leaving: false,
         }
     }
 
@@ -151,6 +154,9 @@ impl Device {
         let Some(state) = self.client.as_ref().map(Client::state) else {
             return;
         };
+        if self.leaving {
+            return;
+        }
         if self.told.as_ref() == Some(state) {
             return;
         }
@@ -284,6 +290,7 @@ impl Adapter for Device {
     }
 
     fn close(&mut self, now: Instant, actions: &mut Vec<Action>) {
+        self.leaving = true;
         let mut output = Vec::new();
         if let Some(client) = &mut self.client {
             client.close(now, &mut output);

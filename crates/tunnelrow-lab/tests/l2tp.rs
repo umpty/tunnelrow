@@ -6,7 +6,8 @@ mod l2tp {
     use std::collections::BTreeMap;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::time::{Duration, Instant};
-    use tunnelrow_core::adapter::State;
+    use tunnelrow_core::adapter::{Action, Adapter, State};
+    use tunnelrow_core::apart::{About, Apart, Order, Reply};
     use tunnelrow_core::engine::{Engine, Id, NEAR4, Output};
     use tunnelrow_core::import;
     use tunnelrow_core::kind::{Answer, News, Purpose, Question};
@@ -31,6 +32,8 @@ mod l2tp {
         engine: Engine,
         now: Instant,
         news: Vec<News>,
+        /// An adapter in another process, as the service has it.
+        apart: Option<(Id, Device)>,
     }
 
     fn settings() -> L2tp {
@@ -87,6 +90,7 @@ mod l2tp {
                 engine: Engine::default(),
                 now: Instant::now(),
                 news: Vec::new(),
+                apart: None,
             }
         }
 
@@ -152,6 +156,11 @@ mod l2tp {
                 self.now += Duration::from_millis(200);
                 let mut output = Vec::new();
                 self.engine.tick(self.now, &mut output);
+                if let Some((_, device)) = &mut self.apart {
+                    let mut actions = Vec::new();
+                    device.tick(self.now, &mut actions);
+                    output.extend(self.replies(actions));
+                }
                 self.carry(output);
             }
         }
@@ -188,10 +197,52 @@ mod l2tp {
                         }
                         self.news.push(news);
                     }
+                    Output::Order { tunnel, order } => {
+                        let mut line = Vec::new();
+                        order.write(&mut line).unwrap();
+                        let read = Order::read(&mut line.as_slice()).unwrap();
+                        assert_eq!(read, order);
+                        let (id, mut device) = self.apart.take().unwrap();
+                        assert_eq!(id, tunnel);
+                        let mut actions = Vec::new();
+                        read.act(&mut device, self.now, &mut actions);
+                        self.apart = Some((id, device));
+                        queue.extend(self.replies(actions));
+                    }
                     other => panic!("{other:?}"),
                 }
             }
             near
+        }
+
+        /// What the other process says, as the service takes it.
+        fn replies(&mut self, actions: Vec<Action>) -> Vec<Output> {
+            let mut output = Vec::new();
+            let Some((id, device)) = &self.apart else {
+                return output;
+            };
+            let id = *id;
+            let about = Reply::About(About::of(device, self.now));
+            let said = actions.into_iter().filter_map(Reply::from_action);
+            for reply in std::iter::once(about).chain(said).chain([Reply::Bye]) {
+                let mut line = Vec::new();
+                reply.write(&mut line).unwrap();
+                let read = Reply::read(&mut line.as_slice()).unwrap();
+                assert_eq!(read, reply);
+                match read {
+                    Reply::Send { to, data } => {
+                        let action = Action::Send { to, data };
+                        self.engine.perform(id, action, self.now, &mut output);
+                    }
+                    Reply::Receive(packet) => {
+                        self.engine.handed(id, packet, self.now, &mut output);
+                    }
+                    Reply::Tell(news) => output.push(Output::Tell { tunnel: id, news }),
+                    Reply::About(about) => self.engine.learn(id, about, self.now),
+                    Reply::Bye => {}
+                }
+            }
+            output
         }
 
         /// Changes how the server is, before the client comes.
@@ -441,6 +492,66 @@ mod l2tp {
         assert_eq!(lab.world.wire, before);
         lab.answer(id, answer(PASSWORD));
         assert_eq!(lab.state(id), State::Up);
+    }
+
+    #[test]
+    fn it_does_the_same_in_another_process() {
+        let mut lab = Lab::new();
+        for _ in 0..2 {
+            let texts = known(SECRET, PASSWORD);
+            let (server, local) = (GATEWAY.parse().unwrap(), MACHINE.parse().unwrap());
+            let device = Device::new(settings(), everything(), texts, server, local, 1500);
+            let end = Apart::new(device.servers(), lab.now);
+            let id = lab
+                .engine
+                .add(Box::new(end), everything(), None, 1500)
+                .unwrap();
+            lab.apart = Some((id, device));
+            lab.wait(Duration::from_secs(2));
+            assert_eq!(lab.state(id), State::Up);
+            lab.everything_through(id);
+            let most = usize::from(lab.engine.mtu(id).unwrap()) - 28;
+            assert_eq!(lab.ask(&vec![b'x'; most]).unwrap(), GATEWAY.as_bytes());
+            lab.engine.renew();
+            // The keys stay until the server answered, and then they go too.
+            lab.carry(vec![Output::Order {
+                tunnel: id,
+                order: Order::Leave,
+            }]);
+            let (_, mut device) = lab.apart.take().unwrap();
+            let mut actions = Vec::new();
+            assert!(device.leave(lab.now, &mut actions));
+            let sent = |action: &&Action| matches!(action, Action::Send { .. });
+            assert_eq!(actions.iter().filter(sent).count(), 4);
+            assert!(device.leave(lab.now, &mut actions));
+            lab.engine.remove(id);
+            // The next one comes when the server has let go.
+            lab.change(Gateway::lets_go);
+        }
+    }
+
+    #[test]
+    fn a_goodbye_ends_without_an_answer_too() {
+        let mut lab = Lab::new();
+        let texts = known(SECRET, PASSWORD);
+        let (server, local) = (GATEWAY.parse().unwrap(), MACHINE.parse().unwrap());
+        let mut device = Device::new(settings(), everything(), texts, server, local, 1500);
+        let id = lab.engine.add(
+            Box::new(Apart::new(device.servers(), lab.now)),
+            everything(),
+            None,
+            1500,
+        );
+        lab.apart = Some((id.unwrap(), device));
+        lab.wait(Duration::from_secs(2));
+        (_, device) = lab.apart.take().unwrap();
+        let mut actions = Vec::new();
+        device.close(lab.now, &mut actions);
+        actions.clear();
+        assert!(!device.leave(lab.now, &mut actions));
+        assert_eq!(actions, []);
+        assert!(device.leave(lab.now + Duration::from_secs(1), &mut actions));
+        assert_eq!(actions.len(), 4);
     }
 
     #[test]
