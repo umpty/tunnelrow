@@ -41,7 +41,7 @@ finish() {
   [ $? = 0 ] || cat "$work/log"
   if [ -n "${DEBUG:-}" ]; then cat "$work/log"; tr --json status; network; ip netns exec tr-one wg show; ip netns exec tr-net ip route; fi
   [ -z "$service" ] || kill -9 "$service" 2> /dev/null || true
-  for name in home net one two web; do
+  for name in home net one two web guest; do
     ip netns pids "tr-$name" 2> /dev/null | xargs --no-run-if-empty kill -9 || true
     ip netns del "tr-$name" 2> /dev/null || true
   done
@@ -93,6 +93,31 @@ leaked() {
 }
 
 wire() { ip -n tr-net link add "$1" type veth peer name eth0 netns "tr-$1"; }
+
+# Sends all the time, as programs do that were there before the VPN: over the table, and past it at the network card.
+send_all_the_time() {
+  ip netns exec tr-home python3 - << 'END' &
+import itertools, socket, time
+def make(family, card=None):
+    s = socket.socket(family, socket.SOCK_DGRAM)
+    s.setblocking(False)
+    if card: s.setsockopt(socket.SOL_SOCKET, 25, card)
+    return s
+four, six = socket.AF_INET, socket.AF_INET6
+senders = [(make(four), ("198.51.100.1", 9)), (make(four, b"eth0"), ("198.51.100.1", 9)), (make(four), ("198.51.100.53", 53)), (make(four, b"eth0"), ("192.168.7.1", 53))]
+try: senders += [(make(six), ("2001:db8:f::1", 9)), (make(six, b"eth0"), ("2001:db8:f::1", 9))]
+except OSError: pass
+for _ in itertools.count():
+    for s, to in senders:
+        # A question for the DNS that can be answered: 198.51.100.53 looks at what comes.
+        try: s.sendto(b"\0\1\1\0\0\1\0\0\0\0\0\0\3one\7example\3com\0\0\1\0\1", to)
+        except OSError: pass
+    time.sleep(0.01)
+END
+  sender=$!
+}
+stop_sending() { kill "$sender"; wait "$sender" 2> /dev/null || true; }
+servers='> 203.0.11[34].1.51820: UDP'
 
 for name in home net one two web; do
   ip netns add "tr-$name"
@@ -148,6 +173,7 @@ file two 203.0.114.1 two
 file one one.example.com one-name
 file two two.example.com two-name
 
+for _ in {1..100}; do [ "$(get 198.51.100.1 1)" = nothing ] || break; sleep 0.1; done
 watch_wire
 get 198.51.100.1 > /dev/null
 is "the watcher sees what goes directly" seen "$([ "$(leaked 2> /dev/null)" -gt 3 ] && echo seen)"
@@ -219,6 +245,176 @@ tr service repair
 same "the network is as before after a repair without the service"
 start
 tr off --all
+
+echo "== the service stops and starts as for an update"
+# A home network, whose DNS server is near and still not asked.
+ip -n tr-home address add 192.168.7.2/24 dev eth0
+ip -n tr-net address add 192.168.7.1/24 dev home
+sleep 1
+tr on one
+is "goes out at the server" 203.0.113.1 "$(get 198.51.100.1)"
+send_all_the_time
+sleep 0.5
+watch_wire
+kill "$service"
+wait "$service" || true
+sleep 1
+start
+for _ in {1..50}; do [ "$(get 198.51.100.1 1)" != 203.0.113.1 ] || break; sleep 0.1; done
+is "the VPN is on again" 203.0.113.1 "$(get 198.51.100.1)"
+is "nothing leaked" 0 "$(leaked "$servers")"
+
+echo "== another program throws the firewall away"
+home nft flush ruleset
+sleep 6
+is "the guard is back" 1 "$(home nft list tables | grep -c tunnelrow)"
+is "and it is said" true "$(tr --json status | jq .disturbed)"
+watch_wire
+crash
+sleep 1
+is "nothing leaked when the service dies then" 0 "$(leaked "$servers")"
+start
+home ip rule delete pref 5290
+printf 'nameserver 198.51.100.53\n' > /etc/netns/tr-home/resolv.conf
+sleep 6
+is "the way into the VPN is back" 203.0.113.1 "$(get 198.51.100.1)"
+is "names are looked up inside again" 203.0.113.1 "$(get web.example.com)"
+
+echo "== the file with the VPNs is damaged"
+for damage in cut newer; do
+  tr on one 2> /dev/null || true
+  cp /var/lib/tunnelrow/state.json /var/lib/tunnelrow/keys.json "$work/"
+  crash
+  if [ "$damage" = cut ]; then head -c 100 "$work/state.json"; else jq '.version = 99' "$work/state.json"; fi > /var/lib/tunnelrow/state.json
+  watch_wire
+  start
+  sleep 1
+  is "nothing gets out when it is $damage" 0 "$(leaked "$servers")"
+  is "it says why" 1 "$(tr status 2>&1 | grep -c "Everything stays stopped until that is repaired")"
+  is "nothing is changed meanwhile" 1 "$(tr import "$work/two.conf" 2>&1 | grep -c "Everything stays stopped")"
+  crash
+  cp "$work/state.json" /var/lib/tunnelrow/state.json
+  start
+  for _ in {1..50}; do [ "$(get 198.51.100.1 1)" != 203.0.113.1 ] || break; sleep 0.1; done
+  is "all is well when it is repaired" 203.0.113.1 "$(get 198.51.100.1)"
+done
+stop_sending
+crash
+echo '{' > /var/lib/tunnelrow/state.json
+start
+tr off --all
+is "the user can begin empty" 192.0.2.2 "$(get 198.51.100.1)"
+is "the old file is kept" 1 "$(find /var/lib/tunnelrow -name 'state.json.old-1' | wc -l)"
+crash
+rm -f /var/lib/tunnelrow/*.old-*
+cp "$work/state.json" /var/lib/tunnelrow/state.json
+cp "$work/keys.json" /var/lib/tunnelrow/keys.json
+start
+tr off --all
+
+echo "== everything in parts"
+all=$(grep -v AllowedIPs "$work/one.conf")
+printf '%s\nAllowedIPs = 0.0.0.0/1, 128.0.0.0/1\n' "$all" > "$work/halves.conf"
+printf '%s\nAllowedIPs = 0.0.0.0/5, 8.0.0.0/7, 11.0.0.0/8, 12.0.0.0/6, 16.0.0.0/4, 32.0.0.0/3, 64.0.0.0/2, 128.0.0.0/3, 160.0.0.0/5, 168.0.0.0/6, 172.0.0.0/12, 172.32.0.0/11, 172.64.0.0/10, 172.128.0.0/9, 173.0.0.0/8, 174.0.0.0/7, 176.0.0.0/4, 192.0.0.0/9, 192.128.0.0/11, 192.160.0.0/13, 192.169.0.0/16, 192.170.0.0/15, 192.172.0.0/14, 192.176.0.0/12, 192.192.0.0/10, 193.0.0.0/8, 194.0.0.0/7, 196.0.0.0/6, 200.0.0.0/5, 208.0.0.0/4\n' "$all" > "$work/public.conf"
+printf 'nameserver 192.168.7.1\n' > /etc/netns/tr-home/resolv.conf
+tr import "$work/halves.conf" "$work/public.conf" > /dev/null 2>&1
+send_all_the_time
+for parts in halves public; do
+  tr on "$parts"
+  watch_wire
+  is "names are looked up inside with $parts" 203.0.113.1 "$(get web.example.com)"
+  sleep 1
+  is "nothing leaked" 0 "$(leaked "$servers")"
+  tr off --all
+done
+stop_sending
+is "a VPN whose DNS servers are not asked is named" 1 "$(printf '%s\nAllowedIPs = 10.9.0.0/16\n' "$all" > "$work/work.conf"; tr import "$work/work.conf" > /dev/null 2>&1; tr on work 2>&1 | grep -c "its DNS servers are not asked")"
+tr off --all
+printf 'nameserver 198.51.100.53\nsearch home.example\n' > /etc/netns/tr-home/resolv.conf
+
+echo "== a hostile network with the addresses of a company"
+tr guard work always
+ip -n tr-home address add 10.9.0.5/24 dev eth0
+ip -n tr-net address add 10.9.0.7/24 dev home
+sleep 1.5
+watch_wire
+get 10.9.0.7 1 > /dev/null
+is "nothing leaked" 0 "$(leaked)"
+is "it says what happens" 1 "$(tr which 10.9.0.7 | grep -c "it is blocked")"
+ip -n tr-home address delete 10.9.0.5/24 dev eth0
+ip -n tr-net address delete 10.9.0.7/24 dev home
+tr guard work while-on
+
+echo "== a machine behind this one"
+ip netns add tr-guest
+ip -n tr-home link add guest type veth peer name eth0 netns tr-guest
+ip -n tr-home address add 10.55.0.1/24 dev guest
+ip -n tr-home link set guest up
+ip -n tr-guest address add 10.55.0.2/24 dev eth0
+ip -n tr-guest link set eth0 up
+ip -n tr-guest route add default via 10.55.0.1
+home sysctl -qw net.ipv4.ip_forward=1
+ip -n tr-net route add 10.55.0.0/24 via 192.0.2.2
+sleep 1
+tr on one
+crash
+watch_wire
+ip netns exec tr-guest curl --silent --max-time 2 http://198.51.100.1/ || true
+is "nothing of it gets past" 0 "$(leaked "$servers")"
+start
+tr off --all
+home sysctl -qw net.ipv4.ip_forward=0
+ip netns delete tr-guest
+
+echo "== what belongs to others"
+home ip rule add pref 5290 from 192.0.2.77 lookup main
+tr on one
+crash
+tr service repair
+is "a rule of somebody else stays" 1 "$(home ip rule | grep -c 192.0.2.77)"
+is "ours do not" 0 "$(home ip rule | grep -c 'lookup 5290' || true)"
+home ip rule delete pref 5290 from 192.0.2.77
+start
+tr off --all
+
+echo "== without IPv6"
+home sysctl -qw net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1
+tr on one
+is "it works" 203.0.113.1 "$(get 198.51.100.1)"
+tr off --all
+home sysctl -qw net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0
+ip -n tr-home address add 2001:db8:0::2/64 dev eth0 nodad 2> /dev/null || true
+ip -n tr-home route replace default via 2001:db8:0::fe
+sleep 1
+
+echo "== many networks"
+python3 - "$work/many.conf" << 'END'
+import sys
+nets = [f"{11 + at // 65536}.{at // 256 % 256}.{at % 256}.0/24" for at in range(0, 8192, 2)]
+open(sys.argv[1], "w").write(", ".join(nets))
+END
+printf '%s\nAllowedIPs = %s\n' "$all" "$(cat "$work/many.conf")" > "$work/lots.conf"
+tr import "$work/lots.conf" > /dev/null 2>&1
+began=$SECONDS
+tr on lots
+is "4096 networks take less than 5 s" yes "$([ $((SECONDS - began)) -lt 5 ] && echo yes)"
+tr off --all
+python3 - << 'END' > "$work/answer"
+import json, socket
+def ask(what):
+    s = socket.socket(socket.AF_UNIX)
+    s.connect("/run/tunnelrow/control")
+    s.sendall(json.dumps(what).encode() + b"\n")
+    return json.loads(s.makefile().readline())
+now = ask({"settings": {}})["settings"]
+now["settings"]["rules"] = [{"what": {"networks": [f"{20 + rule}.{at // 256}.{at % 256}.0/24" for at in range(4000)]}, "to": "direct", "guard": None} for rule in range(50)]
+print(json.dumps(ask({"arrange": now})))
+END
+is "too many are refused" 1 "$(grep -c "networks at once" "$work/answer")"
+is "and it still answers" 0 "$(tr status > /dev/null 2>&1; echo $?)"
+ip -n tr-home address delete 192.168.7.2/24 dev eth0
+ip -n tr-net address delete 192.168.7.1/24 dev home
+sleep 1
 
 echo "== a VPN that may be passed by"
 tr guard one never
@@ -294,6 +490,7 @@ ip -n tr-home address add 192.0.2.9/24 dev eth0
 ip -n tr-home route replace default via 192.0.2.1 dev eth0
 for _ in {1..80}; do [ "$(get 198.51.100.1 1)" = nothing ] || break; sleep 0.1; done
 is "it goes on" 203.0.114.1 "$(get 198.51.100.1)"
+tr off --all
 kill "$service"
 wait "$service" || true
 is "stopping the service leaves no trace" 0 "$(network | grep -c -e tunnelrow -e 5290 -e 5280 -e 198.18 || true)"

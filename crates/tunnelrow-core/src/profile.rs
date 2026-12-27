@@ -276,6 +276,13 @@ impl Offer {
         if self.networks.len() > MOST_NETWORKS || self.excluded.len() > MOST_NETWORKS {
             return Err(BadProfile::ManyNetworks);
         }
+        // A server that lets nearly everything out is no VPN that somebody would want.
+        if [false, true]
+            .iter()
+            .any(|six| crate::plan::most_of(&self.excluded, *six))
+        {
+            return Err(BadProfile::Excluded);
+        }
         let least = if self.address(true).is_some() {
             1280
         } else {
@@ -371,6 +378,8 @@ pub enum BadProfile {
     SamePeer,
     #[error("it has more than {MOST_NETWORKS} networks")]
     ManyNetworks,
+    #[error("it lets most of the traffic out in the open")]
+    Excluded,
     #[error("the largest packet has to be between 576 and 9000 bytes, and at least 1280 with IPv6")]
     Mtu,
     #[error("its keys do not belong to it")]

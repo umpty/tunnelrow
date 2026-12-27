@@ -39,12 +39,17 @@ fn act(arguments: &[String]) -> Result<String, SystemError> {
     Ok(run("route", &arguments, None)?)
 }
 
+/// Each needs a process of its own, so more of them take too long to make.
+const MOST_ROUTES: usize = 5000;
+
 pub struct System {
     interface: String,
     journal: Journal,
     routes: BTreeSet<Route>,
     /// How the routes show in the list of the system, without those into our interface.
     listed: BTreeSet<String>,
+    /// Our rules as the packet filter shows them.
+    guard: Option<String>,
     dns: Option<Dns>,
     /// Holds the DNS servers in the store. They leave it when this program ends, however it ends.
     store: Option<Child>,
@@ -140,6 +145,10 @@ pub fn link(own: Option<&str>) -> Link {
             .and_then(|_| gateway(&six)),
         mtu: USUAL_MTU,
         resolvers: resolvers(),
+        astray: own.is_some()
+            && [&four, &six]
+                .iter()
+                .any(|text| field(text, "interface") == own),
         ..Link::default()
     };
     for found in interfaces(&run("ifconfig", &["-a"], None).unwrap_or_default()) {
@@ -266,7 +275,48 @@ fn routes(table: &Table, link: &Link, six: bool) -> BTreeSet<(IpNet, Option<IpAd
             routes.extend(halves(network).into_iter().map(|network| (network, None)));
         }
     }
-    routes
+    join(routes, &link.networks)
+}
+
+/// Two halves of a network that both lead into our interface need only one route, unless something else decides about
+/// the whole of it.
+fn join(
+    routes: BTreeSet<(IpNet, Option<IpAddr>)>,
+    connected: &[IpNet],
+) -> BTreeSet<(IpNet, Option<IpAddr>)> {
+    let (ours, others): (Vec<_>, Vec<_>) = routes
+        .into_iter()
+        .partition(|(_, gateway)| gateway.is_none());
+    let mut ours: BTreeSet<IpNet> = ours.into_iter().map(|(network, _)| network).collect();
+    let taken: BTreeSet<IpNet> = others
+        .iter()
+        .map(|(network, _)| *network)
+        .chain(connected.iter().copied())
+        .collect();
+    // The default route has to stay the one of the network, so the largest that is made is a half of everything.
+    for length in (2..=128).rev() {
+        let these: Vec<IpNet> = ours
+            .iter()
+            .filter(|network| network.prefix_len() == length)
+            .copied()
+            .collect();
+        for network in these {
+            let Some(whole) = network.supernet().filter(|whole| !taken.contains(whole)) else {
+                continue;
+            };
+            let parts = halves(&whole);
+            if parts.iter().all(|part| ours.contains(part)) {
+                for part in &parts {
+                    ours.remove(part);
+                }
+                ours.insert(whole);
+            }
+        }
+    }
+    ours.into_iter()
+        .map(|network| (network, None))
+        .chain(others)
+        .collect()
 }
 
 /// The routes of the system: where to, over what and which card.
@@ -295,6 +345,7 @@ impl System {
             journal,
             routes: BTreeSet::new(),
             listed: BTreeSet::new(),
+            guard: None,
             dns: None,
             store: None,
         }
@@ -343,6 +394,11 @@ impl System {
 
     /// Makes the system look like this. The guard is first, so that nothing leaves in between.
     pub fn apply(&mut self, arrangement: &Arrangement, link: &Link) -> Result<(), SystemError> {
+        if self.wanted(arrangement, link).len() > MOST_ROUTES {
+            return Err(SystemError::Unable(format!(
+                "more than {MOST_ROUTES} networks at once"
+            )));
+        }
         if firewall::needed(arrangement) {
             self.guard(&firewall::pf(arrangement, &self.interface, link))?;
         }
@@ -350,6 +406,7 @@ impl System {
         self.route(arrangement, link)?;
         self.answer(arrangement.dns.as_ref())?;
         if !firewall::needed(arrangement) {
+            self.guard = None;
             clear_firewall(&mut self.journal)?;
         }
         Ok(())
@@ -357,21 +414,31 @@ impl System {
 
     fn guard(&mut self, rules: &str) -> Result<(), SystemError> {
         let file = |error| SystemError::File("the journal", error);
-        let main = run("pfctl", &["-s", "rules"], None)?;
-        let loaded = main
-            .lines()
-            .any(|line| line.starts_with("anchor \"com.apple/*\""));
-        if !loaded && !main.trim().is_empty() {
-            return Err(SystemError::Unable("the packet filter of this Mac has rules without the anchor com.apple/*, so nothing can be guarded".to_owned()));
-        }
+        let main = main_rules()?;
+        let place = reached(&main).map_err(SystemError::Unable)?;
         self.journal
             .update(|changes| changes.firewall = true)
             .map_err(file)?;
-        if !loaded {
+        if place == Reached::Empty {
             // The system loads its rules at the first use. This is the file it would load.
             run("pfctl", &["-f", "/etc/pf.conf"], None)?;
+            let now = main_rules()?;
+            self.journal
+                .update(|changes| changes.loaded = Some(now))
+                .map_err(file)?;
         }
+        let is_new = anchored()?.trim().is_empty();
         run("pfctl", &["-a", ANCHOR, "-f", "-"], Some(rules))?;
+        self.guard = Some(anchored()?);
+        if is_new {
+            // Connections that another rule let through would go on without asking these.
+            let _ = run("pfctl", &["-F", "states"], None);
+        }
+        if !is_enabled() {
+            self.journal
+                .update(|changes| changes.token = None)
+                .map_err(file)?;
+        }
         if self.journal.changes.token.is_none() {
             let token = enable()?;
             self.journal
@@ -470,6 +537,16 @@ impl System {
             .map_err(file)
     }
 
+    /// False when another program took the guard away or made a way around it. The next arrangement puts it back.
+    pub fn holds(&mut self) -> bool {
+        let Some(guard) = &self.guard else {
+            return true;
+        };
+        is_enabled()
+            && anchored().is_ok_and(|now| now == *guard)
+            && main_rules().is_ok_and(|main| reached(&main) == Ok(Reached::Yes))
+    }
+
     /// Takes back the routes over the network of this machine, so that the next arrangement makes them again. One that
     /// was made for an address that is gone can still be there, and does not work.
     pub fn renew(&mut self) {
@@ -549,10 +626,10 @@ impl System {
         true
     }
 
-    /// Puts everything back.
-    pub fn restore(mut self) -> Result<(), SystemError> {
+    /// Puts everything back. `guard` leaves the firewall, for whoever comes after this.
+    pub fn restore(mut self, guard: bool) -> Result<(), SystemError> {
         self.close_store();
-        recover(self.journal, false).map(drop)
+        recover(self.journal, guard).map(drop)
     }
 }
 
@@ -580,6 +657,52 @@ fn enable() -> Result<String, SystemError> {
         .ok_or_else(|| SystemError::Unable("the packet filter could not be switched on".to_owned()))
 }
 
+/// Everything in the packet filter but the content of anchors: rules, and what changes addresses.
+fn main_rules() -> Result<String, SystemError> {
+    let rules = run("pfctl", &["-s", "rules"], None)?;
+    Ok(format!("{rules}\n{}", run("pfctl", &["-s", "nat"], None)?))
+}
+
+/// The rules of ours that are there.
+fn anchored() -> Result<String, SystemError> {
+    Ok(run("pfctl", &["-a", ANCHOR, "-s", "rules"], None)?)
+}
+
+fn is_enabled() -> bool {
+    run("pfctl", &["-s", "info"], None).is_ok_and(|text| text.contains("Status: Enabled"))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Reached {
+    Yes,
+    /// Nothing is loaded at all.
+    Empty,
+}
+
+/// Whether the packet filter asks our rules, before anything of the owner lets traffic pass. Rules of the owner are
+/// never replaced.
+fn reached(main: &str) -> Result<Reached, String> {
+    if main.trim().is_empty() {
+        return Ok(Reached::Empty);
+    }
+    let before = main
+        .lines()
+        .take_while(|line| !line.starts_with("anchor \"com.apple/*\""));
+    let first = before.clone().find(|line| {
+        line.starts_with("pass") && line.contains(" quick") && !line.contains(" on lo0")
+    });
+    if let Some(rule) = first {
+        let rule = tunnelrow_core::text::shown(rule);
+        return Err(format!(
+            "a rule of the packet filter lets traffic pass before it can be stopped: {rule}"
+        ));
+    }
+    if before.count() == main.lines().count() {
+        return Err("the packet filter of this Mac has rules without the anchor com.apple/*, so nothing can be stopped".to_owned());
+    }
+    Ok(Reached::Yes)
+}
+
 fn clear_firewall(journal: &mut Journal) -> Result<(), SystemError> {
     if !journal.changes.firewall {
         return Ok(());
@@ -595,8 +718,18 @@ fn clear_firewall(journal: &mut Journal) -> Result<(), SystemError> {
             "rules of tunnelrow are still in the packet filter".to_owned(),
         ));
     }
+    if journal.changes.loaded.is_some()
+        && journal.changes.loaded == main_rules().ok()
+        && !is_enabled()
+    {
+        // It was empty before us, nobody changed it since, and nobody else uses it.
+        for what in ["rules", "nat"] {
+            run("pfctl", &["-F", what], None)?;
+        }
+    }
     let clear = |changes: &mut crate::journal::Changes| {
         changes.firewall = false;
+        changes.loaded = None;
         changes.token = None;
     };
     journal
@@ -653,6 +786,69 @@ mod tests {
                 "192.168.1.0/24".parse().unwrap()
             ]
         );
+    }
+
+    #[test]
+    fn neighbours_need_one_route_and_nothing_else_changes() {
+        let net = |text: &str| text.parse::<IpNet>().unwrap();
+        let gateway = Some("192.168.1.1".parse().unwrap());
+        let ours = [
+            "1.0.0.0/8",
+            "2.0.0.0/8",
+            "3.0.0.0/8",
+            "10.9.1.0/25",
+            "10.9.1.128/25",
+            "20.0.0.0/9",
+            "20.128.0.0/9",
+            "0.0.0.0/1",
+            "128.0.0.0/1",
+        ];
+        let mut routes: BTreeSet<_> = ours.iter().map(|text| (net(text), None)).collect();
+        routes.insert((net("20.0.0.0/8"), gateway));
+        let joined = join(routes, &[net("10.9.1.0/24")]);
+        let left: Vec<String> = joined
+            .iter()
+            .filter(|(_, gateway)| gateway.is_none())
+            .map(|(network, _)| network.to_string())
+            .collect();
+        // A network that this machine is in, or that goes another way, keeps its halves.
+        assert_eq!(
+            left,
+            [
+                "0.0.0.0/1",
+                "1.0.0.0/8",
+                "2.0.0.0/7",
+                "10.9.1.0/25",
+                "10.9.1.128/25",
+                "20.0.0.0/9",
+                "20.128.0.0/9",
+                "128.0.0.0/1"
+            ]
+        );
+    }
+
+    #[test]
+    fn never_takes_the_place_of_rules_that_are_there() {
+        let usual = "scrub-anchor \"com.apple/*\" all fragment reassemble\nanchor \"com.apple/*\" all\n\nnat-anchor \"com.apple/*\" all\n";
+        assert_eq!(reached(usual), Ok(Reached::Yes));
+        assert_eq!(reached("\n\n"), Ok(Reached::Empty));
+        assert_eq!(
+            reached(&format!(
+                "pass quick on lo0 all\nblock drop quick from any to 192.0.2.1\n{usual}"
+            )),
+            Ok(Reached::Yes)
+        );
+        assert_eq!(
+            reached(&format!("{usual}pass out quick all\n")),
+            Ok(Reached::Yes)
+        );
+        for bad in [
+            "\nnat on feth0 from 172.30.0.0/16 to any -> (feth0)\n",
+            "block drop all\n",
+            &format!("pass out quick all flags S/SA keep state\n{usual}"),
+        ] {
+            assert!(reached(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

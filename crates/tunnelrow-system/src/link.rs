@@ -16,6 +16,8 @@ pub struct Link {
     pub networks: Vec<IpNet>,
     /// The DNS servers of that network, without ours.
     pub resolvers: Vec<IpAddr>,
+    /// A route for everything leads into our own interface, which somebody else made. Nothing finds its way out then.
+    pub astray: bool,
     /// Interfaces of other VPN programs.
     pub others: Vec<String>,
 }

@@ -1,10 +1,12 @@
 //! Making the network of this machine fit what is switched on.
 
+use super::CHECK;
 use super::{
     Active, Arrangement, DNS_PORT, DNS4, DNS6, Device, Dns, Endpoint, Guard, Id, Instant, IpAddr,
     Journal, Name, Offer, Protocol, Questions, Resolver, Server, Service, SocketAddr, System,
-    Table, Way, all4, down, firewall, journal_path, plan, platform, threads,
+    Table, Way, down, firewall, journal_path, plan, platform, threads,
 };
+use tunnelrow_core::plan::closed;
 use tunnelrow_system::device::wait_until_gone;
 
 impl Service {
@@ -54,15 +56,12 @@ impl Service {
 
     /// Who answers questions for the DNS, and which questions come to us at all.
     pub(super) fn resolvers(&mut self, table: &Table) -> (Vec<Resolver>, Option<Dns>) {
-        let whole = table
-            .entries()
-            .iter()
-            .find(|entry| entry.network == all4())
-            .map(|entry| entry.way.clone());
+        let whole = table.most().cloned();
         let mut resolvers = Vec::new();
         let mut domains = Vec::new();
         let mut servers: Vec<IpAddr> = Vec::new();
         self.dns_outside = false;
+        let mut unasked = Vec::new();
         let mut all = false;
         let mut six = [false; 2];
         for name in self.store.on().to_vec() {
@@ -72,7 +71,10 @@ impl Service {
             let default = whole == Some(Way::Through(name.clone()));
             all |= default && !offer.dns.is_empty();
             let outside = default && offer.dns.is_empty();
-            let useful = default || !offer.domains.is_empty();
+            let useful = default || !offer.domains.is_empty() && System::splits_dns();
+            if !useful && !offer.dns.is_empty() {
+                unasked.push(name.clone());
+            }
             if useful {
                 for server in &offer.dns {
                     six[usize::from(server.is_ipv6())] = true;
@@ -95,6 +97,7 @@ impl Service {
             }
             self.dns_outside |= outside;
         }
+        self.unasked = unasked;
         if six[0] {
             servers.push(DNS4.into());
         }
@@ -161,6 +164,9 @@ impl Service {
     }
 
     pub(super) fn arrange(&mut self) -> Result<(), String> {
+        if self.store.why_closed().is_some() {
+            return self.close_all();
+        }
         let table = self.table();
         let names = self
             .store
@@ -171,7 +177,8 @@ impl Service {
         let (resolvers, dns) = self.resolvers(&table);
         self.engine.arrange(table.clone(), names, resolvers);
         if table.entries().iter().all(|entry| entry.way == Way::Direct) && self.nodes.is_empty() {
-            return self.leave();
+            self.disturbed = false;
+            return self.leave(false);
         }
         let mtu = self
             .nodes
@@ -203,6 +210,51 @@ impl Service {
         result
     }
 
+    /// Nothing may leave while it is not known what was on. When nothing was held before, nothing is now.
+    fn close_all(&mut self) -> Result<(), String> {
+        if !self.held {
+            return Ok(());
+        }
+        let arrangement = Arrangement {
+            table: closed(&self.link.networks),
+            mtu: 1280,
+            // Nobody answers these. They do not go to the network either.
+            dns: Some(Dns {
+                servers: vec![DNS4.into()],
+                questions: Questions::All,
+            }),
+            ..Arrangement::default()
+        };
+        self.engine
+            .arrange(arrangement.table.clone(), Vec::new(), Vec::new());
+        let result = self.apply(&arrangement);
+        self.guarded = result.is_ok();
+        self.failed = result.is_err().then(Instant::now);
+        self.applied = result.is_ok().then(|| (arrangement, self.link.clone()));
+        result
+    }
+
+    /// Looks whether another program took something of the arrangement away, and puts it back.
+    pub(super) fn look_after(&mut self) {
+        let began = Instant::now();
+        if began < self.checked {
+            return;
+        }
+        let Some(system) = self.system.as_mut() else {
+            return;
+        };
+        let holds = system.holds();
+        // Very long lists take a while to look at.
+        self.checked = began + CHECK.max(began.elapsed() * 50);
+        if holds {
+            return;
+        }
+        self.log("another program changed the firewall, the routes or the DNS. They are put back");
+        self.disturbed = true;
+        self.applied = None;
+        self.report(Self::arrange);
+    }
+
     pub(super) fn apply(&mut self, arrangement: &Arrangement) -> Result<(), String> {
         if self.device.is_none() {
             let (device, reader) = Device::open()
@@ -230,7 +282,7 @@ impl Service {
     }
 
     /// Takes everything back that was changed in the system.
-    pub(super) fn leave(&mut self) -> Result<(), String> {
+    pub(super) fn leave(&mut self, guard: bool) -> Result<(), String> {
         self.applied = None;
         self.mtu = None;
         self.guarded = false;
@@ -245,7 +297,7 @@ impl Service {
         self.problem = None;
         self.failed = None;
         match self.system.take() {
-            Some(system) => system.restore().map_err(|error| {
+            Some(system) => system.restore(guard).map_err(|error| {
                 self.problem = Some(error.to_string());
                 error.to_string()
             }),

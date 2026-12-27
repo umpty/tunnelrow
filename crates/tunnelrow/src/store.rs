@@ -1,19 +1,21 @@
 //! The profiles, the settings and what is switched on, as the service keeps them.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use tunnelrow_core::kind::{Fingerprint, Purpose};
 use tunnelrow_core::profile::{MOST_VPNS, Offer, Profile, SecretText, Secrets};
-use tunnelrow_core::settings::{BadSettings, Settings, Target};
+use tunnelrow_core::settings::{BadSettings, Settings, Target, What};
 use tunnelrow_core::text::Name;
 use tunnelrow_system::journal::write_whole;
 use zeroize::Zeroizing;
 
 const VERSION: u32 = 1;
 const MOST_TRUSTED: usize = 4;
+/// In all rules and all VPNs that are on.
+const MOST_IN_ALL: usize = 50_000;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Kept {
@@ -37,6 +39,12 @@ pub(crate) enum StoreError {
     Newer(String),
     #[error("{0} is damaged: {1}")]
     Damaged(String, serde_json::Error),
+    #[error(
+        "{0}. Everything stays stopped until that is repaired, or until: tunnelrow off --all, which begins empty and keeps the old files"
+    )]
+    Closed(String),
+    #[error("more than {MOST_IN_ALL} networks at once")]
+    ManyNetworks,
     #[error("there is already something called {0}")]
     Taken(Name),
     #[error("there is no VPN or chain called {0}")]
@@ -59,6 +67,8 @@ pub(crate) struct Store {
     keys: BTreeMap<Name, Secrets>,
     /// Counts the changes of the settings, so that two windows do not overwrite each other.
     pub(crate) changes: u64,
+    /// Why the files cannot be read. What was on is not known then.
+    closed: Option<String>,
 }
 
 fn read(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
@@ -97,10 +107,83 @@ impl Store {
             kept,
             keys,
             changes: 0,
+            closed: None,
         })
     }
 
+    /// For when the files cannot be read. It knows nothing, says so, and changes nothing.
+    pub(crate) fn closed(directory: PathBuf, why: String) -> Self {
+        Self {
+            directory,
+            kept: Kept {
+                version: VERSION,
+                ..Kept::default()
+            },
+            keys: BTreeMap::new(),
+            changes: 0,
+            closed: Some(why),
+        }
+    }
+
+    pub(crate) fn why_closed(&self) -> Option<&String> {
+        self.closed.as_ref()
+    }
+
+    /// Puts files that cannot be read aside and begins empty.
+    pub(crate) fn begin_anew(&mut self) -> Result<(), StoreError> {
+        for name in ["state.json", "keys.json"] {
+            let path = self.directory.join(name);
+            let aside = (1..1000)
+                .map(|number| self.directory.join(format!("{name}.old-{number}")))
+                .find(|path| !path.exists());
+            let full = || io::Error::from(ErrorKind::AlreadyExists);
+            match aside
+                .ok_or_else(full)
+                .and_then(|aside| fs::rename(&path, aside))
+            {
+                Err(error) if error.kind() != ErrorKind::NotFound => {
+                    return Err(StoreError::File(path.display().to_string(), error));
+                }
+                _ => {}
+            }
+        }
+        *self = Self::open(self.directory.clone())?;
+        Ok(())
+    }
+
+    /// Refuses what would take too long to put in place.
+    fn fits(kept: &Kept) -> Result<(), StoreError> {
+        let on: BTreeSet<Name> = kept
+            .on
+            .iter()
+            .filter_map(|name| Self::behind(kept, name))
+            .flatten()
+            .collect();
+        let own = on.iter().filter_map(|name| {
+            let offer = kept.offers.get(name);
+            let profile = || kept.profiles.iter().find(|profile| profile.name == *name);
+            offer.or_else(|| Some(&profile()?.offer))
+        });
+        let rules = kept.settings.rules.iter().map(|rule| {
+            let What::Networks(networks) = &rule.what;
+            networks.len()
+        });
+        let count = own
+            .map(|offer| offer.networks.len() + offer.excluded.len())
+            .chain(rules)
+            .sum::<usize>();
+        if count > MOST_IN_ALL {
+            Err(StoreError::ManyNetworks)
+        } else {
+            Ok(())
+        }
+    }
+
     fn save(&mut self, kept: Kept) -> Result<(), StoreError> {
+        if let Some(why) = &self.closed {
+            return Err(StoreError::Closed(why.clone()));
+        }
+        Self::fits(&kept)?;
         let path = self.directory.join("state.json");
         let failed = |error| StoreError::File(path.display().to_string(), error);
         let text = serde_json::to_vec_pretty(&kept).map_err(|error| failed(error.into()))?;
@@ -186,6 +269,9 @@ impl Store {
     }
 
     fn save_keys(&mut self, keys: BTreeMap<Name, Secrets>) -> Result<(), StoreError> {
+        if let Some(why) = &self.closed {
+            return Err(StoreError::Closed(why.clone()));
+        }
         let path = self.directory.join("keys.json");
         let failed = |error| StoreError::File(path.display().to_string(), error);
         let text = Zeroizing::new(serde_json::to_vec(&keys).map_err(|error| failed(error.into()))?);
@@ -219,11 +305,14 @@ impl Store {
 
     /// The VPNs behind a name, from here outwards.
     pub(crate) fn hops(&self, name: &Name) -> Option<Vec<Name>> {
-        if self.profile(name).is_some() {
+        Self::behind(&self.kept, name)
+    }
+
+    fn behind(kept: &Kept, name: &Name) -> Option<Vec<Name>> {
+        if kept.profiles.iter().any(|profile| profile.name == *name) {
             return Some(vec![name.clone()]);
         }
-        self.kept
-            .settings
+        kept.settings
             .chains
             .iter()
             .find(|chain| chain.name == *name)
@@ -492,6 +581,67 @@ mod tests {
         again.add(profile.clone(), secrets, true).unwrap();
         assert_eq!(again.offer(&name), Some(&profile.offer));
         assert!(again.ended(&name).is_none());
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_read_changes_nothing_until_it_begins_anew() {
+        let (place, _) = with(&["a"]);
+        let state = place.path().join("state.json");
+        fs::write(&state, "{\"version\": 1, \"prof").unwrap();
+        let why = Store::open(place.path().to_owned())
+            .err()
+            .unwrap()
+            .to_string();
+        let mut store = Store::closed(place.path().to_owned(), why);
+        assert!(store.why_closed().unwrap().contains("damaged"));
+        let (profile, secrets) = vpn("b");
+        assert!(matches!(
+            store.add(profile, secrets, false),
+            Err(StoreError::Closed(_))
+        ));
+        assert!(matches!(
+            store.switch(Vec::new()),
+            Err(StoreError::Closed(_))
+        ));
+        assert_eq!(
+            fs::read_to_string(&state).unwrap(),
+            "{\"version\": 1, \"prof"
+        );
+        store.begin_anew().unwrap();
+        assert!(store.why_closed().is_none() && store.profiles().is_empty());
+        assert!(
+            place.path().join("state.json.old-1").exists()
+                && place.path().join("keys.json.old-1").exists()
+        );
+        let (profile, secrets) = vpn("b");
+        store.add(profile, secrets, false).unwrap();
+    }
+
+    #[test]
+    fn all_networks_together_have_a_limit() {
+        let (_place, mut store) = with(&["a"]);
+        let rule = |at: u32| tunnelrow_core::settings::Rule {
+            what: What::Networks(
+                (0..4000)
+                    .map(|low| {
+                        format!("{}.{}.{}.0/24", at + 1, low / 250, low % 250)
+                            .parse()
+                            .unwrap()
+                    })
+                    .collect(),
+            ),
+            to: Target::Direct,
+            guard: None,
+        };
+        let many = |count| Settings {
+            rules: (0..count).map(rule).collect(),
+            ..Settings::default()
+        };
+        store.arrange(many(12)).unwrap();
+        assert!(matches!(
+            store.arrange(many(13)),
+            Err(StoreError::ManyNetworks)
+        ));
     }
 
     #[test]

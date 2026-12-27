@@ -1,10 +1,11 @@
 //! Which traffic goes where. One table for the router, the routes and the firewall, so that they cannot disagree.
 
 use crate::profile::Offer;
-use crate::settings::{Guard, Settings, Target, What};
+use crate::settings::{Guard, Otherwise, Settings, Target, What};
 use crate::text::Name;
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,7 +51,17 @@ pub struct Active<'a> {
 
 /// Networks with what happens to them. The longest network that holds an address counts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Table(Vec<Entry>);
+pub struct Table {
+    /// The longest first.
+    entries: Vec<Entry>,
+    places: BTreeMap<IpNet, usize>,
+    /// Which lengths there are, the longest first.
+    lengths: Vec<u8>,
+}
+
+/// A table while it is made.
+#[derive(Default)]
+struct Draft(BTreeMap<IpNet, Entry>);
 
 pub fn all4() -> IpNet {
     IpNet::V4(Ipv4Net::default())
@@ -80,7 +91,7 @@ pub fn private(network: &IpNet) -> bool {
 }
 
 /// True when the networks hold at least half of all addresses of a family.
-fn most_of(networks: &[IpNet], six: bool) -> bool {
+pub fn most_of(networks: &[IpNet], six: bool) -> bool {
     let mut share = 0.0;
     for network in IpNet::aggregate(&networks.to_vec()) {
         if network.addr().is_ipv6() == six {
@@ -91,43 +102,105 @@ fn most_of(networks: &[IpNet], six: bool) -> bool {
     share >= if six { 0.125 } else { 0.5 }
 }
 
+/// This network and those around it, the longest first.
+fn upwards(network: IpNet) -> impl Iterator<Item = IpNet> {
+    std::iter::successors(Some(network), IpNet::supernet)
+}
+
 impl Table {
-    /// Decides for a whole network, also for the parts that were decided before.
-    fn paint(&mut self, entry: Entry) {
-        self.0
-            .retain(|other| !entry.network.contains(&other.network));
-        self.0.push(entry);
-    }
-
-    /// Decides for a network, except for the parts that were decided before.
-    fn fill(&mut self, entry: Entry) {
-        self.0.retain(|other| other.network != entry.network);
-        self.0.push(entry);
-    }
-
-    fn sort(&mut self) {
-        self.0
-            .sort_by_key(|entry| (std::cmp::Reverse(entry.network.prefix_len()), entry.network));
-    }
-
     /// The longest networks first.
     pub fn entries(&self) -> &[Entry] {
-        &self.0
+        &self.entries
+    }
+
+    fn at(&self, network: &IpNet) -> Option<&Entry> {
+        self.entries.get(*self.places.get(network)?)
+    }
+
+    /// The entry with the longest network around this one that is shorter than `than`.
+    fn above(&self, network: &IpNet, than: u8) -> Option<&Entry> {
+        let most = network.prefix_len();
+        self.lengths
+            .iter()
+            .filter(|length| **length < than && **length <= most)
+            .find_map(|length| self.at(&IpNet::new(network.addr(), *length).ok()?.trunc()))
     }
 
     pub fn find(&self, address: IpAddr) -> Option<&Entry> {
-        self.0
-            .iter()
-            .filter(|entry| entry.network.contains(&address))
-            .max_by_key(|entry| entry.network.prefix_len())
+        self.above(&IpNet::from(address), 129)
     }
 
     /// The entry that decides for the network around this one.
     pub fn around(&self, network: &IpNet) -> Option<&Entry> {
-        self.0
+        self.above(network, network.prefix_len())
+    }
+
+    /// Who has at least half of all addresses of IPv4, and with that the questions for the DNS. Lists that leave out
+    /// parts, or cut everything in two, count like one network for everything.
+    pub fn most(&self) -> Option<&Way> {
+        let mut shares: Vec<(&Way, f64)> = Vec::new();
+        let mut add = |way, part| match shares.iter_mut().find(|(other, _)| *other == way) {
+            Some((_, share)) => *share += part,
+            None => shares.push((way, part)),
+        };
+        for entry in self
+            .entries
             .iter()
-            .filter(|entry| entry.network != *network && entry.network.contains(network))
-            .max_by_key(|entry| entry.network.prefix_len())
+            .filter(|entry| entry.network.addr().is_ipv4())
+        {
+            let part = 0.5_f64.powi(i32::from(entry.network.prefix_len()));
+            add(&entry.way, part);
+            // What a longer network decides does not belong to the one around it.
+            if let Some(around) = self.around(&entry.network) {
+                add(&around.way, -part);
+            }
+        }
+        shares
+            .into_iter()
+            .find(|(_, share)| *share >= 0.5)
+            .map(|(way, _)| way)
+    }
+}
+
+impl From<Draft> for Table {
+    fn from(draft: Draft) -> Self {
+        let mut entries: Vec<Entry> = draft.0.into_values().collect();
+        entries.sort_by_key(|entry| (std::cmp::Reverse(entry.network.prefix_len()), entry.network));
+        let places = entries
+            .iter()
+            .enumerate()
+            .map(|(at, entry)| (entry.network, at));
+        let mut lengths: Vec<u8> = entries
+            .iter()
+            .map(|entry| entry.network.prefix_len())
+            .collect();
+        lengths.dedup();
+        Self {
+            places: places.collect(),
+            lengths,
+            entries,
+        }
+    }
+}
+
+impl Draft {
+    /// Decides for a whole network, also for the parts that were decided before.
+    fn paint(&mut self, entry: Entry) {
+        let last = IpNet::from(entry.network.broadcast());
+        let inside: Vec<IpNet> = self
+            .0
+            .range(entry.network..=last)
+            .map(|(network, _)| *network)
+            .collect();
+        for network in inside {
+            self.0.remove(&network);
+        }
+        self.0.insert(entry.network, entry);
+    }
+
+    /// Decides for a network, except for the parts that were decided before.
+    fn fill(&mut self, entry: Entry) {
+        self.0.insert(entry.network, entry);
     }
 
     fn own(&mut self, active: &[Active<'_>], settings: &Settings) {
@@ -193,11 +266,14 @@ impl Table {
             .filter(private)
             .chain(always)
         {
-            let taken = self.0.iter().any(|entry| {
-                private(&entry.network)
-                    && entry.network.contains(&network)
-                    && matches!(entry.way, Way::Through(_))
-            });
+            // What a VPN carries or somebody blocked stays so. A hostile access point can hand out any network.
+            let taken = upwards(network)
+                .filter_map(|around| self.0.get(&around))
+                .any(|entry| {
+                    private(&entry.network)
+                        && entry.reason != Reason::Otherwise
+                        && entry.way != Way::Direct
+                });
             if !taken {
                 self.fill(Entry {
                     network,
@@ -231,9 +307,22 @@ fn resolve(
     }
 }
 
+/// Nothing leaves this machine but for the local network. For when it is not known what may.
+pub fn closed(local: &[IpNet]) -> Table {
+    let otherwise = Otherwise {
+        target: Some(Target::Block),
+        guard: None,
+    };
+    let settings = Settings {
+        otherwise,
+        ..Settings::default()
+    };
+    plan(&settings, &[], local)
+}
+
 /// Puts the table together. `local` holds the networks that this machine is connected to.
 pub fn plan(settings: &Settings, active: &[Active<'_>], local: &[IpNet]) -> Table {
-    let mut table = Table::default();
+    let mut table = Draft::default();
     let everything = |way: Way, reason: Reason, guarded| {
         [all4(), all6()].map(|network| Entry {
             network,
@@ -296,14 +385,13 @@ pub fn plan(settings: &Settings, active: &[Active<'_>], local: &[IpNet]) -> Tabl
             });
         }
     }
-    table.sort();
-    table
+    table.into()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::{Otherwise, Rule};
+    use crate::settings::Rule;
     use proptest::prelude::*;
 
     fn name(text: &str) -> Name {
@@ -413,6 +501,102 @@ mod tests {
             "all!",
             "a public network of an access point is believed"
         );
+    }
+
+    #[test]
+    fn everything_in_parts_is_everything() {
+        let parts = |networks: &[&str]| {
+            let on = On(vec![(name("all"), offer(networks), false)]);
+            on.plan(&Settings::default(), &["192.168.1.0/24"])
+                .most()
+                .cloned()
+        };
+        let all = Some(Way::Through(name("all")));
+        assert_eq!(parts(&["0.0.0.0/0"]), all);
+        assert_eq!(parts(&["0.0.0.0/1", "128.0.0.0/1"]), all);
+        // Everything without the private networks.
+        assert_eq!(
+            parts(&[
+                "0.0.0.0/5",
+                "8.0.0.0/7",
+                "11.0.0.0/8",
+                "12.0.0.0/6",
+                "16.0.0.0/4",
+                "32.0.0.0/3",
+                "64.0.0.0/2",
+                "128.0.0.0/3",
+                "160.0.0.0/5",
+                "168.0.0.0/6",
+                "172.0.0.0/12",
+                "172.32.0.0/11",
+                "173.0.0.0/8",
+                "174.0.0.0/7",
+                "176.0.0.0/4",
+                "192.0.0.0/9",
+                "193.0.0.0/8",
+                "194.0.0.0/7",
+                "196.0.0.0/6",
+                "200.0.0.0/5",
+                "208.0.0.0/4"
+            ]),
+            all
+        );
+        assert_eq!(parts(&["10.0.0.0/8"]), Some(Way::Direct));
+        assert_eq!(closed(&[]).most(), Some(&Way::Block));
+    }
+
+    #[test]
+    fn what_is_blocked_stays_blocked_on_a_network_that_has_it() {
+        let settings = Settings {
+            guards: [(name("work"), Guard::Always)].into(),
+            ..Settings::default()
+        };
+        let offered = offer(&["10.9.0.0/16"]);
+        let work = name("work");
+        let off = Active {
+            name: &work,
+            offer: &offered,
+            lost: false,
+            on: false,
+        };
+        let table = plan(&settings, &[off], &["10.9.0.0/24".parse().unwrap()]);
+        assert_eq!(at(&table, "10.9.0.7"), "block!");
+        let blocks = Settings {
+            rules: vec![rule("10.9.0.0/16", Target::Block, Guard::Always)],
+            ..Settings::default()
+        };
+        let table = plan(&blocks, &[], &["10.9.0.0/24".parse().unwrap()]);
+        assert_eq!(at(&table, "10.9.0.7"), "block!");
+        // The local network is still there when everything else is blocked.
+        let table = closed(&["192.168.1.0/24".parse().unwrap()]);
+        assert_eq!(
+            (at(&table, "192.168.1.1"), at(&table, "1.1.1.1")),
+            ("direct".to_owned(), "block!".to_owned())
+        );
+    }
+
+    #[test]
+    fn many_networks_are_no_work() {
+        let networks: Vec<IpNet> = (0..60_000_u32)
+            .map(|at| {
+                IpNet::new(std::net::Ipv4Addr::from(0x0b00_0000 + at * 512).into(), 24).unwrap()
+            })
+            .collect();
+        let offered = Offer {
+            networks,
+            ..Offer::default()
+        };
+        let many = name("many");
+        let on = Active {
+            name: &many,
+            offer: &offered,
+            lost: false,
+            on: true,
+        };
+        let began = std::time::Instant::now();
+        let table = plan(&Settings::default(), &[on], &[]);
+        assert!(table.entries().len() > 60_000 && table.most() == Some(&Way::Direct));
+        assert!(began.elapsed().as_secs() < 5, "{:?}", began.elapsed());
     }
 
     #[test]
