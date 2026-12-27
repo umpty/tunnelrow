@@ -479,8 +479,13 @@ pub(crate) fn run(owner: u32) -> anyhow::Result<()> {
         threads::log(&error.to_string());
         Store::closed(state, error.to_string())
     });
-    let held = journal.changes.firewall;
-    let guard = held && (store.why_closed().is_some() || keeps_guard(&store));
+    // The journal can be gone as well, so the firewall itself is asked too.
+    let held = journal.changes.firewall || platform::has_guard();
+    let guard = if store.why_closed().is_some() {
+        held
+    } else {
+        keeps_guard(&store)
+    };
     platform::recover(journal, guard)?;
     let missing = System::missing();
     anyhow::ensure!(
@@ -503,8 +508,11 @@ pub(crate) fn run(owner: u32) -> anyhow::Result<()> {
     }
     service.nodes.clear();
     // The machine shuts down, or a new version takes over. Nothing of a VPN that is on may leave in between.
-    let guard =
-        service.guarded && (service.store.why_closed().is_some() || keeps_guard(&service.store));
+    let guard = if service.store.why_closed().is_some() {
+        service.held
+    } else {
+        keeps_guard(&service.store)
+    };
     let left = service.leave(guard);
     let _ = std::fs::remove_file(places::socket());
     threads::log("stopped");

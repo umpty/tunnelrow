@@ -668,6 +668,11 @@ fn anchored() -> Result<String, SystemError> {
     Ok(run("pfctl", &["-a", ANCHOR, "-s", "rules"], None)?)
 }
 
+/// True when rules of ours are there, whoever knows of them.
+pub fn has_guard() -> bool {
+    anchored().is_ok_and(|rules| !rules.trim().is_empty())
+}
+
 fn is_enabled() -> bool {
     run("pfctl", &["-s", "info"], None).is_ok_and(|text| text.contains("Status: Enabled"))
 }

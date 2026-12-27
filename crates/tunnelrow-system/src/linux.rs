@@ -508,6 +508,11 @@ fn listed() -> Option<String> {
     .ok()
 }
 
+/// True when a firewall of ours is there, whoever knows of it.
+pub fn has_guard() -> bool {
+    listed().is_some()
+}
+
 fn clear_firewall() -> Result<(), SystemError> {
     if find("nft").is_some() {
         run(
