@@ -209,9 +209,9 @@ same "the network is as before"
 
 echo "== one through another"
 tr chain add both one two
-watch_wire
 tr on both
 is "goes out at the last" 203.0.114.1 "$(get 198.51.100.1)"
+watch_wire
 is "a large file comes through" 20000000 "$(size 198.51.100.1/size/20000000)"
 is "the wire shows only the first server" 0 "$(leaked '> 203.0.113.1 17')"
 order "off 203.0.113.1"
@@ -295,7 +295,7 @@ sudo pfctl -s nat > "$work/nat" 2> /dev/null
 echo 'nat on feth0 from 172.30.0.0/16 to any -> (feth0)' | sudo pfctl -f - 2> /dev/null
 is "a VPN is refused when it cannot be guarded" 1 "$(tr on one 2>&1 | grep -c 'so nothing can be stopped')"
 is "and the rule is still there" 1 "$(sudo pfctl -s nat 2> /dev/null | grep -c 172.30)"
-{ echo 'pass out quick all'; cat /etc/pf.conf; } | sudo pfctl -f - 2> /dev/null
+awk '/^anchor/ { print "pass out quick all" } { print }' /etc/pf.conf | sudo pfctl -f - 2> /dev/null
 is "so it is with a rule that lets everything pass" 1 "$(tr on one 2>&1 | grep -c 'lets traffic pass before')"
 sudo pfctl -f /etc/pf.conf 2> /dev/null
 sudo pfctl -F all 2> /dev/null

@@ -120,7 +120,13 @@ impl Service {
             problem: way
                 .iter()
                 .filter(|_| on)
-                .find_map(|hop| self.nodes.get(hop)?.problem.clone()),
+                .find_map(|hop| self.nodes.get(hop)?.problem.clone())
+                .or_else(|| {
+                    let offer = offer.filter(|_| on)?;
+                    let carried = |server: &&IpAddr| offer.networks.iter().any(|network| network.contains(*server));
+                    let server = offer.dns.iter().find(|server| !carried(server))?;
+                    Some(format!("its DNS server {server} is not in a network that it carries, so names are not found"))
+                }),
         }
     }
 
