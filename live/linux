@@ -264,10 +264,28 @@ is "and after a crash" nothing "$(get 198.51.100.1 2)"
 tr guard two while-on
 same "the network is as before"
 
-echo "== servers by name"
+echo "== one through another"
+tr chain add both one two
 watch_wire
-tr on one-name
-is "goes out at the server" 203.0.113.1 "$(get 198.51.100.1)"
+tr on both
+is "goes out at the last" 203.0.114.1 "$(get 198.51.100.1)"
+is "a large file comes through" 50000000 "$(home curl --silent --max-time 60 --output /dev/null --write-out '%{size_download}' http://198.51.100.1/large)"
+[ -z "${SPEED:-}" ] || home curl --silent --max-time 60 --output /dev/null --write-out 'speed through two: %{speed_download} bytes a second\n' http://198.51.100.1/large
+is "the exit address is that of the last" 203.0.114.1 "$(tr exit both)"
+is "the wire shows only the first server" 0 "$(leaked '> 203.0.113.1.51820: UDP')"
+is "the second server sees the first" 203.0.113.1 "$(ip netns exec tr-two wg show wg0 endpoints | sed 's/.*\t//; s/:.*//')"
+ip -n tr-one link set wg0 down
+watch_wire
+is "it stops when the first is gone" nothing "$(get 198.51.100.1 2)"
+is "nothing leaked" 0 "$(leaked '> 203.0.113.1.51820: UDP')"
+ip -n tr-one link set wg0 up
+tr off --all
+
+echo "== servers by name"
+tr chain add named one-name two-name
+watch_wire
+tr on named
+is "goes out at the last" 203.0.114.1 "$(get 198.51.100.1)"
 is "only the first name is asked outside" 0 "$(leaked '> 203.0.113.1.51820: UDP|A\+? one.example.com|> 198.51.100.53.53: UDP')"
 
 echo "== another network"
@@ -275,7 +293,7 @@ ip -n tr-home address del 192.0.2.2/24 dev eth0
 ip -n tr-home address add 192.0.2.9/24 dev eth0
 ip -n tr-home route replace default via 192.0.2.1 dev eth0
 for _ in {1..80}; do [ "$(get 198.51.100.1 1)" = nothing ] || break; sleep 0.1; done
-is "it goes on" 203.0.113.1 "$(get 198.51.100.1)"
+is "it goes on" 203.0.114.1 "$(get 198.51.100.1)"
 kill "$service"
 wait "$service" || true
 is "stopping the service leaves no trace" 0 "$(network | grep -c -e tunnelrow -e 5290 -e 5280 -e 198.18 || true)"

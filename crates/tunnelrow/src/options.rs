@@ -48,7 +48,7 @@ pub(crate) enum Command {
     },
     /// Remove a VPN and its keys
     Remove { name: Name },
-    /// Switch VPNs on, next to those that are on
+    /// Switch VPNs or chains on, next to those that are on
     On {
         #[arg(required = true)]
         names: Vec<Name>,
@@ -56,7 +56,7 @@ pub(crate) enum Command {
         #[arg(long)]
         no_wait: bool,
     },
-    /// Switch VPNs off
+    /// Switch VPNs or chains off
     Off {
         #[arg(required_unless_present = "all")]
         names: Vec<Name>,
@@ -75,7 +75,7 @@ pub(crate) enum Command {
         #[command(subcommand)]
         order: RuleOrder,
     },
-    /// Choose what happens to everything without a rule: own, direct, block or a VPN
+    /// Choose what happens to everything without a rule: own, direct, block, a VPN or a chain
     Rest {
         /// "own" gives each VPN the networks that it names itself
         to: String,
@@ -88,6 +88,11 @@ pub(crate) enum Command {
         name: Name,
         #[arg(value_enum)]
         choice: GuardChoice,
+    },
+    /// VPNs one through another
+    Chain {
+        #[command(subcommand)]
+        order: ChainOrder,
     },
     /// The part that runs as root
     Service {
@@ -107,7 +112,7 @@ pub(crate) enum RuleOrder {
         /// Such as 10.9.0.0/16 or 192.0.2.7
         #[arg(required = true, value_parser = network)]
         networks: Vec<IpNet>,
-        /// direct, block or a VPN
+        /// direct, block, a VPN or a chain
         #[arg(long)]
         to: String,
         /// Its place in the list, from 1. Without this it is the last
@@ -121,6 +126,20 @@ pub(crate) enum RuleOrder {
     Remove { place: usize },
     /// Move a rule to another place
     Move { from: usize, to: usize },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum ChainOrder {
+    /// Show all chains
+    List,
+    /// Make a chain. Traffic goes through the VPNs in this order
+    Add {
+        name: Name,
+        #[arg(required = true, num_args = 2..)]
+        hops: Vec<Name>,
+    },
+    /// Remove a chain. Its VPNs stay
+    Remove { name: Name },
 }
 
 #[derive(Debug, Clone, Copy, Subcommand)]

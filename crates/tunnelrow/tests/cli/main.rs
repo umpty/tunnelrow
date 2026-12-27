@@ -113,6 +113,10 @@ fn a_network_is_written_the_right_way() {
             .code(),
         Some(2)
     );
+    assert_eq!(
+        run(&["chain", "add", "both", "one"], "").status.code(),
+        Some(2)
+    );
 }
 
 #[cfg(unix)]
