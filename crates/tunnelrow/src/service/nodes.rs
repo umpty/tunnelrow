@@ -135,7 +135,13 @@ impl Service {
             }
         }
         let via = node.via.clone();
-        if node.servers.iter().any(Option::is_none) {
+        let alternatives = profile.kind.has_alternatives();
+        let missing = node
+            .servers
+            .iter()
+            .filter(|server| server.is_none())
+            .count();
+        if missing > 0 && !(alternatives && missing < node.servers.len()) {
             self.look_up(name);
             return false;
         }
@@ -362,8 +368,12 @@ impl Service {
         if let Some(place) = node.servers.get_mut(at)
             && *place != Some(server)
         {
-            *place = Some(server);
+            let is_first = place.replace(server).is_none();
             node.problem = None;
+            if is_first && node.id.is_some() {
+                // It runs with another one of its servers already.
+                return;
+            }
             if let Some(id) = node.id.take() {
                 self.engine.remove(id);
             }

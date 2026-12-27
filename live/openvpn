@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+# The service against servers of OpenVPN itself, on Linux and as root, in network namespaces.
+# live/openvpn <tunnelrow>
+set -euo pipefail
+
+program=$(realpath "$1")
+work=$(mktemp -d)
+failed=0
+servers=()
+number=0
+service=
+is() {
+  if [ "$2" = "$3" ]; then echo "ok    $1"; else echo "WRONG $1: expected \"$2\", got \"$3\""; failed=1; fi
+}
+far() { ip netns exec tr-far "$@"; }
+home() { ip netns exec tr-home "$@"; }
+tr() { home "$program" "$@"; }
+get() { home curl --silent --max-time "${2:-3}" "http://$1/" || echo nothing; }
+finish() {
+  code=$?
+  [ "$code$failed" = 00 ] || { tail -n 30 "$work"/*.log; tr --json status; } || true
+  [ -z "$service" ] || kill "$service" || true
+  wait "$service" 2> /dev/null || true
+  for server in "${servers[@]:-}"; do kill "$server" 2> /dev/null || true; done
+  ip netns pids tr-far 2> /dev/null | xargs -r kill -9 || true
+  ip netns delete tr-far 2> /dev/null || true
+  ip netns delete tr-home 2> /dev/null || true
+  rm -rf "$work" /var/lib/tunnelrow
+}
+trap finish EXIT
+
+[ ! -e /var/lib/tunnelrow ] || { echo "/var/lib/tunnelrow is there already"; exit 2; }
+ip netns add tr-home
+ip netns add tr-far
+ip link add home netns tr-home type veth peer name far netns tr-far
+home ip address add 192.0.2.2/24 dev home
+far ip address add 192.0.2.1/24 dev far
+far ip address add 198.51.100.7/32 dev lo
+for space in home far; do $space ip link set lo up; $space ip link set "$space" up; done
+home ip route add default via 192.0.2.1
+far sysctl -qw net.ipv4.ip_forward=1
+# Says who asks, so that it shows which way a packet took.
+far python3 - << 'END' &
+import http.server
+class Who(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = self.client_address[0].encode() if self.path == "/" else bytes(int(self.path[1:]))
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *_):
+        pass
+http.server.ThreadingHTTPServer(("0.0.0.0", 80), Who).serve_forever()
+END
+
+cd "$work"
+exec 3>&1 > /dev/null
+openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.crt -days 30 -subj "/CN=Test CA" 2> /dev/null
+issue() {
+  openssl req -newkey "$2" ${4:+-pkeyopt "$4"} -nodes -keyout "$1.key" -out "$1.csr" -subj "/C=NL/O=Test/CN=$1" 2> /dev/null
+  openssl x509 -req -in "$1.csr" -CA ca.crt -CAkey ca.key -CAcreateserial -days 30 -out "$1.crt" \
+    -extfile <(printf 'extendedKeyUsage=%s\nbasicConstraints=CA:FALSE\n' "$3") 2> /dev/null
+}
+issue server.example rsa:2048 serverAuth
+issue client rsa:2048 clientAuth
+issue curve ec clientAuth ec_paramgen_curve:prime256v1
+openvpn --genkey secret shared.key
+openvpn --genkey tls-crypt-v2-server own-server.key
+openvpn --tls-crypt-v2 own-server.key --genkey tls-crypt-v2-client own-client.key
+printf '#!/bin/sh\n[ "$(cat "$1")" = "$(printf "eva\\n%%s" "$WANTED")" ]\n' > check
+chmod +x check
+exec 1>&3
+
+# number, then options of the server
+server() {
+  local number=$1
+  shift
+  far openvpn --dev "tun$number" --port "$((1194 + number))" --server "10.8.$number.0" 255.255.255.0 \
+    --topology subnet --ca ca.crt --cert server.example.crt --key server.example.key --dh none --keepalive 2 8 \
+    --script-security 3 --verb 3 "$@" > "server$number.log" 2>&1 &
+  servers[number]=$!
+  for _ in {1..50}; do ! grep -q "Initialization Sequence Completed" "server$number.log" || return 0; sleep 0.1; done
+}
+# number, name of the certificate, then more lines
+file() {
+  local number=$1 name=$2
+  shift 2
+  {
+    printf 'client\ndev tun\nproto udp\nremote 192.0.2.1 %s\nnobind\nremote-cert-tls server\nup /bin/false\n' "$((1194 + number))"
+    printf '%s\n' "$@"
+    printf '<ca>\n%s\n</ca>\n<cert>\n%s\n</cert>\n<key>\n%s\n</key>\n' "$(cat ca.crt)" "$(cat "$name.crt")" "$(cat "$name.key")"
+  } > "vpn$number.ovpn"
+}
+block() { printf '<%s>\n%s\n</%s>' "$1" "$(cat "$2")" "$1"; }
+
+home "$program" service run --owner 0 2> service.log &
+service=$!
+for _ in {1..50}; do ! tr status > /dev/null 2>&1 || break; sleep 0.1; done
+try() {
+  local number=$1
+  tr import "vpn$number.ovpn" > "import$number.log" 2>&1 || { cat "import$number.log"; failed=1; return 1; }
+  tr on "vpn$number" < /dev/null > "on$number.log" 2>&1 || true
+}
+reaches() {
+  is "$1" "10.8.$2.2" "$(get "${3:-198.51.100.7}")"
+}
+
+echo "== encrypted from the first message, for everything"
+server 1 --multihome --tls-crypt shared.key --push "redirect-gateway def1" --push "dhcp-option DNS 10.8.1.1"
+file 1 client "$(block tls-crypt shared.key)" 'verify-x509-name server.example name'
+is "goes directly at first" 192.0.2.2 "$(get 198.51.100.7)"
+try 1 || true
+reaches "everything goes through it" 1
+is "a large file comes through" 20000000 "$(home curl --silent --max-time 30 --output /dev/null --write-out '%{size_download}' http://198.51.100.7/20000000)"
+is "the script did not run and is named" 1 "$(grep -c 'a script, never run: up' import1.log)"
+is "its DNS server is known" 10.8.1.1 "$(tr --json status | jq -r '.lines[0].dns[0]')"
+far pkill -9 -f "dev tun1 "
+sleep 9
+is "it says that the server is gone" lost "$(tr --json status | jq -r '.lines[0].condition')"
+is "nothing leaks" nothing "$(get 198.51.100.7 2)"
+server 1 --multihome --tls-crypt shared.key --push "redirect-gateway def1" --push "dhcp-option DNS 10.8.1.1"
+for _ in {1..40}; do [ "$(get 198.51.100.7 1)" != 10.8.1.2 ] || break; done
+reaches "it comes back by itself" 1
+tr off --all
+is "goes directly again" 192.0.2.2 "$(get 198.51.100.7)"
+
+echo "== a key of its own, a curve, and new keys all the time"
+server 2 --tls-crypt-v2 own-server.key --push "route 198.51.100.0 255.255.255.0" --reneg-sec 4 --tls-version-min 1.3
+file 2 curve "$(block tls-crypt-v2 own-client.key)" 'data-ciphers CHACHA20-POLY1305'
+try 2 || true
+reaches "only its networks go through it" 2
+wrong=0
+for _ in {1..30}; do [ "$(get 198.51.100.7 1)" = 10.8.2.2 ] || wrong=$((wrong + 1)); sleep 0.5; done
+is "nothing is lost while keys change" 0 "$wrong"
+is "keys changed" yes "$([ "$(grep -c 'TLS: soft reset' server2.log)" -gt 2 ] && echo yes)"
+tr off --all
+
+echo "== an old server"
+server 3 --tls-auth shared.key 0 --data-ciphers AES-256-CBC --cipher AES-256-CBC --auth SHA256 --tls-version-max 1.2 \
+  --comp-lzo no --allow-compression asym --push "route 198.51.100.0 255.255.255.0"
+file 3 client 'key-direction 1' "$(block tls-auth shared.key)" 'cipher AES-256-CBC' 'auth SHA256' 'comp-lzo no'
+try 3 || true
+reaches "it works with a signature and CBC" 3
+is "a large file comes through" 5000000 "$(home curl --silent --max-time 30 --output /dev/null --write-out '%{size_download}' http://198.51.100.7/5000000)"
+tr off --all
+
+echo "== a password and a code"
+WANTED="SCRV1:$(printf secret | base64):$(printf 123456 | base64)" server 4 --setenv WANTED "SCRV1:$(printf secret | base64):$(printf 123456 | base64)" \
+  --auth-user-pass-verify ./check via-file --push "route 198.51.100.0 255.255.255.0"
+file 4 client auth-user-pass 'static-challenge "Code of your phone" 1' 'tls-version-min 1.2'
+try 4 || true
+asked() { tr --json status | jq -c '.lines[] | select(.name == "vpn4").asked.question'; }
+answer() { printf '%s\n' "$1" | tr answer vpn4 > /dev/null 2>&1 || true; }
+is "asks for the name" '{"text":{"purpose":"user","user":null}}' "$(asked)"
+answer eva
+is "asks for the password" '{"text":{"purpose":"password","user":"eva"}}' "$(asked)"
+answer wrong
+is "asks for the code" '{"code":{"text":"Code of your phone"}}' "$(asked)"
+answer 123456
+is "a wrong password is asked again" '{"text":{"purpose":"password","user":"eva"}}' "$(asked)"
+is "it went to the server once" 1 "$(grep -c 'verification failed for peer\|Auth Username/Password verification failed' server4.log)"
+answer secret
+answer 123456
+reaches "the right one connects" 4
+tr off --all
+
+echo "== over TCP"
+server 6 --proto tcp-server --tls-crypt shared.key --push "redirect-gateway def1"
+file 6 client "$(block tls-crypt shared.key)" 'proto tcp'
+try 6 || true
+reaches "it connects" 6
+is "a large file comes through" 20000000 "$(home curl --silent --max-time 30 --output /dev/null --write-out '%{size_download}' http://198.51.100.7/20000000)"
+far pkill -9 -f "dev tun6 "
+is "nothing leaks when the server is gone" nothing "$(get 198.51.100.7 2)"
+sleep 1
+server 6 --proto tcp-server --tls-crypt shared.key --push "redirect-gateway def1"
+for _ in {1..40}; do [ "$(get 198.51.100.7 1)" != 10.8.6.2 ] || break; done
+reaches "it comes back by itself" 6
+tr off --all
+is "goes directly again" 192.0.2.2 "$(get 198.51.100.7)"
+
+echo "== one through another"
+file 7 client "$(block tls-crypt shared.key)"
+sed -i 's/1201/1195/; s/remote 192.0.2.1 /remote 198.51.100.7 /' vpn7.ovpn
+tr import vpn7.ovpn > /dev/null
+tr chain add both vpn2 vpn7
+tr on both < /dev/null 2>&1 || true
+reaches "it goes out at the last" 1
+is "the last sees the one before it" 1 "$(grep -c 'Peer Connection Initiated with \[AF_INET\]10.8.2.2' server1.log)"
+is "a large file comes through" 5000000 "$(home curl --silent --max-time 30 --output /dev/null --write-out '%{size_download}' http://198.51.100.7/5000000)"
+tr off --all
+
+echo "== the wrong server"
+issue client-as-server rsa:2048 clientAuth > /dev/null
+far openvpn --dev tun5 --port 1199 --server 10.8.5.0 255.255.255.0 --topology subnet --ca ca.crt --cert client-as-server.crt \
+  --key client-as-server.key --dh none --verb 3 > server5.log 2>&1 &
+servers[5]=$!
+sleep 1
+file 5 client
+try 5 || true
+is "a certificate for clients is no server" ended "$(tr --json status | jq -r '.lines[] | select(.name == "vpn5").condition')"
+grep -h "vpn5" on5.log || true
+is "no password is in the log" 0 "$(grep -c -e secret -e 123456 service.log || true)"
+exit "$failed"

@@ -8,15 +8,22 @@ rust-version = "1.100"
 license = "MIT"
 repository = "https://github.com/umpty/tunnelrow"
 [workspace.dependencies]
+aes = "0.9"
 anyhow = "1"
 base64 = "0.23"
 boringtun = { package = "defguard_boringtun", version = "0.7" }
+cbc = { version = "0.2", features = ["alloc"] }
 clap = { version = "4.5", features = ["derive"] }
 clap_complete = "4.5"
+ctr = "0.10"
+hmac = "0.13"
 ipnet = { version = "2.11", features = ["serde"] }
 libc = "0.2"
+md-5 = "0.11"
 nix = { version = "0.31", features = ["fs", "net", "poll", "socket", "term", "user"] }
 proptest = "1"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 signal-hook = "0.4"
@@ -27,7 +34,10 @@ thiserror = "2"
 tunnelrow-client = { path = "crates/tunnelrow-client" }
 tunnelrow-core = { path = "crates/tunnelrow-core" }
 tunnelrow-lab = { path = "crates/tunnelrow-lab" }
+tunnelrow-openvpn = { path = "crates/tunnelrow-openvpn" }
 tunnelrow-system = { path = "crates/tunnelrow-system" }
+webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["ring", "std"] }
+x509-parser = "0.18"
 zeroize = { version = "1.8", features = ["serde"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 

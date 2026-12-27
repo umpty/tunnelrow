@@ -274,14 +274,17 @@ impl Printer {
             } else {
                 String::new()
             };
-            write(&format!(
-                "{}: carries {}{more}\n",
-                profile.name,
-                named.join(", ")
-            ))?;
+            let what = if networks.is_empty() {
+                "it says what it carries once connected".to_owned()
+            } else {
+                format!("carries {}{more}", named.join(", "))
+            };
+            write(&format!("{}: {what}\n", profile.name))?;
             for left in &outcome.left_out {
                 let what = if left.script {
                     "a script, never run"
+                } else if left.unknown {
+                    "not known here"
                 } else {
                     "arranged by tunnelrow itself"
                 };
@@ -290,7 +293,7 @@ impl Printer {
                     profile.name, left.line, left.key, left.value
                 ));
             }
-            if profile.offer.dns.is_empty() {
+            if profile.kind.knows_offer() && profile.offer.dns.is_empty() {
                 complain(&format!("{}: names no DNS server", profile.name));
             }
         }

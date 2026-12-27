@@ -15,6 +15,7 @@ use tunnelrow_core::kind::{
 };
 use tunnelrow_core::profile::{Offer, Profile};
 use tunnelrow_core::text::Domain;
+use tunnelrow_openvpn::Session;
 
 const FULL: Duration = Duration::from_millis(1);
 const PATIENCE: Duration = Duration::from_millis(100);
@@ -25,10 +26,6 @@ const MOST_SERVERS: usize = 32;
 pub(super) enum Speaker {
     /// The router itself. For protocols that are only datagrams to servers, which also run through another VPN.
     Adapter(Box<dyn Adapter>),
-    #[cfg_attr(
-        not(feature = "made-up"),
-        expect(dead_code, reason = "no kind has a driver so far")
-    )]
     Driver(Box<dyn Driver>),
 }
 
@@ -134,7 +131,20 @@ impl Service {
                     index,
                 ))))
             }
-            (Kind::WireGuard(_), _) => Err("its keys are gone. Import it again".to_owned()),
+            (Kind::OpenVpn(openvpn), _) if openvpn.protocol == Protocol::Tcp => {
+                Ok(Speaker::Driver(Box::new(tunnelrow_openvpn::Tcp)))
+            }
+            (Kind::OpenVpn(openvpn), Some(Secrets::Texts(texts))) => {
+                let start = tunnelrow_openvpn::Start {
+                    profile: openvpn,
+                    texts: &texts,
+                    servers: servers.to_vec(),
+                };
+                Ok(Speaker::Adapter(Box::new(Session::new(start)?)))
+            }
+            (Kind::WireGuard(_) | Kind::OpenVpn(_), _) => {
+                Err("its keys are gone. Import it again".to_owned())
+            }
             #[cfg(feature = "made-up")]
             (Kind::MadeUp(_), _) => Ok(Speaker::Driver(Box::new(tunnelrow_lab::made_up::MadeUp))),
             #[allow(

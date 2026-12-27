@@ -33,6 +33,8 @@ pub enum Why {
     Script,
     /// It arranges what is arranged here in another way.
     Elsewhere,
+    /// Nobody here knows it.
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +70,10 @@ pub enum Problem {
         setting: &'static str,
         reason: String,
     },
+    #[error("{0} is in another file. Put it into this one")]
+    OtherFile(&'static str),
+    #[error("{0} is not supported")]
+    Unsupported(String),
     #[error("this VPN cannot work: {0}")]
     Profile(#[from] BadProfile),
 }
