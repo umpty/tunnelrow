@@ -32,6 +32,7 @@ is() {
     echo "ok    $1"
   else
     echo "WRONG $1: expected \"$2\", got \"$3\""
+    [ -z "${GITHUB_ACTIONS:-}" ] || echo "::error title=$1::expected ${2//$'\n'/, }, got ${3//$'\n'/, }"
     failed=1
   fi
 }
@@ -71,7 +72,7 @@ network() {
   home ip route show table all
   home ip -6 route show table all
   home ip -o link
-  home nft list ruleset
+  home nft --stateless list ruleset
   home cat /etc/resolv.conf
 }
 
