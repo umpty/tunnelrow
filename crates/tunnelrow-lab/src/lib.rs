@@ -1,0 +1,6 @@
+//! A small internet for tests: `WireGuard` servers, a DNS server and services that say who asked them.
+
+#[cfg(target_os = "macos")]
+pub mod card;
+mod web;
+pub mod world;

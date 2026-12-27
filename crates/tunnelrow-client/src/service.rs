@@ -1,0 +1,96 @@
+//! Asking the service.
+
+use crate::places;
+use anyhow::{Context, bail};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::time::Duration;
+use tunnelrow_core::control::{LONGEST_LINE, Reply, Request, Status};
+use tunnelrow_core::settings::Settings;
+use zeroize::Zeroizing;
+
+#[derive(Debug, thiserror::Error)]
+#[error("the service of tunnelrow does not run. Install it with: sudo tunnelrow service install")]
+struct NotThere;
+
+/// True when there is no service at all, which is not the same as one that fails.
+pub fn missing(error: &anyhow::Error) -> bool {
+    error.is::<NotThere>()
+}
+
+const PATIENCE: Duration = Duration::from_secs(60);
+
+#[cfg(unix)]
+pub fn ask(request: &Request) -> anyhow::Result<Reply> {
+    use std::io::ErrorKind;
+    use std::os::unix::net::UnixStream;
+    let mut stream = match UnixStream::connect(places::socket()) {
+        Ok(stream) => stream,
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::NotFound | ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Err(NotThere.into());
+        }
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            bail!("the service of tunnelrow belongs to another user of this machine")
+        }
+        Err(error) => return Err(error).context("the service of tunnelrow cannot be reached"),
+    };
+    stream.set_read_timeout(Some(PATIENCE))?;
+    let mut line = Zeroizing::new(serde_json::to_vec(request)?);
+    line.push(b'\n');
+    stream.write_all(&line)?;
+    let mut answer = Vec::new();
+    BufReader::new(stream)
+        .take(LONGEST_LINE)
+        .read_until(b'\n', &mut answer)?;
+    if answer.is_empty() {
+        bail!(
+            "the service of tunnelrow did not answer. It serves the user who installed it, and root"
+        );
+    }
+    serde_json::from_slice(&answer).context("the service of tunnelrow is of another version. Install it again with: sudo tunnelrow service install")
+}
+
+#[cfg(not(unix))]
+pub fn ask(_: &Request) -> anyhow::Result<Reply> {
+    let _ = (PATIENCE, places::socket());
+    bail!("tunnelrow does not run on this system yet")
+}
+
+fn odd<T>(reply: &Reply) -> anyhow::Result<T> {
+    match reply {
+        Reply::Refused { reason } => bail!("{reason}"),
+        _ => bail!("the service gave an answer to something else"),
+    }
+}
+
+pub fn order(request: &Request) -> anyhow::Result<()> {
+    match ask(request)? {
+        Reply::Done {} => Ok(()),
+        other => odd(&other),
+    }
+}
+
+pub fn status() -> anyhow::Result<Status> {
+    match ask(&Request::Status {})? {
+        Reply::Status(status) => Ok(*status),
+        other => odd(&other),
+    }
+}
+
+pub fn settings() -> anyhow::Result<(Settings, u64)> {
+    match ask(&Request::Settings {})? {
+        Reply::Settings { settings, version } => Ok((settings, version)),
+        other => odd(&other),
+    }
+}
+
+/// Changes the settings from what they are now.
+pub fn change(change: impl FnOnce(&mut Settings) -> anyhow::Result<()>) -> anyhow::Result<()> {
+    let (mut settings, version) = settings()?;
+    change(&mut settings)?;
+    order(&Request::Arrange { settings, version })
+}

@@ -8,8 +8,24 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
-[dependencies]
-tunnelrow-core.workspace = true
-
 [lints]
 workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+clap_complete.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tunnelrow-client.workspace = true
+tunnelrow-core.workspace = true
+tunnelrow-system.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+signal-hook.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

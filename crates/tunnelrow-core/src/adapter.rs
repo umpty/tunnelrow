@@ -1,0 +1,52 @@
+//! What every kind of VPN is to the router: something that takes packets and gives packets.
+
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
+
+/// What an adapter wants to happen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Send this to a server of the VPN, directly or through the VPN before it.
+    Send { to: SocketAddr, data: Vec<u8> },
+    /// A packet came out of the VPN.
+    Receive(Vec<u8>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Connecting,
+    Up,
+    /// It worked, and does not answer any more.
+    Lost,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Health {
+    pub state: State,
+    /// How long ago the keys were last agreed on.
+    pub agreed: Option<Duration>,
+}
+
+pub trait Adapter: Send {
+    /// Takes a packet for this VPN. False when no server of it carries this address.
+    fn outbound(
+        &mut self,
+        packet: &[u8],
+        destination: IpAddr,
+        now: Instant,
+        actions: &mut Vec<Action>,
+    ) -> bool;
+    /// Takes what came from the network. Everything that does not prove to be from the VPN is dropped.
+    fn inbound(&mut self, data: &[u8], from: SocketAddr, now: Instant, actions: &mut Vec<Action>);
+    /// Called a few times a second.
+    fn tick(&mut self, now: Instant, actions: &mut Vec<Action>);
+    /// Agrees on new keys at once: the machine slept, or has another network.
+    fn renew(&mut self);
+    /// The bytes that this kind adds to a packet, without the headers of IP and UDP.
+    fn overhead(&self) -> u16;
+    /// The largest packet that fits is a multiple of this.
+    fn step(&self) -> u16;
+    fn health(&self, now: Instant) -> Health;
+    /// The servers it talks to.
+    fn servers(&self) -> Vec<SocketAddr>;
+}

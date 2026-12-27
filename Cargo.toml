@@ -10,7 +10,27 @@ license = "MIT"
 repository = "https://github.com/umpty/tunnelrow"
 
 [workspace.dependencies]
+anyhow = "1"
+base64 = "0.22"
+boringtun = { package = "defguard_boringtun", version = "0.7" }
+clap = { version = "4.5", features = ["derive"] }
+clap_complete = "4.5"
+ipnet = { version = "2.11", features = ["serde"] }
+libc = "0.2"
+nix = { version = "0.31", features = ["fs", "net", "poll", "socket", "user"] }
+proptest = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+signal-hook = "0.4"
+smoltcp = { version = "0.13", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"] }
+socket2 = { version = "0.6", features = ["all"] }
+tempfile = "3"
+thiserror = "2"
+tunnelrow-client = { path = "crates/tunnelrow-client" }
 tunnelrow-core = { path = "crates/tunnelrow-core" }
+tunnelrow-system = { path = "crates/tunnelrow-system" }
+zeroize = { version = "1.8", features = ["serde"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

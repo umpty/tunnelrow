@@ -1,117 +1,158 @@
-#![forbid(unsafe_code)]
+//! The command line, and the start of the service.
 
-use std::io::{self, Write};
+#[cfg(unix)]
+mod install;
+mod options;
+mod print;
+#[cfg(unix)]
+mod service;
+#[cfg(unix)]
+mod store;
+#[cfg(unix)]
+mod threads;
+
+use anyhow::{bail, ensure};
+use clap::{CommandFactory, Parser};
+use options::{Command, Options, ServiceOrder};
+use print::Printer;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
+use tunnelrow_client::bring::{Wish, bring};
+use tunnelrow_client::{files, service as client};
+use tunnelrow_core::control::{Condition, Reply, Request};
+use tunnelrow_core::text::{Name, shown};
 
-use tunnelrow_core::greet;
-
-const NAME: &str = "tunnelrow";
-const HELP: &str = "\
-usage: tunnelrow [--help] [--version] [name]
-
-exit codes: 0 done, 1 failed, 2 wrong usage
-example: tunnelrow world
-";
+const NOT_CONNECTED: u8 = 3;
 
 fn main() -> ExitCode {
-    let arguments: Vec<String> = std::env::args_os()
-        .skip(1)
-        .map(|argument| argument.to_string_lossy().into_owned())
-        .collect();
-    ExitCode::from(run(&arguments, &mut io::stdout().lock(), &mut io::stderr()))
+    let options = Options::parse();
+    let mut printer = Printer::new(options.json);
+    match act(options.command, &mut printer).and_then(|code| printer.finish().map(|()| code)) {
+        Ok(code) => code,
+        Err(error) => {
+            print::complain(&format!("{error:#}"));
+            ExitCode::FAILURE
+        }
+    }
 }
 
-fn run(arguments: &[String], out: &mut impl Write, err: &mut impl Write) -> u8 {
-    let mut names = Vec::new();
-    let mut options = true;
-    for argument in arguments {
-        match argument.as_str() {
-            "--" if options => options = false,
-            "--help" | "-h" if options => return finish(&write!(out, "{HELP}"), err),
-            "--version" if options => {
-                return finish(&writeln!(out, "{}", env!("CARGO_PKG_VERSION")), err);
+fn act(command: Command, printer: &mut Printer) -> anyhow::Result<ExitCode> {
+    match command {
+        Command::Import {
+            files,
+            name,
+            group,
+            replace,
+        } => {
+            let wish = Wish {
+                name: name.as_ref(),
+                group: group.as_ref(),
+                replace,
+            };
+            return bring_in(&files, &wish, printer);
+        }
+        Command::Remove { name } => client::order(&Request::Remove { name })?,
+        Command::On { names, no_wait } => {
+            client::order(&Request::On {
+                names: names.clone(),
+            })?;
+            if !no_wait {
+                return wait_for(&names, printer);
             }
-            option if options && option.starts_with('-') => return refuse(option, err),
-            name => names.push(name),
+        }
+        Command::Off { all: true, .. } => client::order(&Request::AllOff {})?,
+        Command::Off { names, .. } => client::order(&Request::Off { names })?,
+        Command::Status => printer.status(&client::status()?)?,
+        Command::Exit { name } => match client::ask(&Request::Exit { name })? {
+            Reply::Exit { address } => printer.exit(address)?,
+            Reply::Refused { reason } => bail!("{reason}"),
+            _ => bail!("the service gave an answer to something else"),
+        },
+        Command::Service { order } => service(order)?,
+        Command::Completions { shell } => {
+            clap_complete::generate(
+                shell,
+                &mut Options::command(),
+                "tunnelrow",
+                &mut std::io::stdout(),
+            );
         }
     }
-    match names[..] {
-        [] => finish(&writeln!(out, "{}", greet("world")), err),
-        [name] => finish(&writeln!(out, "{}", greet(name)), err),
-        [_, extra, ..] => refuse(extra, err),
-    }
+    Ok(ExitCode::SUCCESS)
 }
 
-fn refuse(argument: &str, err: &mut impl Write) -> u8 {
-    _ = write!(err, "{NAME}: unexpected argument {argument:?}\n{HELP}");
-    2
-}
-
-fn finish(result: &io::Result<()>, err: &mut impl Write) -> u8 {
-    match result {
-        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => {
-            _ = writeln!(err, "{NAME}: {error}");
-            1
-        }
-        _ => 0,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn answer(arguments: &[&str]) -> (u8, String, String) {
-        let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = run(&arguments, &mut out, &mut err);
-        let text = |bytes| String::from_utf8(bytes).unwrap();
-        (code, text(out), text(err))
-    }
-
-    #[test]
-    fn greets() {
-        assert_eq!(answer(&[]), (0, "hello, world\n".into(), String::new()));
-        assert_eq!(
-            answer(&["umpty"]),
-            (0, "hello, umpty\n".into(), String::new())
+/// Reads files and hands what is in them to the service.
+fn bring_in(paths: &[String], wish: &Wish<'_>, printer: &mut Printer) -> anyhow::Result<ExitCode> {
+    let mut failed = false;
+    for path in paths {
+        let files = files::read(path)?;
+        ensure!(
+            wish.name.is_none() || paths.len() == 1 && files.found.len() == 1,
+            "--name is for one file"
         );
-        assert_eq!(
-            answer(&["--", "-x"]),
-            (0, "hello, -x\n".into(), String::new())
+        ensure!(
+            wish.name.is_some() || path != "-",
+            "standard input has no name. Give one with --name"
         );
-    }
-
-    #[test]
-    fn answers_options() {
-        let version = format!("{}\n", env!("CARGO_PKG_VERSION"));
-        assert_eq!(answer(&["--version"]), (0, version, String::new()));
-        assert_eq!(answer(&["--help"]), (0, HELP.into(), String::new()));
-        assert_eq!(answer(&["-h"]), (0, HELP.into(), String::new()));
-    }
-
-    #[test]
-    fn refuses_wrong_usage() {
-        for (arguments, wrong) in [(&["--nope"][..], "--nope"), (&["one", "two"], "two")] {
-            let (code, out, err) = answer(arguments);
-            assert_eq!((code, out.as_str()), (2, ""));
-            assert!(err.contains(wrong) && err.contains("usage: "));
+        for other in &files.others {
+            print::complain(&format!("{}: not a .conf file, left out", shown(other)));
+        }
+        if files.found.is_empty() {
+            print::complain(&format!("{}: no .conf file in it", shown(path)));
+            failed = true;
+        }
+        for outcome in bring(&files, wish) {
+            failed |= outcome.problem.is_some();
+            printer.imported(outcome)?;
         }
     }
+    printer.imports()?;
+    Ok(if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
+}
 
-    #[test]
-    fn a_closed_pipe_is_the_end_of_output() {
-        for (kind, code, message) in [
-            (io::ErrorKind::BrokenPipe, 0, String::new()),
-            (
-                io::ErrorKind::StorageFull,
-                1,
-                format!("{NAME}: no storage space\n"),
-            ),
-        ] {
-            let mut err = Vec::new();
-            assert_eq!(finish(&Err(kind.into()), &mut err), code);
-            assert_eq!(String::from_utf8_lossy(&err), message);
+/// Waits until the VPNs answer, and says of each how it went.
+fn wait_for(names: &[Name], printer: &mut Printer) -> anyhow::Result<ExitCode> {
+    const PATIENCE: Duration = Duration::from_secs(12);
+    let started = Instant::now();
+    loop {
+        let status = client::status()?;
+        let lines: Vec<_> = status
+            .lines
+            .iter()
+            .filter(|line| names.contains(&line.name))
+            .cloned()
+            .collect();
+        let on = lines.iter().all(|line| line.condition == Condition::On);
+        if on || started.elapsed() > PATIENCE {
+            printer.switched(&status, &lines)?;
+            return Ok(if on {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(NOT_CONNECTED)
+            });
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(unix)]
+fn service(order: ServiceOrder) -> anyhow::Result<()> {
+    match order {
+        ServiceOrder::Install { owner } => install::install(install::owner(owner)?),
+        ServiceOrder::Uninstall { forget } => install::uninstall(forget),
+        ServiceOrder::Repair => install::repair(),
+        ServiceOrder::Run { owner } => {
+            ensure!(nix::unistd::geteuid().is_root(), "the service runs as root");
+            service::run(owner)
         }
     }
+}
+
+#[cfg(not(unix))]
+fn service(_: ServiceOrder) -> anyhow::Result<()> {
+    bail!("tunnelrow does not run on this system yet")
 }

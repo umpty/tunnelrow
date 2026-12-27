@@ -24,13 +24,26 @@ jobs:
     with:
       os: ${{ needs.repo.outputs.os }}
       packages: ${{ needs.repo.outputs.packages }}
+  live:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends wireguard-tools nftables tcpdump jq
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build --release --locked --package tunnelrow
+      - run: sudo live/linux target/release/tunnelrow
   gate:
     if: ${{ always() }}
-    needs: [repo, check]
+    needs: [repo, check, live]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - run: test "$REPO" = success && test "$CHECK" = success
+      - run: jq --exit-status 'all(. == "success")' <<< "$RESULTS"
         env:
-          REPO: ${{ needs.repo.result }}
-          CHECK: ${{ needs.check.result }}
+          RESULTS: ${{ toJSON(needs.*.result) }}

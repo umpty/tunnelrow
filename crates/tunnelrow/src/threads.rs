@@ -1,0 +1,353 @@
+//! What waits: for packets, for requests, for changes of the network. Each has a thread and tells the one loop.
+
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use tunnelrow_core::control::{LONGEST_LINE, Reply, Request};
+use tunnelrow_core::dns;
+use tunnelrow_core::engine::Id;
+use tunnelrow_core::text::{Domain, Name};
+use tunnelrow_system::command::find;
+use tunnelrow_system::device::Reader;
+use tunnelrow_system::socket;
+
+const MOST_GUESTS: usize = 16;
+const GUEST_LIFE: Duration = Duration::from_secs(60);
+const QUIET: Duration = Duration::from_secs(5);
+const ANSWER: Duration = Duration::from_secs(2);
+const CALM: Duration = Duration::from_millis(400);
+const FULL: Duration = Duration::from_micros(200);
+
+pub(crate) enum Event {
+    /// A packet of a program on this machine.
+    Near(Vec<u8>),
+    Far(Far),
+    Asked {
+        request: Box<Request>,
+        reply: SyncSender<Reply>,
+    },
+    /// Something about the network changed.
+    Moved,
+    Found {
+        vpn: Name,
+        peer: usize,
+        found: Result<Vec<IpAddr>, String>,
+    },
+    Stop,
+}
+
+/// A datagram from a server.
+pub(crate) struct Far {
+    pub(crate) tunnel: Id,
+    pub(crate) from: SocketAddr,
+    pub(crate) data: Vec<u8>,
+}
+
+pub(crate) struct Lookup {
+    pub(crate) vpn: Name,
+    pub(crate) peer: usize,
+    pub(crate) domain: Domain,
+    pub(crate) servers: Vec<IpAddr>,
+    pub(crate) interface: String,
+}
+
+/// One line for the log of the system. Never a key, an address or a name of the DNS that somebody visits.
+pub(crate) fn log(text: &str) {
+    let _ = writeln!(io::stderr().lock(), "tunnelrow: {text}");
+}
+
+pub(crate) fn random() -> u16 {
+    let mut bytes = [0; 2];
+    let read = File::open("/dev/urandom").and_then(|mut file| file.read_exact(&mut bytes));
+    if read.is_err() {
+        bytes = std::process::id().to_ne_bytes()[..2]
+            .try_into()
+            .unwrap_or([1, 7]);
+    }
+    u16::from_ne_bytes(bytes)
+}
+
+/// Makes sure that no second service runs. The lock goes with the process.
+pub(crate) fn only_one(path: &Path) -> anyhow::Result<File> {
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    file.try_lock()
+        .map_err(|_| anyhow::anyhow!("the service of tunnelrow runs already"))?;
+    Ok(file)
+}
+
+fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> io::Result<()> {
+    thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(work)
+        .map(drop)
+}
+
+/// The thread ends with the device.
+pub(crate) fn listen_near(
+    mut reader: Reader,
+    events: &SyncSender<Event>,
+) -> io::Result<JoinHandle<()>> {
+    let events = events.clone();
+    thread::Builder::new()
+        .name("near".to_owned())
+        .spawn(move || {
+            let mut buffer = Vec::new();
+            while reader.receive(&mut buffer).is_ok() {
+                let mut event = Event::Near(buffer.clone());
+                // The one loop may be waiting for the end of this thread, so it never waits for that loop.
+                while let Err(error) = events.try_send(event) {
+                    match error {
+                        TrySendError::Full(back) if !reader.ended() => event = back,
+                        _ => return,
+                    }
+                    thread::sleep(FULL);
+                }
+            }
+        })
+}
+
+pub(crate) fn listen_far(
+    tunnel: Id,
+    socket: &Arc<UdpSocket>,
+    alive: &Arc<AtomicBool>,
+    events: &SyncSender<Event>,
+) -> io::Result<()> {
+    let (socket, alive, events) = (Arc::clone(socket), Arc::clone(alive), events.clone());
+    socket.set_read_timeout(Some(QUIET))?;
+    spawn("far", move || {
+        let mut buffer = vec![0; 65_535];
+        while alive.load(Ordering::Relaxed) {
+            match socket.recv_from(&mut buffer) {
+                Ok((length, from)) => {
+                    let data = buffer[..length].to_vec();
+                    if events.send(Event::Far(Far { tunnel, from, data })).is_err() {
+                        return;
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                // An answer that a server is not there also ends up here.
+                Err(_) => thread::sleep(Duration::from_millis(50)),
+            }
+        }
+    })
+}
+
+/// Asks the DNS servers of the network of this machine, around our own interface.
+pub(crate) fn look_up(lookup: Lookup, events: &SyncSender<Event>) {
+    let events = events.clone();
+    let _ = spawn("lookup", move || {
+        let found = ask_outside(&lookup);
+        let _ = events.send(Event::Found {
+            vpn: lookup.vpn,
+            peer: lookup.peer,
+            found,
+        });
+    });
+}
+
+fn ask_outside(lookup: &Lookup) -> Result<Vec<IpAddr>, String> {
+    let mut problem = "this network names no DNS server".to_owned();
+    for server in &lookup.servers {
+        let mut found = Vec::new();
+        for kind in [dns::A, dns::AAAA] {
+            match ask_one(SocketAddr::new(*server, 53), lookup, kind) {
+                Ok(addresses) => found.extend(addresses),
+                Err(error) => problem = error,
+            }
+        }
+        if !found.is_empty() {
+            return Ok(found);
+        }
+    }
+    Err(problem)
+}
+
+fn ask_one(server: SocketAddr, lookup: &Lookup, kind: u16) -> Result<Vec<IpAddr>, String> {
+    let failed = |error: io::Error| format!("no answer from the DNS server: {error}");
+    let socket = socket::outside(server, &lookup.interface).map_err(failed)?;
+    socket.connect(server).map_err(failed)?;
+    let id = random();
+    socket
+        .send(&dns::ask(id, &lookup.domain, kind))
+        .map_err(failed)?;
+    let started = Instant::now();
+    let mut buffer = [0; 4096];
+    while let Some(left) = ANSWER
+        .checked_sub(started.elapsed())
+        .filter(|left| !left.is_zero())
+    {
+        socket.set_read_timeout(Some(left)).map_err(failed)?;
+        let length = socket
+            .recv(&mut buffer)
+            .map_err(|_| "no answer from the DNS server".to_owned())?;
+        if let Some(found) = dns::addresses(&buffer[..length], id, &lookup.domain, kind) {
+            return found.map_err(|error| error.to_string());
+        }
+    }
+    Err("no answer from the DNS server".to_owned())
+}
+
+/// Opens the place where requests come in. Only the owner and root are heard.
+pub(crate) fn listen_control(
+    directory: &Path,
+    owner: u32,
+    events: &SyncSender<Event>,
+) -> anyhow::Result<()> {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(directory)?;
+    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755))?;
+    let path = directory.join("control");
+    match std::fs::remove_file(&path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+        _ => {}
+    }
+    let listener = UnixListener::bind(&path)?;
+    nix::unistd::chown(&path, Some(nix::unistd::Uid::from_raw(owner)), None)?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    let events = events.clone();
+    let guests = Arc::new(AtomicUsize::new(0));
+    spawn("control", move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else {
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            };
+            let known = socket::peer(&stream).is_ok_and(|user| user == owner || user == 0);
+            if !known || guests.load(Ordering::Relaxed) >= MOST_GUESTS {
+                continue;
+            }
+            guests.fetch_add(1, Ordering::Relaxed);
+            let (count, events) = (Arc::clone(&guests), events.clone());
+            let started = spawn("guest", move || {
+                serve(&stream, &events);
+                count.fetch_sub(1, Ordering::Relaxed);
+            });
+            if started.is_err() {
+                guests.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+    })?;
+    Ok(())
+}
+
+fn serve(stream: &UnixStream, events: &SyncSender<Event>) {
+    let limits = stream
+        .set_read_timeout(Some(GUEST_LIFE))
+        .and_then(|()| stream.set_write_timeout(Some(GUEST_LIFE)));
+    if limits.is_err() {
+        return;
+    }
+    let mut reader = BufReader::new(stream);
+    loop {
+        let mut line = zeroize::Zeroizing::new(Vec::new());
+        match reader
+            .by_ref()
+            .take(LONGEST_LINE)
+            .read_until(b'\n', &mut line)
+        {
+            Ok(length) if length > 0 && line.ends_with(b"\n") => {}
+            _ => return,
+        }
+        let reply = match serde_json::from_slice::<Request>(&line) {
+            Ok(request) => {
+                let (reply, answer) = sync_channel(1);
+                if events
+                    .send(Event::Asked {
+                        request: Box::new(request),
+                        reply,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                let Ok(answer) = answer.recv() else { return };
+                answer
+            }
+            Err(error) => Reply::Refused {
+                reason: format!("not understood: {error}"),
+            },
+        };
+        let Ok(mut text) = serde_json::to_vec(&reply) else {
+            return;
+        };
+        text.push(b'\n');
+        let mut stream = stream;
+        if stream.write_all(&text).is_err() {
+            return;
+        }
+    }
+}
+
+/// Tells about every change of the network, a moment after the last one of a row.
+pub(crate) fn watch_network(events: &SyncSender<Event>) {
+    let (tool, arguments): (&str, &[&str]) = if cfg!(target_os = "macos") {
+        ("route", &["-n", "monitor"])
+    } else {
+        ("ip", &["monitor", "link", "address", "route"])
+    };
+    let (lines, heard) = sync_channel::<()>(1);
+    let _ = spawn("monitor", move || {
+        loop {
+            let child = find(tool).and_then(|path| {
+                Command::new(path)
+                    .args(arguments)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .ok()
+            });
+            if let Some(mut child) = child {
+                if let Some(output) = child.stdout.take() {
+                    for _ in BufReader::new(output).split(b'\n').map_while(Result::ok) {
+                        let _ = lines.try_send(());
+                    }
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let _ = lines.try_send(());
+            thread::sleep(QUIET);
+        }
+    });
+    let events = events.clone();
+    let _ = spawn("moved", move || {
+        while heard.recv().is_ok() {
+            thread::sleep(CALM);
+            let _ = heard.try_recv();
+            if events.send(Event::Moved).is_err() {
+                return;
+            }
+        }
+    });
+}
+
+pub(crate) fn watch_signals(events: &SyncSender<Event>) -> io::Result<()> {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    let mut signals = signal_hook::iterator::Signals::new([SIGHUP, SIGINT, SIGTERM])?;
+    let events = events.clone();
+    spawn("signals", move || {
+        if signals.forever().next().is_some() {
+            let _ = events.send(Event::Stop);
+        }
+    })
+}

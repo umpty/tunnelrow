@@ -1,0 +1,1 @@
+UNCOVERED := crates.tunnelrow-lab.src.|crates.tunnelrow-app.src.|crates.tunnelrow-system.src.(device|linux|macos|socket)\.rs|crates.tunnelrow-client.src.(bring|service)\.rs|crates.tunnelrow.src.(install|main|print|threads|service.*)\.rs

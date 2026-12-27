@@ -1,0 +1,122 @@
+//! What the command line and the window say to the service, and what it answers. One line of JSON each.
+
+use crate::plan::{Reason, Way};
+use crate::profile::{Profile, Secrets};
+use crate::settings::Settings;
+use crate::text::Name;
+use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
+
+/// Room for the largest profile and the longest list of rules.
+pub const LONGEST_LINE: u64 = 8 << 20;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub enum Request {
+    Status {},
+    Add {
+        profile: Box<Profile>,
+        secrets: Secrets,
+        replace: bool,
+    },
+    Remove {
+        name: Name,
+    },
+    /// Switches VPNs and chains on, all or none.
+    On {
+        names: Vec<Name>,
+    },
+    Off {
+        names: Vec<Name>,
+    },
+    AllOff {},
+    Settings {},
+    /// `version` is that of the settings that this change was made from.
+    Arrange {
+        settings: Settings,
+        version: u64,
+    },
+    Which {
+        address: IpAddr,
+    },
+    /// Asks a server on the internet from which address a VPN lets traffic out.
+    Exit {
+        name: Name,
+    },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Reply {
+    Done {},
+    Refused { reason: String },
+    Status(Box<Status>),
+    Settings { settings: Settings, version: u64 },
+    Which(Answer),
+    Exit { address: IpAddr },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Condition {
+    Off,
+    /// Switched on, and this machine has no network.
+    Waiting,
+    /// The address of its server is being looked up.
+    LookingUp,
+    Connecting,
+    On,
+    /// It does not answer any more.
+    Lost,
+}
+
+/// One VPN of a chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hop {
+    pub name: Name,
+    pub condition: Condition,
+}
+
+/// One VPN or one chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Line {
+    pub name: Name,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<Name>,
+    /// The VPNs of a chain, from here outwards. Empty for a VPN.
+    pub hops: Vec<Hop>,
+    pub kind: String,
+    pub servers: Vec<String>,
+    pub condition: Condition,
+    /// Seconds since the keys were last agreed on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agreed: Option<u64>,
+    pub received: u64,
+    pub sent: u64,
+    /// Why it does not work, when that is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Status {
+    pub version: String,
+    pub lines: Vec<Line>,
+    /// The interface with the way to the internet.
+    pub network: Option<String>,
+    /// The firewall holds what belongs in a VPN.
+    pub guarded: bool,
+    /// Questions for the DNS go around the VPN that takes everything, because it names no server for them.
+    pub dns_outside: bool,
+    /// The system could not be arranged as asked.
+    pub problem: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Answer {
+    pub address: IpAddr,
+    pub network: ipnet::IpNet,
+    pub way: Way,
+    pub reason: Reason,
+    pub guarded: bool,
+}

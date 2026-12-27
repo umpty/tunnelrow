@@ -1,0 +1,394 @@
+//! The part that runs as root: one loop that owns the router, the store and what the system was changed into.
+
+mod exit;
+mod network;
+mod nodes;
+mod report;
+
+use crate::store::{Store, StoreError};
+use crate::threads::{self, Event, Far, Lookup};
+use std::collections::BTreeMap;
+use std::io;
+use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant, SystemTime};
+use tunnelrow_client::places;
+use tunnelrow_core::adapter::State;
+use tunnelrow_core::control::{Answer, Condition, Line, Reply, Request, Status};
+use tunnelrow_core::dns;
+use tunnelrow_core::engine::{DNS4, DNS6, Engine, Id, Output, Resolver};
+use tunnelrow_core::plan::{Active, Table, Way, all4, plan};
+use tunnelrow_core::profile::{Endpoint, Kind, Offer, Secrets};
+use tunnelrow_core::settings::{Guard, Target};
+use tunnelrow_core::text::Name;
+use tunnelrow_core::wireguard::Device as WireGuard;
+use tunnelrow_system::arrange::{Arrangement, Dns, Questions};
+use tunnelrow_system::device::Device;
+use tunnelrow_system::firewall;
+use tunnelrow_system::journal::Journal;
+use tunnelrow_system::link::Link;
+use tunnelrow_system::platform::{self, System};
+use tunnelrow_system::socket;
+
+const TICK: Duration = Duration::from_millis(200);
+const LOOK: Duration = Duration::from_secs(1);
+const AGAIN: Duration = Duration::from_secs(5);
+/// A machine that slept longer than this has lost its place with every server.
+const SLEPT: Duration = Duration::from_secs(5);
+const QUEUE: usize = 4096;
+const DNS_PORT: u16 = 53;
+const LOOKUP_LIFE: Duration = Duration::from_secs(3);
+
+/// A VPN that runs, or is on its way to.
+struct Node {
+    /// The VPN that it runs through.
+    via: Option<Name>,
+    id: Option<Id>,
+    servers: Vec<Option<SocketAddr>>,
+    sockets: Vec<(bool, Arc<UdpSocket>)>,
+    alive: Arc<AtomicBool>,
+    state: Option<State>,
+    problem: Option<String>,
+    looked: Option<Instant>,
+    /// Questions inside the VPN before it: the ticket, and which server they are about.
+    tickets: BTreeMap<u16, (usize, u16)>,
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Relaxed);
+    }
+}
+
+pub(crate) struct Service {
+    store: Store,
+    engine: Engine,
+    nodes: BTreeMap<Name, Node>,
+    device: Option<Device>,
+    reader: Option<JoinHandle<()>>,
+    system: Option<System>,
+    applied: Option<(Arrangement, Link)>,
+    link: Link,
+    problem: Option<String>,
+    failed: Option<Instant>,
+    dns_outside: bool,
+    guarded: bool,
+    events: SyncSender<Event>,
+    index: u32,
+    /// Who waits for the exit address of a VPN.
+    exits: BTreeMap<u16, exit::Waiting>,
+    looked: Instant,
+    clock: (Instant, SystemTime),
+}
+
+fn wireguard_index(count: &mut u32) -> u32 {
+    // Room for the servers of one VPN, inside the 24 bits that the protocol leaves.
+    *count = (*count + 256) & 0x00ff_ffff;
+    *count
+}
+
+impl Service {
+    fn new(store: Store, events: SyncSender<Event>) -> Self {
+        Self {
+            store,
+            engine: Engine::default(),
+            nodes: BTreeMap::new(),
+            device: None,
+            reader: None,
+            system: None,
+            applied: None,
+            link: platform::link(None),
+            problem: None,
+            failed: None,
+            dns_outside: false,
+            guarded: false,
+            events,
+            index: 0,
+            exits: BTreeMap::new(),
+            looked: Instant::now(),
+            clock: (Instant::now(), SystemTime::now()),
+        }
+    }
+
+    fn send(&mut self, output: Vec<Output>) {
+        for output in output {
+            match output {
+                Output::Near(packet) => {
+                    if let Some(device) = &self.device {
+                        // A full queue drops packets, as every network does.
+                        let _ = device.send(&packet);
+                    }
+                }
+                Output::Far { tunnel, to, data } => {
+                    let node = self.nodes.values().find(|node| node.id == Some(tunnel));
+                    let socket = node
+                        .and_then(|node| node.sockets.iter().find(|(six, _)| *six == to.is_ipv6()));
+                    if let Some((_, socket)) = socket {
+                        let _ = socket.send_to(&data, to);
+                    }
+                }
+                Output::Answer { ticket, data } if self.exits.contains_key(&ticket) => {
+                    self.found_exit(ticket, &data);
+                }
+                Output::Answer { ticket, data } => self.answered(ticket, &data),
+            }
+        }
+    }
+
+    fn tick(&mut self) {
+        let now = Instant::now();
+        let mut output = Vec::new();
+        self.engine.tick(now, &mut output);
+        self.send(output);
+        if now.duration_since(self.looked) < LOOK {
+            return;
+        }
+        self.looked = now;
+        self.forget_exits(now);
+        let wall = SystemTime::now();
+        let passed = wall.duration_since(self.clock.1).unwrap_or_default();
+        if passed > now.duration_since(self.clock.0) + SLEPT {
+            self.engine.renew();
+        }
+        self.clock = (now, wall);
+        let mut changed = false;
+        for (name, node) in &mut self.nodes {
+            let state = node
+                .id
+                .and_then(|id| self.engine.health(id, now))
+                .map(|health| health.state);
+            if state != node.state {
+                changed |= (state == Some(State::Lost)) != (node.state == Some(State::Lost));
+                if let Some(state) = state {
+                    threads::log(&format!(
+                        "{name}: {}",
+                        match state {
+                            State::Connecting => "connecting",
+                            State::Up => "on",
+                            State::Lost => "no answer from the server",
+                        }
+                    ));
+                }
+                node.state = state;
+            }
+        }
+        if changed
+            || self
+                .failed
+                .is_some_and(|failed| now.duration_since(failed) > AGAIN)
+        {
+            self.report(Self::arrange);
+        }
+        // A server can move to another address, so its name is asked again while it does not answer.
+        let silent: Vec<Name> = self
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.id.is_none() || node.state == Some(State::Lost))
+            .filter(|(_, node)| {
+                node.looked
+                    .is_none_or(|looked| now.duration_since(looked) > AGAIN * 4)
+                    || node.id.is_none()
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in silent {
+            self.look_up(&name);
+        }
+        if self.nodes.values().any(|node| node.id.is_none()) {
+            self.start_all();
+        }
+    }
+
+    fn report(&mut self, act: impl FnOnce(&mut Self) -> Result<(), String>) {
+        if let Err(problem) = act(self) {
+            self.log(&problem);
+        }
+    }
+
+    #[expect(clippy::unused_self, reason = "called where a method reads best")]
+    fn log(&self, text: &str) {
+        threads::log(text);
+    }
+
+    fn switch(&mut self, on: Vec<Name>) -> Result<(), String> {
+        Self::wanted(&self.store, &on)?;
+        let before = self.store.on().to_vec();
+        self.store.switch(on).map_err(|error| error.to_string())?;
+        if let Err(problem) = self.refresh() {
+            // All or nothing: the system could not be arranged, so it goes back to what it was.
+            if let Err(error) = self.store.switch(before) {
+                self.log(&error.to_string());
+            }
+            self.report(Self::refresh);
+            return Err(problem);
+        }
+        Ok(())
+    }
+
+    fn handle(&mut self, request: Request) -> Reply {
+        let failed = |error: StoreError| error.to_string();
+        let result = match request {
+            Request::Status {} => return Reply::Status(Box::new(self.status())),
+            Request::Settings {} => {
+                return Reply::Settings {
+                    settings: self.store.settings().clone(),
+                    version: self.store.changes,
+                };
+            }
+            Request::Which { address } => return self.which(address),
+            Request::Exit { name } => Err(format!("{name} is asked in another way")),
+            Request::Add {
+                profile,
+                secrets,
+                replace,
+            } => self.store.add(*profile, secrets, replace).map_err(failed),
+            Request::Remove { name } => self.store.remove(&name).map_err(failed),
+            Request::On { names } => {
+                let mut on = self.store.on().to_vec();
+                on.extend(
+                    names
+                        .into_iter()
+                        .filter(|name| !self.store.on().contains(name)),
+                );
+                on.dedup();
+                self.switch(on)
+            }
+            Request::Off { names } => {
+                match names.iter().find(|name| self.store.hops(name).is_none()) {
+                    Some(name) => Err(failed(StoreError::Unknown(name.clone()))),
+                    None => self.switch(
+                        self.store
+                            .on()
+                            .iter()
+                            .filter(|name| !names.contains(name))
+                            .cloned()
+                            .collect(),
+                    ),
+                }
+            }
+            Request::AllOff {} => self.switch(Vec::new()),
+            Request::Arrange { version, .. } if version != self.store.changes => Err(
+                "the settings were changed by somebody else in the meantime. Try again".to_owned(),
+            ),
+            Request::Arrange { settings, .. } => {
+                let before = self.store.settings().clone();
+                self.store.arrange(settings).map_err(failed).and_then(|()| {
+                    self.refresh().inspect_err(|_| {
+                        if let Err(error) = self.store.arrange(before) {
+                            threads::log(&error.to_string());
+                        }
+                        self.report(Self::refresh);
+                    })
+                })
+            }
+        };
+        match result {
+            Ok(()) => Reply::Done {},
+            Err(reason) => Reply::Refused { reason },
+        }
+    }
+
+    fn take(&mut self, event: Event, stop: &mut bool) {
+        let now = Instant::now();
+        let mut output = Vec::new();
+        match event {
+            Event::Near(packet) => self.engine.near(packet, now, &mut output),
+            Event::Far(Far { tunnel, from, data }) => {
+                self.engine.far(tunnel, from, &data, now, &mut output);
+            }
+            Event::Asked { request, reply } => {
+                match *request {
+                    Request::Exit { name } => self.ask_exit(&name, reply, &mut output),
+                    request => {
+                        let answer = self.handle(request);
+                        // Whoever asked may be gone.
+                        let _ = reply.send(answer);
+                    }
+                }
+            }
+            Event::Moved => self.moved(),
+            Event::Found { vpn, peer, found } => self.found(&vpn, peer, found),
+            Event::Stop => *stop = true,
+        }
+        self.send(output);
+    }
+
+    fn work(&mut self, events: &Receiver<Event>) {
+        let mut stop = false;
+        let mut ticked = Instant::now();
+        while !stop {
+            let wait = if self.nodes.is_empty() && self.failed.is_none() {
+                Duration::from_secs(3600)
+            } else {
+                TICK
+            };
+            match events.recv_timeout(wait.saturating_sub(ticked.elapsed().min(wait))) {
+                Ok(event) => self.take(event, &mut stop),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => stop = true,
+            }
+            if ticked.elapsed() >= wait {
+                ticked = Instant::now();
+                self.tick();
+            }
+        }
+    }
+}
+
+fn journal_path() -> std::path::PathBuf {
+    places::state().join("changes.json")
+}
+
+/// True when the firewall has to stay until the VPNs are back.
+fn keeps_guard(store: &Store) -> bool {
+    let settings = store.settings();
+    let always = |target: Option<&Target>, guard| {
+        guard == Guard::Always && matches!(target, Some(Target::Through(_)))
+    };
+    !store.on().is_empty()
+        || always(settings.otherwise.target.as_ref(), settings.otherwise.guard)
+        || settings
+            .rules
+            .iter()
+            .any(|rule| always(Some(&rule.to), rule.guard) || rule.to == Target::Block)
+}
+
+/// Runs until it is told to stop. Leaves the system as it was found.
+pub(crate) fn run(owner: u32) -> anyhow::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let state = places::state();
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&state)?;
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700))?;
+    let _lock = threads::only_one(&state.join("lock"))?;
+    // First of all: whatever an earlier run left behind is taken back, also when the rest fails.
+    let journal = Journal::open(journal_path())?;
+    let store = Store::open(state);
+    let guard = store.as_ref().is_ok_and(keeps_guard) && journal.changes.firewall;
+    platform::recover(journal, guard)?;
+    let store = store?;
+    let missing = System::missing();
+    anyhow::ensure!(
+        missing.is_empty(),
+        "these tools of the system are not there: {}",
+        missing.join(", ")
+    );
+    let (sender, events) = sync_channel(QUEUE);
+    let mut service = Service::new(store, sender.clone());
+    threads::listen_control(&places::run(), owner, &sender)?;
+    threads::watch_network(&sender);
+    threads::watch_signals(&sender)?;
+    threads::log("started");
+    service.report(Service::refresh);
+    service.work(&events);
+    service.nodes.clear();
+    let left = service.leave();
+    let _ = std::fs::remove_file(places::socket());
+    threads::log("stopped");
+    left.map_err(|problem| anyhow::Error::new(io::Error::other(problem)))
+}

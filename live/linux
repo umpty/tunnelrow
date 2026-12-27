@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+# Runs tunnelrow as root in a namespace of its own, against WireGuard servers of the kernel, and watches the wire.
+# Only for a container or a worker: it needs root, and makes namespaces called tr-*.
+set -euo pipefail
+
+program=$(realpath "${1:?usage: live/linux <tunnelrow>}")
+here=$(cd "$(dirname "$0")" && pwd)
+work=$(mktemp -d)
+failed=0
+service=
+
+home() { ip netns exec tr-home "$@"; }
+tr() { home "$program" "$@"; }
+get() { home curl --silent --max-time "${2:-5}" "http://$1/" || echo nothing; }
+
+same() {
+  network > "$work/now"
+  if diff "$work/before" "$work/now"; then
+    echo "ok    $1"
+  else
+    echo "WRONG $1"
+    failed=1
+  fi
+}
+
+is() {
+  if [ "$2" = "$3" ]; then
+    echo "ok    $1"
+  else
+    echo "WRONG $1: expected \"$2\", got \"$3\""
+    failed=1
+  fi
+}
+
+finish() {
+  [ $? = 0 ] || cat "$work/log"
+  if [ -n "${DEBUG:-}" ]; then cat "$work/log"; tr --json status; network; ip netns exec tr-one wg show; ip netns exec tr-net ip route; fi
+  [ -z "$service" ] || kill -9 "$service" 2> /dev/null || true
+  for name in home net one two web; do
+    ip netns pids "tr-$name" 2> /dev/null | xargs --no-run-if-empty kill -9 || true
+    ip netns del "tr-$name" 2> /dev/null || true
+  done
+  rm -rf "$work" /etc/netns/tr-home /run/tunnelrow /var/lib/tunnelrow
+}
+trap finish EXIT
+
+start() {
+  ip netns exec tr-home "$program" service run --owner 0 2>> "$work/log" &
+  service=$!
+  for _ in {1..100}; do
+    ! tr status > /dev/null 2>&1 || return 0
+    sleep 0.05
+  done
+  echo "WRONG the service does not answer"
+  cat "$work/log"
+  exit 1
+}
+
+crash() {
+  kill -9 "$service"
+  wait "$service" 2> /dev/null || true
+}
+
+network() {
+  home ip rule
+  home ip -6 rule
+  home ip route show table all
+  home ip -6 route show table all
+  home ip -o link
+  home nft list ruleset
+  home cat /etc/resolv.conf
+}
+
+# Everything that left the machine, without the servers named after it, the local network and what a link needs.
+watch_wire() {
+  : > "$work/wire"
+  ip netns exec tr-net tcpdump --immediate-mode -lnqi home "(ip or ip6) and inbound and not (icmp6 and ip6[40] >= 133) and not multicast" > "$work/wire" 2> "$work/tcpdump" &
+  watcher=$!
+  until grep -q listening "$work/tcpdump"; do sleep 0.05; done
+}
+
+leaked() {
+  sleep 0.3
+  kill "$watcher"
+  wait "$watcher" 2> /dev/null || true
+  local except=${1:-nothing}
+  { grep -Ev "^\$|$except" "$work/wire" || true; } | tee /dev/stderr | wc -l
+}
+
+wire() { ip -n tr-net link add "$1" type veth peer name eth0 netns "tr-$1"; }
+
+for name in home net one two web; do
+  ip netns add "tr-$name"
+  ip -n "tr-$name" link set lo up
+done
+at=112
+for name in home one two web; do
+  wire "$name"
+  case $name in home) four=192.0.2 six=2001:db8:0 ;; web) four=198.51.100 six=2001:db8:f ;; *) at=$((at + 1)) four=203.0.$at six=2001:db8:$at ;; esac
+  own=1 gateway=254
+  [ "$name" != home ] || { own=2 gateway=1; }
+  ip -n tr-net address add "$four.$gateway/24" dev "$name"
+  ip -n tr-net address add "$six::fe/64" dev "$name" nodad
+  ip -n tr-net link set "$name" up
+  ip -n "tr-$name" address add "$four.$own/24" dev eth0
+  ip -n "tr-$name" address add "$six::$own/64" dev eth0 nodad
+  ip -n "tr-$name" link set eth0 up
+  ip -n "tr-$name" route add default via "$four.$gateway"
+  ip -n "tr-$name" route add default via "$six::fe"
+done
+for name in net one two; do
+  ip netns exec "tr-$name" sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
+done
+home sysctl -qw net.ipv4.conf.all.rp_filter=1 net.ipv4.conf.eth0.rp_filter=1 net.ipv4.conf.default.rp_filter=1
+for host in 2 3 4 53; do ip -n tr-web address add "198.51.100.$host/24" dev eth0; done
+ip -n tr-web address add 208.67.222.222/32 dev lo
+ip -n tr-net route add 208.67.222.222 via 198.51.100.1
+ip netns exec tr-web python3 "$here/web.py" &
+mkdir -p /etc/netns/tr-home
+printf 'nameserver 198.51.100.53\nsearch home.example\n' > /etc/netns/tr-home/resolv.conf
+
+umask 077
+for name in one two; do
+  wg genkey > "$work/$name.server"
+  wg genkey > "$work/$name.client"
+  ip -n "tr-$name" link add wg0 type wireguard
+  ip netns exec "tr-$name" wg set wg0 private-key "$work/$name.server" listen-port 51820 peer "$(wg pubkey < "$work/$name.client")" allowed-ips 10.2.0.2/32
+  ip -n "tr-$name" address add 10.2.0.1/24 dev wg0
+  ip -n "tr-$name" link set wg0 up
+  ip netns exec "tr-$name" nft -f - << RULES
+table ip nat {
+  chain out { type nat hook postrouting priority 100; oifname eth0 masquerade; }
+  chain in { type nat hook prerouting priority -100; iifname wg0 ip daddr 10.2.0.1 udp dport 53 dnat to 198.51.100.53; }
+}
+RULES
+done
+file() {
+  printf '[Interface]\nPrivateKey = %s\nAddress = 10.2.0.2/32\nDNS = 10.2.0.1\nPostUp = touch %s/ran\n[Peer]\nPublicKey = %s\nEndpoint = %s:51820\nAllowedIPs = 0.0.0.0/0\n' \
+    "$(cat "$work/$1.client")" "$work" "$(wg pubkey < "$work/$1.server")" "$2" > "$work/$3.conf"
+}
+file one 203.0.113.1 one
+file two 203.0.114.1 two
+file one one.example.com one-name
+file two two.example.com two-name
+
+watch_wire
+get 198.51.100.1 > /dev/null
+is "the watcher sees what goes directly" seen "$([ "$(leaked 2> /dev/null)" -gt 3 ] && echo seen)"
+echo "== one VPN"
+for _ in {1..100}; do [ "$(get 198.51.100.1 1)" = nothing ] || break; done
+until home ip -6 address show dev eth0 | grep -q fe80 && ! home ip -6 address show dev eth0 | grep -q tentative; do sleep 0.1; done
+network > "$work/before"
+is "goes directly at first" 192.0.2.2 "$(get 198.51.100.1)"
+start
+same "nothing changes while everything is off"
+tr import "$work/one.conf" "$work/two.conf" "$work/one-name.conf" "$work/two-name.conf" > /dev/null 2> "$work/said"
+is "a script in a file is named" 4 "$(grep -c 'a script, never run: PostUp' "$work/said")"
+watch_wire
+tr on one
+is "goes out at the server" 203.0.113.1 "$(get 198.51.100.1)"
+is "names are looked up inside" 203.0.113.1 "$(get web.example.com)"
+is "IPv6 does not go around a VPN without it" nothing "$(get '[2001:db8:f::1]')"
+is "the old DNS server cannot be asked around it" nothing "$(home timeout 2 python3 -c 'import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(1); s.setsockopt(1, 25, b"eth0"); s.sendto(b"x"*20, ("198.51.100.53", 53)); print(s.recv(99))' 2> /dev/null || echo nothing)"
+is "nothing else was on the wire" 0 "$(leaked '> 203.0.113.1.51820: UDP')"
+is "a large file comes through" 50000000 "$(home curl --silent --max-time 60 --output /dev/null --write-out '%{size_download}' http://198.51.100.1/large)"
+
+is "the exit address is that of the server" 203.0.113.1 "$(tr exit one)"
+is "another user is refused" "tunnelrow: the service of tunnelrow belongs to another user of this machine" "$(home setpriv --reuid 1234 --regid 1234 --clear-groups "$program" status 2>&1 || true)"
+
+echo "== the server is gone"
+ip -n tr-one link set wg0 down
+watch_wire
+is "traffic stops" nothing "$(get 198.51.100.1 2)"
+is "IPv6 stops" nothing "$(get '[2001:db8:f::1]' 2)"
+is "names stop" nothing "$(get web.example.com 2)"
+sleep 16
+is "it says so" lost "$(tr --json status | jq -r '.lines[] | select(.name == "one").condition')"
+is "still nothing gets out" nothing "$(get 198.51.100.1 2)"
+is "nothing leaked" 0 "$(leaked '> 203.0.113.1.51820: UDP')"
+ip -n tr-one link set wg0 up
+for _ in {1..80}; do [ "$(get 198.51.100.1 1)" = nothing ] || break; done
+is "it comes back by itself" 203.0.113.1 "$(get 198.51.100.1)"
+
+echo "== the service is killed"
+watch_wire
+crash
+is "nothing gets out" nothing "$(get 198.51.100.1 2)"
+is "IPv6 neither" nothing "$(get '[2001:db8:f::1]' 2)"
+is "names neither" nothing "$(get web.example.com 2)"
+start
+for _ in {1..50}; do [ "$(get 198.51.100.1 1)" = nothing ] || break; done
+is "the VPN is back with the service" 203.0.113.1 "$(get 198.51.100.1)"
+is "nothing leaked" 0 "$(leaked '> 203.0.113.1.51820: UDP')"
+tr off one
+same "the network is as before"
+is "goes directly again" 192.0.2.2 "$(get 198.51.100.1)"
+tr on one
+crash
+tr service repair
+same "the network is as before after a repair without the service"
+start
+tr off --all
+
+echo "== servers by name"
+watch_wire
+tr on one-name
+is "goes out at the server" 203.0.113.1 "$(get 198.51.100.1)"
+is "only the first name is asked outside" 0 "$(leaked '> 203.0.113.1.51820: UDP|A\+? one.example.com|> 198.51.100.53.53: UDP')"
+
+echo "== another network"
+ip -n tr-home address del 192.0.2.2/24 dev eth0
+ip -n tr-home address add 192.0.2.9/24 dev eth0
+ip -n tr-home route replace default via 192.0.2.1 dev eth0
+for _ in {1..80}; do [ "$(get 198.51.100.1 1)" = nothing ] || break; done
+is "it goes on" 203.0.113.1 "$(get 198.51.100.1)"
+kill "$service"
+wait "$service" || true
+is "stopping the service leaves no trace" 0 "$(network | grep -c -e tunnelrow -e 5290 -e 5280 -e 198.18 || true)"
+is "goes directly" 192.0.2.9 "$(get 198.51.100.1)"
+is "no script ran" no "$([ -e "$work/ran" ] && echo yes || echo no)"
+is "no key is in the log" 0 "$(grep -c -F -f <(cat "$work"/*.server "$work"/*.client) "$work/log" || true)"
+
+[ "$failed" = 0 ] || { echo "== log"; cat "$work/log"; }
+exit "$failed"

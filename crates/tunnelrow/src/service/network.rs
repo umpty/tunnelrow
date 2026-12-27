@@ -1,0 +1,263 @@
+//! Making the network of this machine fit what is switched on.
+
+use super::{
+    Active, Arrangement, DNS_PORT, DNS4, DNS6, Device, Dns, Endpoint, Id, Instant, IpAddr, Journal,
+    Kind, Name, Offer, Questions, Resolver, Service, SocketAddr, State, System, Table, Way, all4,
+    firewall, journal_path, plan, platform, threads,
+};
+
+impl Service {
+    /// The offer of a VPN or of the last VPN of a chain, and the node that carries it.
+    pub(super) fn last(&self, name: &Name) -> Option<(Name, &Offer)> {
+        let last = self.store.hops(name)?.pop()?;
+        let offer = &self.store.profile(&last)?.offer;
+        Some((last, offer))
+    }
+
+    pub(super) fn lost(&self, name: &Name) -> bool {
+        let hops = self.store.hops(name).unwrap_or_default();
+        hops.iter().any(|hop| {
+            self.nodes
+                .get(hop)
+                .is_some_and(|node| node.state == Some(State::Lost))
+        })
+    }
+
+    pub(super) fn table(&self) -> Table {
+        let active: Vec<Active<'_>> = self
+            .store
+            .on()
+            .iter()
+            .filter_map(|name| {
+                Some(Active {
+                    name,
+                    offer: self.last(name)?.1,
+                    lost: self.lost(name),
+                })
+            })
+            .collect();
+        plan(self.store.settings(), &active, &self.link.networks)
+    }
+
+    pub(super) fn id(&self, name: &Name) -> Option<Id> {
+        self.nodes.get(&self.last(name)?.0)?.id
+    }
+
+    /// Who answers questions for the DNS, and which questions come to us at all.
+    pub(super) fn resolvers(&mut self, table: &Table) -> (Vec<Resolver>, Option<Dns>) {
+        let whole = table
+            .entries()
+            .iter()
+            .find(|entry| entry.network == all4())
+            .map(|entry| entry.way.clone());
+        let mut resolvers = Vec::new();
+        let mut domains = Vec::new();
+        let mut servers: Vec<IpAddr> = Vec::new();
+        self.dns_outside = false;
+        let mut all = false;
+        let mut six = [false; 2];
+        for name in self.store.on().to_vec() {
+            let (Some((_, offer)), id) = (self.last(&name), self.id(&name)) else {
+                continue;
+            };
+            let default = whole == Some(Way::Through(name.clone()));
+            all |= default && !offer.dns.is_empty();
+            let outside = default && offer.dns.is_empty();
+            let useful = default || !offer.domains.is_empty();
+            if useful {
+                for server in &offer.dns {
+                    six[usize::from(server.is_ipv6())] = true;
+                }
+                if !offer.dns.is_empty() {
+                    domains.extend(offer.domains.iter().cloned());
+                }
+            }
+            if let Some(tunnel) = id.filter(|_| useful) {
+                for server in &offer.dns {
+                    let mine = offer.domains.iter().cloned().map(Some);
+                    for domain in mine.chain(default.then_some(None)) {
+                        resolvers.push(Resolver {
+                            domain,
+                            tunnel,
+                            server: *server,
+                        });
+                    }
+                }
+            }
+            self.dns_outside |= outside;
+        }
+        if six[0] {
+            servers.push(DNS4.into());
+        }
+        if six[1] {
+            servers.push(DNS6.into());
+        }
+        let questions = if all {
+            Questions::All
+        } else {
+            Questions::Only(domains.clone())
+        };
+        let possible = all || !domains.is_empty() && System::splits_dns();
+        (
+            resolvers,
+            (possible && !servers.is_empty()).then_some(Dns { servers, questions }),
+        )
+    }
+
+    /// Servers that we have to reach ourselves, over the network of this machine.
+    pub(super) fn outside(&self) -> Vec<SocketAddr> {
+        let mut servers = Vec::new();
+        let mut names = false;
+        for (name, node) in self.nodes.iter().filter(|(_, node)| node.via.is_none()) {
+            servers.extend(node.servers.iter().flatten().copied());
+            let Some(Kind::WireGuard(wireguard)) =
+                self.store.profile(name).map(|profile| &profile.kind)
+            else {
+                continue;
+            };
+            for peer in &wireguard.peers {
+                match peer.endpoint {
+                    Endpoint::Address(address) => servers.push(address),
+                    Endpoint::Name(..) => names = true,
+                }
+            }
+        }
+        if names {
+            servers.extend(
+                self.link
+                    .resolvers
+                    .iter()
+                    .map(|server| SocketAddr::new(*server, DNS_PORT)),
+            );
+        }
+        servers.sort_unstable();
+        servers.dedup();
+        servers
+    }
+
+    pub(super) fn arrange(&mut self) -> Result<(), String> {
+        let table = self.table();
+        let names = self
+            .store
+            .on()
+            .iter()
+            .filter_map(|name| Some((name.clone(), self.id(name)?)))
+            .collect();
+        let (resolvers, dns) = self.resolvers(&table);
+        self.engine.arrange(table.clone(), names, resolvers);
+        if table.entries().iter().all(|entry| entry.way == Way::Direct) && self.nodes.is_empty() {
+            return self.leave();
+        }
+        let mtu = self
+            .nodes
+            .values()
+            .filter_map(|node| self.engine.mtu(node.id?))
+            .min();
+        let mtu = mtu
+            .or(self.applied.as_ref().map(|(before, _)| before.mtu))
+            .unwrap_or(1280);
+        let arrangement = Arrangement {
+            table,
+            servers: self.outside(),
+            mtu,
+            dns,
+        };
+        if self
+            .applied
+            .as_ref()
+            .is_some_and(|(before, link)| *before == arrangement && *link == self.link)
+        {
+            return Ok(());
+        }
+        let result = self.apply(&arrangement);
+        self.guarded = result.is_ok() && firewall::needed(&arrangement);
+        self.applied = result.is_ok().then(|| (arrangement, self.link.clone()));
+        self.problem = result.as_ref().err().cloned();
+        self.failed = result.is_err().then(Instant::now);
+        result
+    }
+
+    pub(super) fn apply(&mut self, arrangement: &Arrangement) -> Result<(), String> {
+        if self.device.is_none() {
+            let (device, reader) = Device::open()
+                .map_err(|error| format!("no network interface could be made: {error}"))?;
+            self.reader = Some(
+                threads::listen_near(reader, &self.events).map_err(|error| error.to_string())?,
+            );
+            self.device = Some(device);
+        }
+        let name = self
+            .device
+            .as_ref()
+            .map_or_default(|device| device.name().to_owned());
+        if self.system.is_none() {
+            let journal =
+                Journal::open(journal_path()).map_err(|error| format!("the journal: {error}"))?;
+            self.system = Some(System::new(&name, journal));
+        }
+        match self.system.as_mut() {
+            Some(system) => system
+                .apply(arrangement, &self.link)
+                .map_err(|error| error.to_string()),
+            None => Ok(()),
+        }
+    }
+
+    /// Takes everything back that was changed in the system.
+    pub(super) fn leave(&mut self) -> Result<(), String> {
+        self.applied = None;
+        self.guarded = false;
+        self.device = None;
+        if let Some(reader) = self.reader.take() {
+            // The interface is only gone when the thread has let go of it.
+            let _ = reader.join();
+        }
+        self.problem = None;
+        self.failed = None;
+        match self.system.take() {
+            Some(system) => system.restore().map_err(|error| {
+                self.problem = Some(error.to_string());
+                error.to_string()
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// The machine has another network, or none.
+    pub(super) fn moved(&mut self) {
+        let mut link = platform::link(self.device.as_ref().map(Device::name));
+        if link.resolvers.is_empty()
+            && (&link.interface, link.gateway4) == (&self.link.interface, self.link.gateway4)
+        {
+            // Only our own server is named now, so the ones of this network are those from before.
+            link.resolvers.clone_from(&self.link.resolvers);
+        }
+        if link == self.link {
+            return;
+        }
+        let elsewhere = (&link.interface, link.gateway4, link.gateway6, link.mtu)
+            != (
+                &self.link.interface,
+                self.link.gateway4,
+                self.link.gateway6,
+                self.link.mtu,
+            );
+        self.link = link;
+        if elsewhere {
+            for (_, node) in self.nodes.iter_mut().filter(|(_, node)| node.via.is_none()) {
+                node.sockets.clear();
+                if let Some(id) = node.id.take() {
+                    self.engine.remove(id);
+                }
+                node.state = None;
+                node.looked = None;
+            }
+            for node in self.nodes.values_mut().filter(|node| node.via.is_some()) {
+                node.id = None;
+                node.state = None;
+            }
+        }
+        self.report(Self::arrange);
+        self.start_all();
+    }
+}

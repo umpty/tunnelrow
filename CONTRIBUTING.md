@@ -13,3 +13,16 @@ runs the lint, tests and audit of CI. `make fmt` formats. A change is ready when
 - Rust through [rustup](https://rustup.rs); the toolchain is pinned in `rust-toolchain.toml`
 - make
 - `make setup` installs the remaining tools
+
+## Live tests
+
+The parts that talk to the system need root and a network of their own, so `make check` does not run them.
+
+`sudo live/linux target/release/tunnelrow` makes namespaces with a router, two WireGuard servers of the kernel and a web server, and watches the wire of a client. It needs `wireguard-tools`, `nftables`, `tcpdump`, `jq`, `curl` and Python. Run it in a container or on a worker, CI does so for each change. A container needs `NET_ADMIN`, `SYS_ADMIN`, `/dev/net/tun` and a `/proc/sys` that can be written.
+
+`live/macos target/release/tunnelrow target/release/internet` does the same on a Mac, with a fake network card and the small internet of `crates/tunnelrow-lab` behind it. It replaces the default route, so it is only for a virtual Mac. CI does not run it.
+
+## Deviations
+
+- `project.mk` names files in `UNCOVERED`. They talk to the system or to the service, and the live tests use them. The lab is part of the tests.
+- `ci.yml` belongs to the project, because of the live test.
