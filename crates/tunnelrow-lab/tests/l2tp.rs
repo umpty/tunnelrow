@@ -389,26 +389,21 @@ mod l2tp {
     }
 
     #[test]
-    fn a_password_that_worked_gets_two_more_chances() {
+    fn a_password_that_worked_is_not_forgotten_and_not_repeated() {
         let mut lab = Lab::new();
         lab.world.busy(1);
         let id = lab.add(known(SECRET, PASSWORD), None);
-        assert_eq!(lab.state(id), State::Lost);
-        assert!(matches!(lab.news.last(), Some(News::Problem { .. })));
-        lab.wait(Duration::from_secs(16));
-        assert_eq!(lab.state(id), State::Up);
-
-        let mut lab = Lab::new();
-        lab.world.busy(200);
-        let id = lab.add(known(SECRET, PASSWORD), None);
-        lab.wait(Duration::from_mins(2));
         assert_eq!(lab.asks(), Some(Purpose::Password));
+        assert!(!lab.news.contains(&News::Refused(Purpose::Password)));
+        let told = |news: &News| matches!(news, News::Problem { reason } if reason.contains("may still hold"));
+        assert!(lab.news.iter().any(told));
         let before = lab.world.wire.clone();
         lab.wait(Duration::from_mins(5));
+        lab.engine.renew();
+        lab.wait(Duration::from_mins(1));
         assert_eq!(lab.world.wire, before);
-        // One that was typed in now has never worked.
         lab.answer(id, answer(PASSWORD));
-        assert_eq!(lab.asks(), Some(Purpose::Password));
+        assert_eq!(lab.state(id), State::Up);
     }
 
     #[test]

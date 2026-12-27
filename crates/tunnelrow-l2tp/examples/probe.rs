@@ -1,5 +1,5 @@
 //! Connects over a plain socket, sends a ping of each size inside, and says what happened. For the lab only.
-//! With `fast` the clock of this side runs that much faster, so keys get old soon.
+//! With `fast` the clock of this side runs that much faster once it is connected, so keys get old soon.
 //! `probe <server> <user> [weak] [name=<name>] [ping=<address>] [seconds=<n>] [fast=<n>]
 //! [port=<own port>] [rude] [trace]`, with SECRET and PASSWORD in the environment.
 
@@ -55,7 +55,11 @@ fn main() -> std::io::Result<()> {
         .and_then(|text| text.parse().ok())
         .unwrap_or(1);
     let start = Instant::now();
-    let clock = || start + start.elapsed() * fast;
+    let stands = std::cell::Cell::new(None::<Instant>);
+    let clock = || match stands.get() {
+        Some(since) => since + since.elapsed() * fast,
+        None => Instant::now(),
+    };
     let trace = words.iter().any(|word| word == "trace");
     let note = |way: &str, other: SocketAddr, size: usize| {
         if trace {
@@ -95,6 +99,9 @@ fn main() -> std::io::Result<()> {
             client.receive(&buffer[..length], from, clock(), &mut out);
         }
         client.tick(clock(), &mut out);
+        if stands.get().is_none() && matches!(client.state(), State::Up(_)) {
+            stands.set(Some(Instant::now()));
+        }
         if let (State::Up(given), Some(target)) = (client.state(), target)
             && Instant::now() >= next
         {

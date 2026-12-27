@@ -1601,7 +1601,6 @@ dependencies = [
  "sha1",
  "thiserror",
  "tunnelrow-ipsec",
- "zeroize",
 ]
 
 [[package]]

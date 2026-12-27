@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Installs what live/l2tp needs for one of its servers. Only for a container of Debian.
+set -euo pipefail
+
+server=${1:?usage: live/l2tp-install <strongswan|libreswan|accel>}
+packages=(xl2tpd ppp iproute2 iptables tcpdump procps)
+strongswan=(strongswan-charon strongswan-swanctl libcharon-extra-plugins libcharon-extauth-plugins libstrongswan-extra-plugins libstrongswan-standard-plugins)
+case $server in
+  strongswan) packages+=("${strongswan[@]}") ;;
+  libreswan) packages+=(libreswan) ;;
+  accel) packages+=("${strongswan[@]}" ca-certificates cmake g++ git libpcre2-dev libssl-dev make) ;;
+esac
+apt-get update -q
+DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends "${packages[@]}"
+[ "$server" = accel ] || exit 0
+
+# Debian has no package of it.
+git init -q /tmp/accel-ppp
+cd /tmp/accel-ppp
+git fetch -q --depth 1 https://github.com/accel-ppp/accel-ppp ed9dd3a9c17cb300444f5038d3d2196a38f90c0f
+git checkout -q FETCH_HEAD
+cmake -S . -B build -DCMAKE_INSTALL_PREFIX=/usr -DBUILD_IPOE_DRIVER=FALSE -DBUILD_VLAN_MON_DRIVER=FALSE > /dev/null
+make -C build -j4 > /dev/null
+make -C build install > /dev/null

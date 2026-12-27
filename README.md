@@ -53,6 +53,8 @@ It asks for the secret and the password when it is switched on. `--network` can 
 
 A server that only knows 3DES or keys of 1024 bits is refused. `--old-ciphers` allows them for one VPN, and `status` calls it weak while they are used. The server has to support IPsec in UDP (NAT traversal), as nearly all do. Certificates and IPv6 inside the VPN are not supported.
 
+A password that the server refuses is never sent again by itself. Some servers allow one connection for each user and refuse the right password while they still hold the last one, for example after a crash. tunnelrow says so when the password worked before. Then switch it off, and on again after a minute.
+
 ### Rules
 
 Without rules each VPN carries the networks that its file names. When two name the same one, the VPN that was switched on first keeps it. Rules come before that, and the first one that fits counts:

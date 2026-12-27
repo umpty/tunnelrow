@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Runs our L2TP over IPsec as root in namespaces of its own, against strongSwan or Libreswan with xl2tpd, and watches
-# the wire. Only for a container or a worker: it needs root, and makes namespaces called tl-*.
+# Runs our L2TP over IPsec as root in namespaces of its own, against strongSwan or Libreswan with xl2tpd, or
+# strongSwan with accel-ppp, and watches the wire. Only for a container or a worker: it needs root, and makes namespaces called tl-*.
 set -uo pipefail
 
-probe=${1:?usage: live/l2tp <probe> <strongswan|libreswan>}
+probe=${1:?usage: live/l2tp <probe> <strongswan|libreswan|accel>}
 kind=${2:-strongswan}
+accel=no
+if [ "$kind" = accel ]; then kind=strongswan accel=yes; fi
 work=$(mktemp -d)
 failed=0
 server=203.0.113.1
@@ -152,11 +154,55 @@ END
   sleep 0.5
 }
 
+# accel <replace|deny>: what it does with a second session of a user
+accel() {
+  cat > "$work/accel.conf" <<END
+[modules]
+log_file
+l2tp
+auth_mschap_v2
+chap-secrets
+ippool
+[common]
+single-session=$1
+[ppp]
+verbose=1
+mtu=1400
+mru=1400
+ipv4=require
+ipv6=deny
+lcp-echo-interval=20
+lcp-echo-failure=3
+[l2tp]
+verbose=1
+[dns]
+dns1=10.20.12.53
+[client-ip-range]
+disable
+[ip-pool]
+gw-ip-address=10.255.255.0
+10.20.12.10-20
+[chap-secrets]
+gw-ip-address=10.255.255.0
+chap-secrets=/etc/ppp/chap-secrets
+[log]
+log-file=$work/accel.log
+level=4
+END
+  printf 'eva * "%s" *\n' "$PASSWORD" > /etc/ppp/chap-secrets
+  on server accel-pppd -c "$work/accel.conf" > "$work/accel.out.log" 2>&1 &
+  sleep 1
+}
+
 begin() {
   ip netns pids tl-server | xargs --no-run-if-empty kill -9 2> /dev/null
   sleep 0.3
   rm -f /run/charon.pid /var/run/charon.vici
   "$kind" "$1" "$2" "${@:4}"
+  if [[ "$3" == accel* ]]; then
+    accel "${3#accel }"
+    return
+  fi
   # shellcheck disable=SC2086
   xl2tpd $3
 }
@@ -183,6 +229,23 @@ else
 fi
 v2="refuse-pap refuse-chap refuse-mschap require-mschap-v2"
 up='Up(Given { address: 10.20.12.1'
+
+if [ "$accel" = yes ]; then
+  soon() { awk -v most="$1" '/^Up/ { yes = $NF == "s" && $(NF - 1) <= most } { all = all $0 " " } END { print yes ? "yes" : all }'; }
+  echo "== off and on again"
+  begin "$new" "$newesp" "accel replace"
+  has "it connects" "$up" "$(try eva seconds=5)"
+  has "again after a goodbye, within 5 seconds" yes "$(try eva seconds=12 | soon 5)"
+  has "it connects, and goes without a word" "$up" "$(try eva seconds=5 rude)"
+  has "again after that, within 25 seconds" yes "$(try eva seconds=40 | soon 25)"
+  echo "== one session for each user"
+  begin "$new" "$newesp" "accel deny"
+  has "it connects" "$up" "$(try eva seconds=5)"
+  has "again after a goodbye, within 5 seconds" yes "$(try eva seconds=12 | soon 5)"
+  has "it connects, and goes without a word" "$up" "$(try eva seconds=5 rude)"
+  has "the server refuses a second session, once" "Refused(Password)" "$(try eva seconds=40)"
+  exit "$failed"
+fi
 
 echo "== new ciphers"
 begin "$new" "$newesp" "$v2"
@@ -216,8 +279,8 @@ has "it says so" "Lost(" "$got"
 has "it comes back by itself" "Lost(" "$(grep -B1 'Up(' <<< "$got" | tail -n 2 | head -n 1)"
 
 echo "== new keys"
-got=$(try eva ping=10.255.255.0 fast=400 seconds=40)
-has "we make new ones without losing a packet" yes "$(answered 150 <<< "$got")"
+got=$(try eva ping=10.255.255.0 fast=400 seconds=75)
+has "we make new ones without losing a packet" yes "$(answered 300 <<< "$got")"
 has "the connection stays" 1 "$(grep -c 'Up(' <<< "$got")"
 begin "$new" "$newesp" "$v2" 30s 12s
 got=$(try eva ping=10.255.255.0 seconds=40)
