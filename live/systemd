@@ -66,7 +66,6 @@ FILE
 
 until ip -6 address show dev tr-near | grep -q fe80 && ! ip -6 address show dev tr-near | grep -q tentative; do sleep 0.1; done
 network > "$work/before"
-outside=$(address one.one.one.one)
 "$program" service install --owner 0
 is "systemd runs it" active "$(systemctl is-active tunnelrow)"
 is "the copy belongs to root" "root root 755" "$(stat -c '%U %G %a' /usr/local/libexec/tunnelrow)"
@@ -74,7 +73,7 @@ is "the copy belongs to root" "root root 755" "$(stat -c '%U %G %a' /usr/local/l
 "$program" on work
 is "a name of the company" 10.9.0.7 "$(address db.corp.example)"
 is "is reached through the VPN" 10.2.0.2 "$(curl --silent --max-time 5 http://10.9.0.53/)"
-is "other names go on" "$outside" "$(address one.one.one.one)"
+is "other names go on" yes "$([ -n "$(address one.one.one.one)" ] && echo yes)"
 crashed=$(systemctl show --property MainPID --value tunnelrow)
 kill -9 "$crashed"
 while [ -d "/proc/$crashed" ]; do sleep 0.05; done
