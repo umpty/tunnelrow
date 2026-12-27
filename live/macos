@@ -197,17 +197,32 @@ tr off --all
 for _ in 1 2 3; do tr rule remove 1; done
 same "the network is as before"
 
+echo "== one through another"
+tr chain add both one two
+watch_wire
+tr on both
+is "goes out at the last" 203.0.114.1 "$(get 198.51.100.1)"
+is "a large file comes through" 20000000 "$(size 198.51.100.1/size/20000000)"
+is "the wire shows only the first server" 0 "$(leaked '> 203.0.113.1 17')"
+order "off 203.0.113.1"
+watch_wire
+is "it stops when the first is gone" nothing "$(get 198.51.100.1 2)"
+is "nothing leaked" 0 "$(leaked '> 203.0.113.1 17')"
+order "on 203.0.113.1"
+tr off --all
+
 echo "== servers by name"
-tr on one-name
-is "goes out at the server" 203.0.113.1 "$(get 198.51.100.1)"
+tr chain add named one-name two-name
+tr on named
+is "goes out at the last" 203.0.114.1 "$(get 198.51.100.1)"
 
 echo "== another network"
 sudo ifconfig feth0 inet 10.77.0.2 delete
 sudo ifconfig feth0 inet 10.77.0.9/24
 sudo route -qn delete default > /dev/null || true
 sudo route -qn add default 10.77.0.1 > /dev/null
-wait_for 203.0.113.1
-is "it goes on" 203.0.113.1 "$(get 198.51.100.1)"
+wait_for 203.0.114.1
+is "it goes on" 203.0.114.1 "$(get 198.51.100.1)"
 sudo "$program" service uninstall
 is "nothing of it is left" "" "$(ls -d "$installed" /Library/LaunchDaemons/io.github.umpty.tunnelrow.plist /var/run/tunnelrow/control 2> /dev/null)"
 is "no rule of it is left" "" "$(sudo pfctl -a com.apple/tunnelrow -s rules 2> /dev/null)"
