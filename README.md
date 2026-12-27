@@ -4,7 +4,7 @@
 
 Runs several VPNs at the same time, each for its own part of the traffic, also one through another.
 
-Not released yet, see the [roadmap](docs/roadmap.md). Today it runs WireGuard files from the command line, on Linux and macOS. A window comes next.
+Not released yet, see the [roadmap](docs/roadmap.md). Today it runs WireGuard files on Linux and macOS, from a window, a menu in the bar and the command line.
 
 ## Install and update
 
@@ -19,7 +19,13 @@ The second line copies the program to a place that only root can write, and lets
 
 `sudo tunnelrow service uninstall` stops it, puts the network back and removes it. Your VPNs stay, unless you add `--forget`.
 
+With a window: take the `.dmg`, `.deb` or `.AppImage` of the [last release](https://github.com/umpty/tunnelrow/releases). The window installs the service when you ask for it. The package for macOS is not signed with a certificate of Apple, so macOS asks once in System Settings, Privacy & Security.
+
 ## Usage
+
+Drop or paste a file in the window. On the left are your chains, your VPNs by service, and the rules. Each VPN shows the path from this computer to the internet, what it carries, and what happens when it drops. Adding a VPN to the path makes a chain.
+
+On the command line:
 
 ```sh
 tunnelrow import ~/Downloads/nl-1.conf

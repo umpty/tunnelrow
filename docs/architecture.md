@@ -6,7 +6,7 @@ tunnelrow talks to:
 
 - VPN servers, over UDP;
 - the network of the machine: one interface, routes, a firewall and the DNS setting, through the tools of the system;
-- the user, by a command line;
+- the user, by a window, a menu in the bar and a command line;
 - a public DNS server, only when somebody asks for the exit address of a VPN.
 
 It connects to nothing else.
@@ -25,6 +25,8 @@ It connects to nothing else.
 | `crates/tunnelrow-system` | The interface, routes, firewall, DNS, sockets around our own routes, and the journal | The core |
 | `crates/tunnelrow-client` | Finding files, and talking to the service | The core |
 | `crates/tunnelrow` | The command line and the service in one program | All of the above |
+| `crates/tunnelrow-app` | The window and the menu in the bar. It never needs root | `tunnelrow-client`, the core |
+| `ui` | What the window shows. It reaches one command of the app and nothing else | Nothing |
 | `crates/tunnelrow-lab` | A small internet for the tests. Never in a package | The core |
 
 `tunnelrow-system` holds the only code of the program that is not safe Rust, in `device.rs`. The lab has some of its own in `card.rs`.

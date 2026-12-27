@@ -26,7 +26,11 @@ The parts that talk to the system need root and a network of their own, so `make
 
 `live/macos target/release/tunnelrow target/release/internet` does the same on a Mac, with a fake network card and the small internet of `crates/tunnelrow-lab` behind it. It replaces the default route, so it is only for a virtual Mac. CI does not run it.
 
+`live/window-macos <dmg> <internet> <out>` and `live/window-linux <deb> <out>` install a package and use the window and the menu as a person does. They take over the screen, so they are only for a virtual machine or a worker.
+
+The interface is in `ui/`. `make -C ui check` runs its checks. The tests put a stand-in for the service behind it.
+
 ## Deviations
 
 - `project.mk` names files in `UNCOVERED`. They talk to the system or to the service, and the live tests use them. The lab is part of the tests.
-- `ci.yml` belongs to the project, because of the live test.
+- `ci.yml`, `release.yml` and `dependabot.yml` belong to the project, because of the live tests, the packages and the interface.

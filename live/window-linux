@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# Installs the package of Linux and starts the program on a screen that nobody sees. Only for a worker or a container.
+# live/window-linux <deb> <out>
+set -uo pipefail
+
+package=$(realpath "$1")
+out=$2
+failed=0
+mkdir -p "$out"
+is() {
+  if [ "$2" = "$3" ]; then echo "ok    $1"; else echo "WRONG $1: expected \"$2\", got \"$3\""; failed=1; fi
+}
+count() { xdotool search --onlyvisible --name '^tunnelrow$' 2> /dev/null | wc -l; }
+
+sudo apt-get install -y "$package" > /dev/null
+is "both programs are installed" "/usr/bin/tunnelrow /usr/bin/tunnelrow-app" "$(command -v tunnelrow tunnelrow-app | xargs)"
+is "the command line runs" 0 "$(tunnelrow --version > /dev/null; echo $?)"
+tunnelrow-app > "$out/log.txt" 2>&1 &
+for _ in {1..60}; do [ "$(count)" = 0 ] || break; sleep 0.5; done
+is "a window is there" 1 "$(count)"
+sleep 3
+import -window root "$out/window.png"
+timeout 20 tunnelrow-app
+is "a second start only shows the first" 1 "$(pgrep -xc tunnelrow-app)"
+xdotool search --onlyvisible --name '^tunnelrow$' windowclose
+sleep 2
+is "closing the window leaves the program in the bar" 1 "$(pgrep -xc tunnelrow-app)"
+tunnelrow-app
+sleep 2
+is "starting it again shows a window" 1 "$(count)"
+pkill -x tunnelrow-app
+exit "$failed"
