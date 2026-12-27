@@ -4,7 +4,7 @@
 
 Runs several VPNs at the same time, each for its own part of the traffic, also one through another.
 
-Not released yet, see the [roadmap](docs/roadmap.md). Today it runs WireGuard files from the command line, on Linux and macOS. Chains and a window come next.
+Not released yet, see the [roadmap](docs/roadmap.md). Today it runs WireGuard files from the command line, on Linux and macOS. A window comes next.
 
 ## Install and update
 
@@ -60,6 +60,17 @@ tunnelrow which 10.9.4.1
 | `which <address>` | Where an address goes, and why |
 
 Two VPNs may hand out the same address. When both use the same networks inside, only one of them can have a network: the rules say which.
+
+### One VPN through another
+
+```sh
+tunnelrow chain add quiet nl-1 se-2
+tunnelrow on quiet
+```
+
+Traffic goes to the server of `nl-1` first and leaves at that of `se-2`. The network that you are on sees only the first server, and the second server sees only the first. A chain has up to four VPNs, also of different services, and can be used in rules like a VPN.
+
+A VPN can be in several chains when it has the same VPN before it in each of them. Each step leaves less room in a packet: with IPv6 inside, four steps may not fit, and tunnelrow says so.
 
 ### When a VPN drops
 

@@ -13,14 +13,14 @@ mod threads;
 
 use anyhow::{Context, bail, ensure};
 use clap::{CommandFactory, Parser};
-use options::{Command, GuardChoice, Options, RuleOrder, ServiceOrder};
+use options::{ChainOrder, Command, GuardChoice, Options, RuleOrder, ServiceOrder};
 use print::Printer;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use tunnelrow_client::bring::{Wish, bring};
 use tunnelrow_client::{files, service as client};
 use tunnelrow_core::control::{Condition, Reply, Request};
-use tunnelrow_core::settings::{Guard, Otherwise, Rule, Target, What};
+use tunnelrow_core::settings::{Chain, Guard, Otherwise, Rule, Target, What};
 use tunnelrow_core::text::{Name, shown};
 
 const NOT_CONNECTED: u8 = 3;
@@ -119,6 +119,7 @@ fn act(command: Command, printer: &mut Printer) -> anyhow::Result<ExitCode> {
                 Ok(())
             })?;
         }
+        Command::Chain { order } => chain(order, printer)?,
         Command::Service { order } => service(order)?,
         Command::Completions { shell } => {
             clap_complete::generate(
@@ -174,6 +175,25 @@ fn rule(order: RuleOrder, printer: &mut Printer) -> anyhow::Result<()> {
             );
             let rule = settings.rules.remove(from - 1);
             settings.rules.insert(to - 1, rule);
+            Ok(())
+        }),
+    }
+}
+
+fn chain(order: ChainOrder, printer: &mut Printer) -> anyhow::Result<()> {
+    match order {
+        ChainOrder::List => printer.settings(&client::settings()?.0),
+        ChainOrder::Add { name, hops } => client::change(|settings| {
+            settings.chains.push(Chain { name, hops });
+            Ok(())
+        }),
+        ChainOrder::Remove { name } => client::change(|settings| {
+            let before = settings.chains.len();
+            settings.chains.retain(|chain| chain.name != name);
+            ensure!(
+                settings.chains.len() < before,
+                "there is no chain called {name}"
+            );
             Ok(())
         }),
     }

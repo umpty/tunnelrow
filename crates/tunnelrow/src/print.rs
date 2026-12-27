@@ -237,6 +237,10 @@ impl Printer {
         for (name, kept) in &settings.guards {
             let _ = writeln!(text, "{name}{}", guard(Some(*kept)));
         }
+        for chain in &settings.chains {
+            let hops: Vec<String> = chain.hops.iter().map(ToString::to_string).collect();
+            let _ = writeln!(text, "chain {}  =  {}", chain.name, hops.join(" > "));
+        }
         write(&text)
     }
 
