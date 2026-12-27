@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Uses the package on a Mac the way a person does: window, menu in the bar, closing and quitting. It takes over the
+# screen, so it is only for a virtual Mac or a worker. Pictures and measurements end up in <out>.
+set -uo pipefail
+
+package=${1:?usage: live/window-macos <dmg> <internet> <out> [minutes]}
+internet=$2
+out=$3
+minutes=${4:-1}
+failed=0
+app=/Applications/tunnelrow.app
+tr() { "$app/Contents/MacOS/tunnelrow" "$@"; }
+mkdir -p "$out"
+
+is() {
+  if [ "$2" = "$3" ]; then
+    echo "ok    $1"
+  else
+    echo "WRONG $1: expected \"$2\", got \"$3\""
+    failed=1
+  fi
+}
+
+ask() { osascript -e "tell application \"System Events\" to tell process \"tunnelrow-app\" to $1" 2>&1; }
+picture() { screencapture -x "$out/$1.png"; }
+usage() { ps -axo rss=,time=,command= | grep -E '[t]unnelrow(-app| service)|[W]ebKit' | awk '{ print $1 " kB", $2, $3 }'; }
+
+mount=$(mktemp -d)
+hdiutil attach -quiet -nobrowse -mountpoint "$mount" "$package"
+cp -R "$mount/tunnelrow.app" /Applications/
+hdiutil detach -quiet "$mount"
+codesign --verify --strict "$app"
+is "the program has both parts" "tunnelrow tunnelrow-app" "$(ls "$app/Contents/MacOS" | xargs)"
+
+open "$app"
+sleep 5
+picture empty
+is "a window is there without the service" 1 "$(ask 'count windows')"
+sudo "$app/Contents/MacOS/tunnelrow" service install
+work=$(mktemp -d)
+for name in amsterdam-3 oslo-2 office; do
+  printf '[Interface]\nPrivateKey = %s\nAddress = 10.2.0.2/32\nDNS = 10.2.0.1\n[Peer]\nPublicKey = %s\nEndpoint = 203.0.113.1:51820\nAllowedIPs = 10.20.0.0/16\n' \
+    "$("$internet" key private 101)" "$("$internet" key public 1)" > "$work/$name.conf"
+done
+tr import --group Finch "$work/amsterdam-3.conf" "$work/oslo-2.conf" > /dev/null
+tr import --group Northwind "$work/office.conf" > /dev/null
+tr chain add quiet amsterdam-3 oslo-2
+tr rule add 192.0.2.7 --to office
+tr on office --no-wait
+sleep 20
+picture window
+ask 'click menu bar item 1 of menu bar 2' > /dev/null &
+sleep 2
+picture menu
+names=$(ask 'get name of every menu item of menu 1 of menu bar item 1 of menu bar 2')
+echo "menu: $names"
+is "the menu has what is on first" "0 on, 1 not connected, office (no answer)" "$(echo "$names" | cut -d, -f1-3 | sed 's/^ *//')"
+ask 'key code 53' > /dev/null
+
+usage | tee "$out/start.txt"
+sleep $((minutes * 60))
+usage | tee "$out/end.txt"
+ask 'click button 1 of window 1' > /dev/null
+sleep 2
+is "closing the window leaves the program" 1 "$(pgrep -x tunnelrow-app | wc -l | awk '{ print $1 }')"
+is "and no window" 0 "$(ask 'count windows')"
+open "$app"
+sleep 2
+is "opening it again shows one" 1 "$(ask 'count windows')"
+is "there is one program" 1 "$(pgrep -x tunnelrow-app | wc -l | awk '{ print $1 }')"
+ask 'keystroke "q" using command down' > /dev/null
+sleep 2
+is "quit ends it" 0 "$(pgrep -x tunnelrow-app | wc -l | awk '{ print $1 }')"
+is "the VPN stays on without the window" 1 "$(tr --json status | grep -c '"condition": "\(lost\|connecting\)"')"
+sudo "$app/Contents/MacOS/tunnelrow" service uninstall --forget
+ls "$HOME/Library/Logs/DiagnosticReports" 2> /dev/null | grep -i tunnelrow && failed=1
+exit "$failed"
