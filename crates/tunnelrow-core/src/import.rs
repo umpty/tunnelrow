@@ -377,6 +377,7 @@ fn put_together(
     let offer = Offer {
         addresses: interface.addresses,
         networks,
+        excluded: Vec::new(),
         dns: interface.dns,
         domains: interface.domains,
         mtu: interface.mtu.filter(|mtu| *mtu != 0),
@@ -428,7 +429,7 @@ mod tests {
         assert_eq!(offer.dns, ["10.2.0.1".parse::<IpAddr>().unwrap()]);
         assert_eq!(offer.domains, ["corp.example".parse().unwrap()]);
         assert_eq!((offer.mtu, offer.networks.len()), (Some(1380), 2));
-        let Kind::WireGuard(wireguard) = &read.profile.kind;
+        let wireguard = read.profile.kind.wireguard().unwrap();
         assert_eq!(wireguard.peers[0].keepalive, Some(25));
         assert_eq!(read.left_out, []);
     }

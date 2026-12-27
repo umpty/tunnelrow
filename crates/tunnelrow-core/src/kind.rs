@@ -1,0 +1,329 @@
+//! A kind of VPN whose protocol runs outside the router: in threads of its own, in a library, or in another program.
+//!
+//! The service starts a [`Driver`] and gets something that is [`Running`]. Packets go in through that, and everything
+//! else comes back as [`News`]. A driver never touches routes, the DNS or the firewall, and never tries again by
+//! itself what needed the user: a wrong password that is repeated locks an account.
+
+use crate::adapter::{Action, Adapter, Health, State};
+use crate::profile::{Offer, Profile, SecretText, Secrets};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const LONGEST_TEXT: usize = 2000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    Udp,
+    Tcp,
+    /// Packets of `IPsec` without UDP around them. The port of such a server is 0.
+    Esp,
+}
+
+/// Where a VPN connects to, outside all VPNs. The firewall lets nothing else through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Server {
+    pub address: SocketAddr,
+    pub protocol: Protocol,
+}
+
+/// The SHA-256 of a certificate, as people compare it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Fingerprint(String);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a fingerprint is 64 digits and letters from a to f")]
+pub struct BadFingerprint;
+
+impl TryFrom<String> for Fingerprint {
+    type Error = BadFingerprint;
+    fn try_from(text: String) -> Result<Self, BadFingerprint> {
+        let plain: String = text.chars().filter(|character| *character != ':').collect();
+        if plain.len() == 64 && plain.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            Ok(Self(plain.to_ascii_lowercase()))
+        } else {
+            Err(BadFingerprint)
+        }
+    }
+}
+
+impl From<Fingerprint> for String {
+    fn from(fingerprint: Fingerprint) -> Self {
+        fingerprint.0
+    }
+}
+
+impl fmt::Display for Fingerprint {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(&self.0)
+    }
+}
+
+/// Which text of the user is asked for. A text that is kept is found again under this name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Purpose {
+    Password,
+    SharedSecret,
+    /// For a private key.
+    Passphrase,
+}
+
+/// What a VPN wants to know from the user while it connects. Text of the server is shown and never believed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Question {
+    /// A secret that may be kept.
+    Text {
+        purpose: Purpose,
+        user: Option<String>,
+    },
+    /// A code that works once, with what the server says about it.
+    Code { text: String },
+    /// Whether this is really the server. `problem` is why nobody vouches for it.
+    Certificate {
+        fingerprint: Fingerprint,
+        subject: String,
+        issuer: String,
+        problem: String,
+    },
+    /// Signing in happens in the browser of the user. Always an address that starts with `https://`.
+    Browser { address: String },
+}
+
+impl Question {
+    /// Cuts what a server says to a length that can be shown, and refuses an address that is not one of the web.
+    pub fn checked(self) -> Result<Self, &'static str> {
+        let short = |text: String| -> String { text.chars().take(LONGEST_TEXT).collect() };
+        Ok(match self {
+            Self::Text { purpose, user } => Self::Text {
+                purpose,
+                user: user.map(short),
+            },
+            Self::Code { text } => Self::Code { text: short(text) },
+            Self::Certificate {
+                fingerprint,
+                subject,
+                issuer,
+                problem,
+            } => Self::Certificate {
+                fingerprint,
+                subject: short(subject),
+                issuer: short(issuer),
+                problem: short(problem),
+            },
+            Self::Browser { address } => {
+                let plain = address.len() <= LONGEST_TEXT
+                    && address.bytes().all(|byte| byte.is_ascii_graphic());
+                if !plain || !address.starts_with("https://") {
+                    return Err(
+                        "the server wants an address to be opened that is not one of the web",
+                    );
+                }
+                Self::Browser { address }
+            }
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Answer {
+    /// For a text or a code. It is only kept when the user wants that, and only after it worked.
+    Text {
+        text: SecretText,
+        keep: bool,
+    },
+    /// The certificate is right. It is remembered in the profile.
+    Trust {},
+    /// The browser was opened.
+    Opened {},
+    Cancel {},
+}
+
+/// What a driver tells the service. In any order and as often as needed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum News {
+    /// A packet came out of the VPN.
+    Packet(Vec<u8>),
+    /// It is connected, and this is what it hands out. Again with every change, such as after connecting anew.
+    Offer(Offer),
+    /// It connects, for the first time or again, without needing anybody.
+    Connecting,
+    /// The server does not answer. The driver goes on trying.
+    Lost,
+    /// It waits for the user. One question at a time, a new one takes the place of the last.
+    Ask(Question),
+    /// The server refused this text, so it is not kept any longer. The driver asks for a new one, or ends.
+    Refused(Purpose),
+    /// It is over, and nothing more comes from this driver. Only the user starts it again.
+    Ended { reason: String },
+}
+
+/// Hands news to the service. False when nobody listens any more, and then the driver stops.
+#[derive(Clone)]
+pub struct Teller(Arc<dyn Fn(News) -> bool + Send + Sync>);
+
+impl Teller {
+    pub fn new(tell: impl Fn(News) -> bool + Send + Sync + 'static) -> Self {
+        Self(Arc::new(tell))
+    }
+
+    pub fn tell(&self, news: News) -> bool {
+        (self.0)(news)
+    }
+}
+
+/// Connections that go around our own routes. The firewall lets a server through from the moment that it is asked for.
+///
+/// None of these may be called inside [`Driver::start`], because the service answers them itself.
+/// In a chain they will lead into the VPN before it. Until that is built, the service refuses such a chain.
+pub trait Outside: Send + Sync {
+    fn udp(&self, server: SocketAddr) -> std::io::Result<UdpSocket>;
+    fn tcp(&self, server: SocketAddr, patience: Duration) -> std::io::Result<TcpStream>;
+    /// Takes a socket that a library made and has not connected yet.
+    #[cfg(unix)]
+    fn adopt(&self, socket: std::os::fd::BorrowedFd<'_>, server: Server) -> std::io::Result<()>;
+    /// Looks up a name in the network of this machine. For a server that sends on to another one.
+    fn look_up(&self, name: &crate::text::Domain) -> std::io::Result<Vec<IpAddr>>;
+}
+
+/// Everything that a VPN starts with.
+pub struct Start {
+    pub profile: Profile,
+    /// The texts that were kept. `None` when nothing is.
+    pub secrets: Option<Secrets>,
+    /// The servers of the profile, looked up, in its order.
+    pub servers: Vec<SocketAddr>,
+    /// The largest packet of the network that this machine is in.
+    pub mtu: u16,
+    pub outside: Arc<dyn Outside>,
+    pub news: Teller,
+}
+
+pub trait Driver: Send + Sync {
+    /// Starts connecting and returns at once. What takes time happens in threads of the driver.
+    fn start(&self, start: Start) -> Result<Box<dyn Running>, String>;
+}
+
+/// A VPN that connects or is connected. Dropping it stops it, with every process and thread that belongs to it.
+pub trait Running: Send {
+    /// Takes a packet for the VPN. It never waits: what does not fit is dropped, as on any network.
+    fn packet(&mut self, packet: &[u8]);
+    /// Takes the answer to the last question.
+    fn answer(&mut self, answer: Answer);
+    /// The machine slept or has another network. Connections from before may be dead.
+    fn renew(&mut self);
+}
+
+/// The side of such a kind that hangs on the router.
+pub struct Remote {
+    state: State,
+    since: Option<Instant>,
+}
+
+impl Default for Remote {
+    fn default() -> Self {
+        Self {
+            state: State::Connecting,
+            since: None,
+        }
+    }
+}
+
+impl Adapter for Remote {
+    fn outbound(
+        &mut self,
+        packet: &[u8],
+        _: IpAddr,
+        _: Instant,
+        actions: &mut Vec<Action>,
+    ) -> bool {
+        // Before it is connected there is no address to send from, so the packet would be wrong.
+        if self.state == State::Up {
+            actions.push(Action::Hand(packet.to_vec()));
+        }
+        true
+    }
+
+    fn inbound(&mut self, _: &[u8], _: SocketAddr, _: Instant, _: &mut Vec<Action>) {}
+
+    fn tick(&mut self, _: Instant, _: &mut Vec<Action>) {}
+
+    fn renew(&mut self) {}
+
+    fn overhead(&self) -> u16 {
+        0
+    }
+
+    fn step(&self) -> u16 {
+        1
+    }
+
+    fn health(&self, now: Instant) -> Health {
+        Health {
+            state: self.state,
+            agreed: self.since.map(|since| now.duration_since(since)),
+        }
+    }
+
+    fn servers(&self) -> Vec<SocketAddr> {
+        Vec::new()
+    }
+
+    fn set_state(&mut self, state: State, now: Instant) {
+        self.state = state;
+        self.since = (state == State::Up).then_some(now);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fingerprint_is_written_in_one_way() {
+        let text = "AB:".repeat(31) + "ab";
+        let fingerprint = Fingerprint::try_from(text).unwrap();
+        assert_eq!(fingerprint.to_string(), "ab".repeat(32));
+        for bad in ["", "ab", &"zz".repeat(32), &"ab".repeat(33)] {
+            assert!(Fingerprint::try_from(bad.to_owned()).is_err());
+        }
+    }
+
+    #[test]
+    fn only_an_address_of_the_web_is_opened() {
+        let open = |address: &str| {
+            Question::Browser {
+                address: address.to_owned(),
+            }
+            .checked()
+            .is_ok()
+        };
+        assert!(open("https://sso.example.com/login?x=1"));
+        for bad in [
+            "http://a.example",
+            "file:///etc/passwd",
+            "https://a\n.example",
+            "javascript:alert(1)",
+            "",
+        ] {
+            assert!(!open(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn text_of_a_server_has_an_end() {
+        let Ok(Question::Code { text }) = (Question::Code {
+            text: "x".repeat(LONGEST_TEXT * 2),
+        })
+        .checked() else {
+            panic!("a code")
+        };
+        assert_eq!(text.len(), LONGEST_TEXT);
+    }
+}

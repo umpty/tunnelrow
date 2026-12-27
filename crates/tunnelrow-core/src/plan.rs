@@ -163,6 +163,17 @@ impl Table {
                     guarded,
                 });
             }
+            // Only inside its own networks: a server cannot send the traffic of another VPN into the open.
+            let own =
+                |network: &&IpNet| vpn.offer.networks.iter().any(|own| own.contains(*network));
+            for network in vpn.offer.excluded.iter().filter(own) {
+                self.fill(Entry {
+                    network: *network,
+                    way: Way::Direct,
+                    reason: Reason::Own(vpn.name.clone()),
+                    guarded: false,
+                });
+            }
         }
     }
 
@@ -402,6 +413,24 @@ mod tests {
             "all!",
             "a public network of an access point is believed"
         );
+    }
+
+    #[test]
+    fn a_vpn_leaves_out_only_parts_of_its_own_networks() {
+        let excluding = Offer {
+            excluded: ["10.9.5.0/24", "1.0.0.0/8"]
+                .map(|text| text.parse().unwrap())
+                .to_vec(),
+            ..offer(&["10.9.0.0/16"])
+        };
+        let on = On(vec![
+            (name("work"), excluding, false),
+            (name("all"), offer(&["0.0.0.0/0"]), false),
+        ]);
+        let table = on.plan(&Settings::default(), &[]);
+        assert_eq!(at(&table, "10.9.1.1"), "work!");
+        assert_eq!(at(&table, "10.9.5.1"), "direct");
+        assert_eq!(at(&table, "1.1.1.1"), "all!");
     }
 
     #[test]

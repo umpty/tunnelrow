@@ -10,6 +10,8 @@ pub enum Action {
     Send { to: SocketAddr, data: Vec<u8> },
     /// A packet came out of the VPN.
     Receive(Vec<u8>),
+    /// Give this packet to the driver of the VPN, see [`crate::kind`].
+    Hand(Vec<u8>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +20,10 @@ pub enum State {
     Up,
     /// It worked, and does not answer any more.
     Lost,
+    /// It waits for an answer of the user.
+    Asks,
+    /// It stopped, and only the user starts it again.
+    Ended,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +53,8 @@ pub trait Adapter: Send {
     /// The largest packet that fits is a multiple of this.
     fn step(&self) -> u16;
     fn health(&self, now: Instant) -> Health;
-    /// The servers it talks to.
+    /// The servers it sends datagrams to. Empty for a kind with a driver.
     fn servers(&self) -> Vec<SocketAddr>;
+    /// Takes over what a driver says about itself. An adapter that knows its own state leaves this out.
+    fn set_state(&mut self, _: State, _: Instant) {}
 }

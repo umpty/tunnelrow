@@ -10,7 +10,7 @@ mod router {
     use tunnelrow_core::import;
     use tunnelrow_core::packet::{self, Kind};
     use tunnelrow_core::plan::{Active, plan};
-    use tunnelrow_core::profile::{Endpoint, Kind as VpnKind, Profile, Secrets};
+    use tunnelrow_core::profile::{Endpoint, Profile, Secrets};
     use tunnelrow_core::settings::{Guard, Otherwise, Rule, Settings, Target, What};
     use tunnelrow_core::text::Name;
     use tunnelrow_core::wireguard::Device;
@@ -98,11 +98,16 @@ mod router {
         }
 
         fn try_add(&mut self, vpn: &Vpn, via: Option<Id>) -> Result<Id, BadTunnel> {
-            let VpnKind::WireGuard(wireguard) = &vpn.profile.kind;
-            let Secrets::WireGuard {
-                private_key,
-                shared_keys,
-            } = &vpn.secrets;
+            let (
+                Some(wireguard),
+                Secrets::WireGuard {
+                    private_key,
+                    shared_keys,
+                },
+            ) = (vpn.profile.kind.wireguard(), &vpn.secrets)
+            else {
+                return Err(BadTunnel::NoCarrier);
+            };
             let servers: Vec<SocketAddr> = wireguard
                 .peers
                 .iter()
@@ -162,6 +167,7 @@ mod router {
                             self.answers.push((ticket, data));
                             continue;
                         }
+                        Output::Hand { .. } => panic!("no VPN here has a driver"),
                     };
                     let from = SocketAddr::new(MACHINE.parse().unwrap(), self.ids[&tunnel]);
                     let bytes = packet::datagram(from, to, &data).unwrap();

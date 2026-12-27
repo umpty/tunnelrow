@@ -11,6 +11,9 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+made-up = []
+
 [dependencies]
 base64.workspace = true
 boringtun.workspace = true
