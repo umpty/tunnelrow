@@ -67,10 +67,16 @@ impl fmt::Display for Fingerprint {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Purpose {
+    /// The name of the user, when the file does not say it. The only one that is shown while it is typed.
+    User,
     Password,
     SharedSecret,
     /// For a private key.
     Passphrase,
+    /// The private key of a certificate, which comes with the file and is never asked for.
+    PrivateKey,
+    /// A key that hides the connection itself, also from the file.
+    TunnelKey,
 }
 
 /// What a VPN wants to know from the user while it connects. Text of the server is shown and never believed.
