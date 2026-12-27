@@ -25,7 +25,7 @@ finish() {
 }
 trap finish EXIT
 
-address() { resolvectl query --legend=no "$1" 2> /dev/null | awk '{ print $2; exit }'; }
+address() { resolvectl query --legend=no -4 "$1" 2> /dev/null | awk '{ print $2; exit }'; }
 
 network() {
   ip rule
@@ -63,6 +63,7 @@ Endpoint = 203.0.113.1:51820
 AllowedIPs = 10.9.0.0/16
 FILE
 
+until ip -6 address show dev tr-near | grep -q fe80 && ! ip -6 address show dev tr-near | grep -q tentative; do sleep 0.1; done
 network > "$work/before"
 outside=$(address one.one.one.one)
 "$program" service install --owner 0
@@ -73,7 +74,7 @@ is "the copy belongs to root" "root root 755" "$(stat -c '%U %G %a' /usr/local/l
 is "a name of the company" 10.9.0.7 "$(address db.corp.example)"
 is "is reached through the VPN" 10.2.0.2 "$(curl --silent --max-time 5 http://10.9.0.53/)"
 is "other names go on" "$outside" "$(address one.one.one.one)"
-systemctl kill --signal KILL tunnelrow
+kill -9 "$(systemctl show --property MainPID --value tunnelrow)"
 for _ in {1..100}; do [ "$(address db.corp.example)" != 10.9.0.7 ] || break; sleep 0.2; done
 is "systemd starts it again after a crash" 10.9.0.7 "$(address db.corp.example)"
 "$program" off work

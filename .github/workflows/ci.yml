@@ -41,6 +41,7 @@ jobs:
       - run: |
           sudo cp --remove-destination /run/systemd/resolve/resolv.conf /etc/resolv.conf
           sudo systemctl stop systemd-resolved
+          sudo rm -r /run/systemd/resolve
       - run: sudo live/linux target/release/tunnelrow
   gate:
     if: ${{ always() }}
