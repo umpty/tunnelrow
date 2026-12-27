@@ -152,7 +152,7 @@ watch_wire
 get 198.51.100.1 > /dev/null
 is "the watcher sees what goes directly" seen "$([ "$(leaked 2> /dev/null)" -gt 3 ] && echo seen)"
 echo "== one VPN"
-for _ in {1..100}; do [ "$(get 198.51.100.1 1)" = nothing ] || break; done
+for _ in {1..100}; do [ "$(get 198.51.100.1 1)" = nothing ] || break; sleep 0.1; done
 until home ip -6 address show dev eth0 | grep -q fe80 && ! home ip -6 address show dev eth0 | grep -q tentative; do sleep 0.1; done
 network > "$work/before"
 is "goes directly at first" 192.0.2.2 "$(get 198.51.100.1)"
@@ -183,7 +183,7 @@ is "it says so" lost "$(tr --json status | jq -r '.lines[] | select(.name == "on
 is "still nothing gets out" nothing "$(get 198.51.100.1 2)"
 is "nothing leaked" 0 "$(leaked '> 203.0.113.1.51820: UDP')"
 ip -n tr-one link set wg0 up
-for _ in {1..80}; do [ "$(get 198.51.100.1 1)" = nothing ] || break; done
+for _ in {1..80}; do [ "$(get 198.51.100.1 1)" = nothing ] || break; sleep 0.1; done
 is "it comes back by itself" 203.0.113.1 "$(get 198.51.100.1)"
 
 echo "== the service is killed"
@@ -193,7 +193,7 @@ is "nothing gets out" nothing "$(get 198.51.100.1 2)"
 is "IPv6 neither" nothing "$(get '[2001:db8:f::1]' 2)"
 is "names neither" nothing "$(get web.example.com 2)"
 start
-for _ in {1..50}; do [ "$(get 198.51.100.1 1)" = nothing ] || break; done
+for _ in {1..50}; do [ "$(get 198.51.100.1 1)" = nothing ] || break; sleep 0.1; done
 is "the VPN is back with the service" 203.0.113.1 "$(get 198.51.100.1)"
 is "nothing leaked" 0 "$(leaked '> 203.0.113.1.51820: UDP')"
 tr off one
@@ -216,7 +216,7 @@ echo "== another network"
 ip -n tr-home address del 192.0.2.2/24 dev eth0
 ip -n tr-home address add 192.0.2.9/24 dev eth0
 ip -n tr-home route replace default via 192.0.2.1 dev eth0
-for _ in {1..80}; do [ "$(get 198.51.100.1 1)" = nothing ] || break; done
+for _ in {1..80}; do [ "$(get 198.51.100.1 1)" = nothing ] || break; sleep 0.1; done
 is "it goes on" 203.0.113.1 "$(get 198.51.100.1)"
 kill "$service"
 wait "$service" || true
