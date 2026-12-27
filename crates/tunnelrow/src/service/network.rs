@@ -147,6 +147,7 @@ impl Service {
                     .map(|(server, _)| *server),
             );
         }
+        servers.extend(self.leaving.iter().flat_map(|one| one.servers.clone()));
         if asks {
             servers.extend(self.link.resolvers.iter().map(|server| Server {
                 address: SocketAddr::new(*server, DNS_PORT),

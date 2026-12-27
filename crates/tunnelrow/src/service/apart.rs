@@ -2,7 +2,7 @@
 //! server says is not a mistake with the rights of root.
 
 use super::drivers::Hands;
-use super::{Event, SocketAddr, threads};
+use super::{AtomicBool, Event, Id, Node, SocketAddr, UdpSocket, threads};
 use std::io::{self, BufReader, BufWriter, Write};
 use std::net::{IpAddr, Shutdown, TcpStream};
 use std::os::fd::OwnedFd;
@@ -15,13 +15,15 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel}
 use std::time::{Duration, Instant};
 use tunnelrow_core::adapter::Adapter;
 use tunnelrow_core::apart::{About, Order, Reply, read_value, write_value};
-use tunnelrow_core::kind::{News, Outside};
+use tunnelrow_core::kind::{News, Outside, Protocol, Server};
 use tunnelrow_core::l2tp::Device as L2tp;
 use tunnelrow_core::profile::{Kind, Profile, Secrets};
 use tunnelrow_system::command;
 
 const TICK: Duration = Duration::from_millis(200);
 const GOODBYE: Duration = Duration::from_millis(300);
+/// How long a server gets to answer a goodbye, while everything else goes on.
+const FAREWELL: Duration = Duration::from_millis(1500);
 const PATIENCE: Duration = Duration::from_secs(10);
 /// Packets that wait for the other process. More are dropped, as on any network.
 const MOST_WAITING: usize = 1024;
@@ -35,6 +37,62 @@ pub(super) struct Beginning {
     pub(super) local: Option<IpAddr>,
     /// The largest packet of the network that it runs over.
     pub(super) outer: u16,
+}
+
+/// How often a goodbye goes on.
+const SHORT: Duration = Duration::from_millis(20);
+
+/// A VPN that is switched off, and says goodbye next to everything else.
+pub(super) struct Leaving {
+    pub(super) id: Id,
+    pub(super) turn: u64,
+    pub(super) apart: Apart,
+    pub(super) servers: Vec<Server>,
+    sockets: Vec<(bool, Arc<UdpSocket>)>,
+    alive: Arc<AtomicBool>,
+    end: Instant,
+}
+
+impl Leaving {
+    /// Nothing for a VPN that says goodbye through another one, or over TCP.
+    pub(super) fn new(node: &mut Node) -> Option<Self> {
+        if node.sockets.is_empty() || node.stream.is_some() {
+            return None;
+        }
+        let (id, apart) = (node.id?, node.apart.take()?);
+        apart.order(Order::Leave);
+        let address = |address: &SocketAddr| Server {
+            address: *address,
+            protocol: Protocol::Udp,
+        };
+        Some(Self {
+            id,
+            turn: node.turn,
+            apart,
+            servers: node.servers.iter().flatten().map(address).collect(),
+            sockets: std::mem::take(&mut node.sockets),
+            alive: std::mem::replace(&mut node.alive, Arc::new(AtomicBool::new(false))),
+            end: Instant::now() + FAREWELL,
+        })
+    }
+
+    pub(super) fn send(&self, to: SocketAddr, data: &[u8]) {
+        let allowed = self.servers.iter().any(|server| server.address == to);
+        let mut sockets = self.sockets.iter().filter(|(six, _)| *six == to.is_ipv6());
+        if let Some((_, socket)) = sockets.next().filter(|_| allowed) {
+            let _ = socket.send_to(data, to);
+        }
+    }
+
+    pub(super) fn is_late(&self) -> bool {
+        Instant::now() >= self.end
+    }
+}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Relaxed);
+    }
 }
 
 /// The process of one VPN.
@@ -183,8 +241,14 @@ pub(crate) fn speak() -> anyhow::Result<()> {
     let mut said = About::of(adapter.as_ref(), Instant::now());
     Reply::About(said).write(&mut out)?;
     let mut ticked = Instant::now();
+    let mut leaving = false;
     loop {
-        let first = match orders.recv_timeout(TICK.saturating_sub(ticked.elapsed())) {
+        let wait = if leaving {
+            SHORT
+        } else {
+            TICK.saturating_sub(ticked.elapsed())
+        };
+        let first = match orders.recv_timeout(wait) {
             Ok(order) => Some(order),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
@@ -192,9 +256,17 @@ pub(crate) fn speak() -> anyhow::Result<()> {
         let mut actions = Vec::new();
         let mut going = true;
         for order in first.into_iter().chain(orders.try_iter().take(64)) {
-            going &= order.act(adapter.as_mut(), Instant::now(), &mut actions);
+            let slowly = order == Order::Leave;
+            leaving |= slowly;
+            going &= order.act(adapter.as_mut(), Instant::now(), &mut actions) || slowly;
         }
-        if going && ticked.elapsed() >= TICK {
+        if !going {
+            // There is no time for answers, so the end of the goodbye comes with its start.
+            adapter.leave(Instant::now() + FAREWELL, &mut actions);
+        } else if leaving {
+            going = !adapter.leave(Instant::now(), &mut actions);
+        }
+        if going && !leaving && ticked.elapsed() >= TICK {
             ticked = Instant::now();
             adapter.tick(ticked, &mut actions);
         }

@@ -110,6 +110,15 @@ impl World {
         });
     }
 
+    /// Lets the servers for L2TP refuse the right password so many times.
+    pub fn busy(&mut self, times: u8) {
+        for server in &mut self.servers {
+            if let Speech::L2tp(gateway) = &mut server.speech {
+                gateway.busy = times;
+            }
+        }
+    }
+
     pub fn name(&mut self, name: &str, address: &str) {
         self.names
             .insert(name.to_owned(), address.parse().expect("an address"));

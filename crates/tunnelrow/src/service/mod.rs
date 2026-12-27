@@ -102,6 +102,8 @@ pub(crate) struct Service {
     store: Store,
     engine: Engine,
     nodes: BTreeMap<Name, Node>,
+    /// Those that are off already and still say goodbye.
+    leaving: Vec<apart::Leaving>,
     device: Option<Device>,
     reader: Option<JoinHandle<()>>,
     system: Option<System>,
@@ -140,6 +142,7 @@ impl Service {
             store,
             engine: Engine::default(),
             nodes: BTreeMap::new(),
+            leaving: Vec::new(),
             device: None,
             reader: None,
             system: None,
@@ -389,7 +392,10 @@ impl Service {
         match event {
             Event::Near(packet) => self.engine.near(packet, now, &mut output),
             Event::Far(Far { tunnel, from, data }) => {
-                self.engine.far(tunnel, from, &data, now, &mut output);
+                match self.leaving.iter().find(|one| one.id == tunnel) {
+                    Some(leaving) => leaving.apart.order(Order::Far { from, data }),
+                    None => self.engine.far(tunnel, from, &data, now, &mut output),
+                }
             }
             Event::Asked { request, reply } => {
                 match *request {
@@ -426,11 +432,22 @@ impl Service {
         self.send(output);
     }
 
+    /// Gives those that say goodbye the time for it, when nothing else is left to do.
+    fn farewell(&mut self, events: &Receiver<Event>) {
+        while !self.leaving.is_empty() {
+            if let Ok(event @ (Event::Far(_) | Event::Did { .. })) = events.recv_timeout(TICK) {
+                self.take(event, &mut false);
+            }
+            self.gone(apart::Leaving::is_late);
+        }
+    }
+
     fn work(&mut self, events: &Receiver<Event>) {
         let mut stop = false;
         let mut ticked = Instant::now();
         while !stop {
-            let wait = if self.nodes.is_empty() && self.failed.is_none() {
+            let idle = self.nodes.is_empty() && self.leaving.is_empty() && self.failed.is_none();
+            let wait = if idle {
                 Duration::from_secs(3600)
             } else {
                 TICK
@@ -442,6 +459,7 @@ impl Service {
             }
             if ticked.elapsed() >= wait {
                 ticked = Instant::now();
+                self.gone(apart::Leaving::is_late);
                 self.tick();
             }
         }
@@ -502,6 +520,7 @@ pub(crate) fn run(owner: u32) -> anyhow::Result<()> {
         service.close(&name);
     }
     service.nodes.clear();
+    service.farewell(&events);
     let left = service.leave();
     let _ = std::fs::remove_file(places::socket());
     threads::log("stopped");

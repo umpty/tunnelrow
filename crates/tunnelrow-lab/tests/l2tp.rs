@@ -227,7 +227,7 @@ mod l2tp {
             let mut output = Vec::new();
             self.engine.answer(id, answer, self.now, &mut output);
             self.carry(output);
-            self.wait(Duration::from_secs(2));
+            self.wait(Duration::from_secs(5));
         }
 
         fn asks(&self) -> Option<Purpose> {
@@ -279,7 +279,9 @@ mod l2tp {
     #[test]
     fn a_wrong_password_is_never_tried_again() {
         let mut lab = Lab::new();
-        let id = lab.add(known(SECRET, "wrong"), None);
+        let id = lab.add(BTreeMap::new(), None);
+        lab.answer(id, answer(SECRET));
+        lab.answer(id, answer("wrong"));
         assert!(lab.news.contains(&News::Refused(Purpose::Password)));
         assert_eq!(lab.asks(), Some(Purpose::Password));
         let before = lab.world.wire.clone();
@@ -371,12 +373,51 @@ mod l2tp {
     }
 
     #[test]
+    fn it_connects_again_while_the_server_holds_the_old_tunnel() {
+        let mut lab = Lab::new();
+        for _ in 0..2 {
+            let id = lab.add(known(SECRET, PASSWORD), None);
+            lab.wait(Duration::from_secs(4));
+            assert_eq!(lab.state(id), State::Up);
+            lab.everything_through(id);
+            assert_eq!(lab.ask(b"who").unwrap(), GATEWAY.as_bytes());
+            let mut output = Vec::new();
+            lab.engine.close(id, lab.now, &mut output);
+            lab.carry(output);
+            lab.engine.remove(id);
+        }
+    }
+
+    #[test]
+    fn a_password_that_worked_gets_two_more_chances() {
+        let mut lab = Lab::new();
+        lab.world.busy(1);
+        let id = lab.add(known(SECRET, PASSWORD), None);
+        assert_eq!(lab.state(id), State::Lost);
+        assert!(matches!(lab.news.last(), Some(News::Problem { .. })));
+        lab.wait(Duration::from_secs(16));
+        assert_eq!(lab.state(id), State::Up);
+
+        let mut lab = Lab::new();
+        lab.world.busy(200);
+        let id = lab.add(known(SECRET, PASSWORD), None);
+        lab.wait(Duration::from_mins(2));
+        assert_eq!(lab.asks(), Some(Purpose::Password));
+        let before = lab.world.wire.clone();
+        lab.wait(Duration::from_mins(5));
+        assert_eq!(lab.world.wire, before);
+        // One that was typed in now has never worked.
+        lab.answer(id, answer(PASSWORD));
+        assert_eq!(lab.asks(), Some(Purpose::Password));
+    }
+
+    #[test]
     fn it_says_goodbye() {
         let mut lab = Lab::new();
         let id = lab.add(known(SECRET, PASSWORD), None);
         let mut output = Vec::new();
         lab.engine.close(id, lab.now, &mut output);
-        // The tunnel, the keys of ESP and the agreement.
+        // PPP, the call and the tunnel. The keys go when the server confirmed these.
         assert_eq!(output.len(), 3);
         assert_eq!(lab.state(id), State::Ended);
     }

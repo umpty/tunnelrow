@@ -57,6 +57,13 @@ pub struct Gateway {
     quick: Option<Quick>,
     pair: Option<Pair>,
     call: Call,
+    /// The port of the client inside.
+    port: u16,
+    /// A port whose tunnel is closed, and gets everything that still comes from there. For how long real servers do
+    /// that is up to them, here it is for good.
+    closed: Option<u16>,
+    /// How often it still refuses the right password, because it holds an old connection.
+    pub busy: u8,
 }
 
 /// What comes out of the server: datagrams for the client from one of its ports, and packets of the client.
@@ -97,6 +104,9 @@ impl Gateway {
             quick: None,
             pair: None,
             call: Call::default(),
+            port: 1701,
+            closed: None,
+            busy: 0,
         }
     }
 
@@ -134,8 +144,9 @@ impl Gateway {
                 said.datagrams.push((port, answer));
             }
         } else if let Some((UDP, inner)) = self.pair.as_mut().and_then(|pair| pair.open(data))
-            && let Some(inner) = inner.get(8..)
+            && let Some((head, inner)) = inner.split_first_chunk::<8>()
         {
+            self.port = u16::from_be_bytes([head[0], head[1]]);
             let _ = self.tunnel(inner, &mut said);
         }
         said
@@ -274,7 +285,8 @@ impl Gateway {
     fn protect(&mut self, data: &[u8], said: &mut Said) {
         let length = u16::try_from(data.len() + 8).expect("a small message");
         let [high, low] = length.to_be_bytes();
-        let inner = [&[6, 165, 6, 165, high, low, 0, 0], data].concat();
+        let [one, two] = self.port.to_be_bytes();
+        let inner = [&[6, 165, one, two, high, low, 0, 0], data].concat();
         if let Some(data) = self.pair.as_mut().and_then(|pair| pair.seal(UDP, &inner)) {
             said.datagrams.push((4500, data));
         }
@@ -328,9 +340,12 @@ impl Gateway {
             values = &values[usize::from(*length)..];
         }
         let kind = *found.get(&0)?.get(1)?;
-        if kind == 1 {
+        if kind == 1 && self.closed != Some(self.port) {
             self.call = Call::default();
             self.call.theirs[..2].copy_from_slice(found.get(&9)?);
+        }
+        if self.closed == Some(self.port) {
+            return None;
         }
         if number != self.call.wanted {
             return None;
@@ -350,6 +365,10 @@ impl Gateway {
                 self.control(&[], false, said);
                 let wishes = [1, 4, 5, 0x78, 3, 4, 0xc0, 0x23, 5, 6, 1, 2, 3, 4];
                 self.message(0xc021, 1, 1, &wishes, said);
+            }
+            4 => {
+                self.control(&[], false, said);
+                self.closed = Some(self.port);
             }
             _ => self.control(&[], false, said),
         }
@@ -376,8 +395,9 @@ impl Gateway {
                     [&[length], text.as_bytes()].concat()
                 };
                 let right = [short(USER), short(PASSWORD)].concat();
-                self.call.signed_in = rest == right;
-                let code = if rest == right { 2 } else { 3 };
+                self.call.signed_in = rest == right && self.busy == 0;
+                self.busy = self.busy.saturating_sub(1);
+                let code = if self.call.signed_in { 2 } else { 3 };
                 self.message(0xc023, code, *id, &[0], said);
                 if code == 2 {
                     self.message(0x8021, 1, 1, &[3, 6, 10, 255, 255, 0], said);

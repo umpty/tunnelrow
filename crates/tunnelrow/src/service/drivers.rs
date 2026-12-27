@@ -1,6 +1,6 @@
 //! The VPNs whose protocol runs outside the router: which driver each has, and what passes between them.
 
-use super::apart::{Apart as Process, Beginning, Stream};
+use super::apart::{Apart as Process, Beginning, Leaving, Stream};
 use super::{
     Arc, AtomicBool, Event, Id, Instant, IpAddr, Kind, Name, Ordering, Out as Way, Secrets,
     Service, SocketAddr, State, SyncSender, WireGuard, socket, threads, wireguard_index,
@@ -183,7 +183,35 @@ impl Service {
         Some(socket.local_addr().ok()?.ip())
     }
 
+    /// What a VPN says that is switched off already. True when it was one of these.
+    fn leaving(&mut self, turn: u64, reply: &Reply) -> bool {
+        let Some(at) = self.leaving.iter().position(|one| one.turn == turn) else {
+            return false;
+        };
+        match reply {
+            Reply::Send { to, data } => self.leaving[at].send(*to, data),
+            Reply::Bye | Reply::Tell(News::Ended { .. }) => self.gone(|one| one.turn == turn),
+            _ => {}
+        }
+        true
+    }
+
+    /// Lets go of those that said goodbye, and closes the firewall for their servers.
+    pub(super) fn gone(&mut self, gone: impl Fn(&Leaving) -> bool) {
+        let before = self.leaving.len();
+        self.leaving.retain(|one| !gone(one));
+        if self.leaving.len() < before && !self.nodes.is_empty() {
+            self.report(Self::arrange);
+        }
+    }
+
     pub(super) fn close(&mut self, name: &Name) {
+        if let Some(leaving) = self.nodes.get_mut(name).and_then(Leaving::new) {
+            let id = leaving.id;
+            self.leaving.push(leaving);
+            self.engine.close(id, Instant::now(), &mut Vec::new());
+            return;
+        }
         let (mut output, now) = (Vec::new(), Instant::now());
         let Some((node, id)) = self.nodes.get(name).and_then(|node| Some((node, node.id?))) else {
             return;
@@ -236,6 +264,9 @@ impl Service {
 
     /// Takes what the process of an adapter says.
     pub(super) fn did(&mut self, turn: u64, reply: Reply) {
+        if self.leaving(turn, &reply) {
+            return;
+        }
         let now = Instant::now();
         let found = self
             .nodes
@@ -439,6 +470,12 @@ impl Service {
                 self.state(name, State::Connecting);
             }
             News::Lost => self.state(name, State::Lost),
+            News::Problem { reason } => {
+                if let Some(node) = self.nodes.get_mut(name) {
+                    node.problem = Some(reason);
+                }
+                self.look();
+            }
             News::Ask(question) => match question.checked() {
                 Ok(question) => {
                     self.turn += 1;

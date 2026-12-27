@@ -24,7 +24,10 @@ pub enum Order {
     Renew,
     /// The connection to the server is gone. Only for protocols over TCP.
     Broken,
+    /// Says everything at once that a goodbye takes.
     Close,
+    /// The same, with time for the answers of the server.
+    Leave,
 }
 
 /// What comes back.
@@ -168,6 +171,7 @@ impl Order {
             Self::Renew => write(out, 4, &[]),
             Self::Broken => write(out, 5, &[]),
             Self::Close => write(out, 6, &[]),
+            Self::Leave => write(out, 7, &[]),
         }
     }
 
@@ -186,6 +190,7 @@ impl Order {
             4 => Self::Renew,
             5 => Self::Broken,
             6 => Self::Close,
+            7 => Self::Leave,
             _ => return Err(ErrorKind::InvalidData.into()),
         })
     }
@@ -203,7 +208,7 @@ impl Order {
             Self::Answer(answer) => adapter.answer(answer, now, actions),
             Self::Renew => adapter.renew(),
             Self::Broken => adapter.broken(now, actions),
-            Self::Close => {
+            Self::Close | Self::Leave => {
                 adapter.close(now, actions);
                 return false;
             }

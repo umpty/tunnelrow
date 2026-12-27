@@ -164,6 +164,8 @@ pub enum News {
     Lost,
     /// It waits for the user. One question at a time, a new one takes the place of the last.
     Ask(Question),
+    /// Why it is not connected yet, for people. It goes on trying, and an offer takes this back.
+    Problem { reason: String },
     /// The server refused this text, so it is not kept any longer. The driver asks for a new one, or ends.
     Refused(Purpose),
     /// It is over, and nothing more comes from this driver. Only the user starts it again.

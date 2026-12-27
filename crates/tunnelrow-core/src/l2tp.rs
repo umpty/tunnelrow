@@ -6,12 +6,15 @@ use crate::profile::{BadProfile, Endpoint, Offer, SecretText};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tunnelrow_ipsec::Fault as Ipsec;
 use tunnelrow_ipsec::{SHARED, START};
 use tunnelrow_l2tp::{Client, Config, Fault, Output, Secret, State as Stage};
 
 const LONGEST: usize = 255;
+/// A server that allows one connection for each user refuses the right password while it still holds the last one.
+/// Few tries, because an account can be locked by them.
+const AGAIN: [Duration; 2] = [Duration::from_secs(15), Duration::from_secs(45)];
 
 /// What the user says about such a VPN. The server only tells an address and its DNS servers, so the networks are in
 /// the offer of the profile.
@@ -70,6 +73,11 @@ pub struct Device {
     /// What the user is asked, since nothing goes on without it.
     asked: Option<Purpose>,
     ended: bool,
+    /// The password worked before, so a server that refuses it may mean something else.
+    proven: bool,
+    refused: usize,
+    /// Not before this.
+    pause: Option<Instant>,
 }
 
 impl Device {
@@ -86,6 +94,9 @@ impl Device {
         let headers = if server.is_ipv6() { 48 } else { 28 };
         let added = headers + Client::overhead(settings.old_ciphers);
         Self {
+            proven: texts.contains_key(&Purpose::Password),
+            refused: 0,
+            pause: None,
             settings,
             promised,
             texts,
@@ -141,7 +152,7 @@ impl Device {
     }
 
     /// Tells what is new.
-    fn tell(&mut self, actions: &mut Vec<Action>) {
+    fn tell(&mut self, now: Instant, actions: &mut Vec<Action>) {
         let Some(state) = self.client.as_ref().map(Client::state) else {
             return;
         };
@@ -151,15 +162,31 @@ impl Device {
         let state = state.clone();
         self.told = Some(state.clone());
         match state {
-            Stage::Up(given) => actions.push(Action::Tell(News::Offer(Offer {
-                addresses: vec![given.address.into()],
-                dns: given.dns.into_iter().map(IpAddr::from).collect(),
-                mtu: Some(given.mtu),
-                ..self.promised.clone()
-            }))),
+            Stage::Up(given) => {
+                self.proven = true;
+                self.refused = 0;
+                actions.push(Action::Tell(News::Offer(Offer {
+                    addresses: vec![given.address.into()],
+                    dns: given.dns.into_iter().map(IpAddr::from).collect(),
+                    mtu: Some(given.mtu),
+                    ..self.promised.clone()
+                })));
+            }
             // Whoever has another secret does not say so, but falls silent. The one that was kept may well be right.
             Stage::Refused(Fault::Ipsec(Ipsec::Secret)) => {
                 self.ask(Purpose::SharedSecret, actions);
+            }
+            Stage::Refused(Fault::Password) if self.proven && self.refused < AGAIN.len() => {
+                let wait = AGAIN[self.refused];
+                self.refused += 1;
+                self.pause = Some(now + wait);
+                self.client = None;
+                self.told = None;
+                let reason = format!(
+                    "the server refuses the password that worked before. It may still hold the last connection. It is tried again in {} seconds",
+                    wait.as_secs()
+                );
+                actions.push(Action::Tell(News::Problem { reason }));
             }
             Stage::Refused(Fault::Password) => {
                 actions.push(Action::Tell(News::Refused(Purpose::Password)));
@@ -172,7 +199,11 @@ impl Device {
                     reason: fault.to_string(),
                 }));
             }
-            Stage::Connecting(_) | Stage::Lost(_) => {}
+            Stage::Connecting(None) => {}
+            Stage::Connecting(Some(fault)) | Stage::Lost(fault) => {
+                let reason = format!("{fault}. It is tried again");
+                actions.push(Action::Tell(News::Problem { reason }));
+            }
         }
     }
 }
@@ -199,11 +230,13 @@ impl Adapter for Device {
             client.receive(data, from, now, &mut output);
         }
         Self::pass(output, actions);
-        self.tell(actions);
+        self.tell(now, actions);
     }
 
     fn tick(&mut self, now: Instant, actions: &mut Vec<Action>) {
-        if self.client.is_none() && self.asked.is_none() && !self.ended {
+        let waits = self.pause.is_some_and(|pause| now < pause);
+        if self.client.is_none() && self.asked.is_none() && !self.ended && !waits {
+            self.pause = None;
             self.begin(now, actions);
         }
         let mut output = Vec::new();
@@ -211,7 +244,7 @@ impl Adapter for Device {
             client.tick(now, &mut output);
         }
         Self::pass(output, actions);
-        self.tell(actions);
+        self.tell(now, actions);
     }
 
     fn renew(&mut self) {
@@ -235,6 +268,7 @@ impl Adapter for Device {
             _ if self.asked.is_some() => State::Asks,
             Some(Stage::Up(_)) => State::Up,
             Some(Stage::Lost(_) | Stage::Connecting(Some(_))) => State::Lost,
+            None if self.pause.is_some() => State::Lost,
             _ => State::Connecting,
         };
         Health {
@@ -258,6 +292,8 @@ impl Adapter for Device {
     fn answer(&mut self, answer: Answer, now: Instant, actions: &mut Vec<Action>) {
         if let (Some(purpose), Answer::Text { text, .. }) = (self.asked, answer) {
             self.asked = None;
+            self.proven &= purpose != Purpose::Password;
+            self.refused = 0;
             self.texts.insert(purpose, text);
             self.begin(now, actions);
         }
@@ -269,5 +305,15 @@ impl Adapter for Device {
             client.close(now, &mut output);
         }
         Self::pass(output, actions);
+    }
+
+    fn leave(&mut self, now: Instant, actions: &mut Vec<Action>) -> bool {
+        let mut output = Vec::new();
+        let done = match &mut self.client {
+            Some(client) => client.leave(now, &mut output),
+            None => true,
+        };
+        Self::pass(output, actions);
+        done
     }
 }

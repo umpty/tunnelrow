@@ -13,7 +13,7 @@ pub use tunnelrow_ipsec::suite::Secret;
 pub enum Fault {
     #[error(transparent)]
     Ipsec(#[from] tunnelrow_ipsec::Fault),
-    #[error("the server does not answer over IPsec")]
+    #[error("the server does not answer inside IPsec. It may still hold the last connection")]
     Silent,
     #[error("the server wants a password for the tunnel itself, which is not supported")]
     TunnelPassword,

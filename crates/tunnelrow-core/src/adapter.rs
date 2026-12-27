@@ -80,6 +80,12 @@ pub trait Adapter: Send {
     fn allows(&self, _: SocketAddr) -> bool {
         true
     }
-    /// Says goodbye, for a server that would keep the session otherwise. Nothing is called after this.
+    /// Says goodbye, for a server that would keep the session otherwise. Only [`Adapter::leave`] is
+    /// called after this.
     fn close(&mut self, _: Instant, _: &mut Vec<Action>) {}
+    /// Goes on with the goodbye after [`Adapter::close`], for a server that has to answer before the rest. True when
+    /// nothing is left to say. Only called in a process of its own.
+    fn leave(&mut self, _: Instant, _: &mut Vec<Action>) -> bool {
+        true
+    }
 }
