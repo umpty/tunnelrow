@@ -56,6 +56,13 @@ pub(crate) enum Command {
         #[arg(long)]
         no_wait: bool,
     },
+    /// Answer what a VPN asks: a password, a code, or whether a certificate is right
+    Answer {
+        name: Name,
+        /// Keep the password for the next time
+        #[arg(long)]
+        keep: bool,
+    },
     /// Switch VPNs or chains off
     Off {
         #[arg(required_unless_present = "all")]

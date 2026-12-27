@@ -7,6 +7,8 @@ use std::net::IpAddr;
 pub struct Link {
     /// The interface with the way to the internet. `None` without a network.
     pub interface: Option<String>,
+    /// The address of that interface. Another one ends every connection.
+    pub address4: Option<IpAddr>,
     pub gateway4: Option<IpAddr>,
     pub gateway6: Option<IpAddr>,
     pub mtu: u16,

@@ -208,6 +208,10 @@ impl Kind {
         }
     }
 
+    #[cfg_attr(
+        not(feature = "made-up"),
+        expect(clippy::unnecessary_wraps, reason = "there is one kind so far")
+    )]
     pub fn wireguard(&self) -> Option<&WireGuard> {
         match self {
             Self::WireGuard(wireguard) => Some(wireguard),
@@ -396,7 +400,7 @@ impl Profile {
         if kind.knows_offer() || offer != Offer::default() {
             offer.check()?;
         }
-        if let Kind::WireGuard(wireguard) = &kind {
+        if let Some(wireguard) = kind.wireguard() {
             wireguard.check()?;
         }
         Ok(Self {

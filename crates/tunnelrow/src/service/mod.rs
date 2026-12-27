@@ -1,12 +1,13 @@
 //! The part that runs as root: one loop that owns the router, the store and what the system was changed into.
 
+mod drivers;
 mod exit;
 mod network;
 mod nodes;
 mod report;
 
 use crate::store::{Store, StoreError};
-use crate::threads::{self, Event, Far, Lookup};
+use crate::threads::{self, Event, Far, Lookup, Way as Out};
 use std::collections::BTreeMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -20,8 +21,9 @@ use tunnelrow_core::adapter::State;
 use tunnelrow_core::control::{Answer, Condition, Line, Reply, Request, Status};
 use tunnelrow_core::dns;
 use tunnelrow_core::engine::{DNS4, DNS6, Engine, Id, Output, Resolver};
+use tunnelrow_core::kind::{Protocol, Purpose, Question, Running, Server};
 use tunnelrow_core::plan::{Active, Table, Way, all4, plan};
-use tunnelrow_core::profile::{Endpoint, Kind, Offer, Secrets};
+use tunnelrow_core::profile::{Endpoint, Kind, Offer, SecretText, Secrets};
 use tunnelrow_core::settings::{Guard, Target};
 use tunnelrow_core::text::Name;
 use tunnelrow_core::wireguard::Device as WireGuard;
@@ -56,6 +58,29 @@ struct Node {
     since: Option<Instant>,
     /// Questions inside the VPN before it: the ticket, and which server they are about.
     tickets: BTreeMap<u16, (usize, u16)>,
+    /// For a kind with a driver: what runs, and which start of all it was.
+    running: Option<Box<dyn Running>>,
+    turn: u64,
+    /// Servers that the driver asked for, and whether another program holds the socket.
+    opened: BTreeMap<Server, bool>,
+    asked: Option<(u64, Question)>,
+    /// Texts of the user that did not work yet, and whether they are kept once they do.
+    given: BTreeMap<Purpose, (SecretText, bool)>,
+    /// Those that worked, for as long as it is switched on.
+    session: BTreeMap<Purpose, SecretText>,
+    /// Only the user starts it again.
+    ended: bool,
+}
+
+impl Node {
+    /// Stops the driver and forgets everything that belonged to its start.
+    fn let_go(&mut self) {
+        self.alive.store(false, Ordering::Relaxed);
+        self.running = None;
+        self.opened.clear();
+        self.asked = None;
+        self.given.clear();
+    }
 }
 
 impl Drop for Node {
@@ -72,6 +97,8 @@ pub(crate) struct Service {
     reader: Option<JoinHandle<()>>,
     system: Option<System>,
     applied: Option<(Arrangement, Link)>,
+    /// The size of packets the last time that a VPN ran.
+    mtu: Option<u16>,
     link: Link,
     problem: Option<String>,
     failed: Option<Instant>,
@@ -79,10 +106,17 @@ pub(crate) struct Service {
     guarded: bool,
     events: SyncSender<Event>,
     index: u32,
+    /// Counts the starts of drivers and the questions.
+    turn: u64,
     /// Who waits for the exit address of a VPN.
     exits: BTreeMap<u16, exit::Waiting>,
     looked: Instant,
     clock: (Instant, SystemTime),
+}
+
+/// True when a VPN does not work, and will not by itself in a moment.
+fn down(state: State) -> bool {
+    matches!(state, State::Lost | State::Asks | State::Ended)
 }
 
 fn wireguard_index(count: &mut u32) -> u32 {
@@ -101,6 +135,7 @@ impl Service {
             reader: None,
             system: None,
             applied: None,
+            mtu: None,
             link: platform::link(None),
             problem: None,
             failed: None,
@@ -108,6 +143,7 @@ impl Service {
             guarded: false,
             events,
             index: 0,
+            turn: 0,
             exits: BTreeMap::new(),
             looked: Instant::now(),
             clock: (Instant::now(), SystemTime::now()),
@@ -131,6 +167,13 @@ impl Service {
                         let _ = socket.send_to(&data, to);
                     }
                 }
+                Output::Hand { tunnel, data } => {
+                    let node = self.nodes.values_mut().find(|node| node.id == Some(tunnel));
+                    if let Some(running) = node.and_then(|node| node.running.as_mut()) {
+                        running.packet(&data);
+                    }
+                }
+                Output::Tell { tunnel, news } => self.told_by(tunnel, news),
                 Output::Answer { ticket, data } if self.exits.contains_key(&ticket) => {
                     self.found_exit(ticket, &data);
                 }
@@ -153,38 +196,13 @@ impl Service {
         let passed = wall.duration_since(self.clock.1).unwrap_or_default();
         if passed > now.duration_since(self.clock.0) + SLEPT {
             self.engine.renew();
+            self.renew();
         }
         self.clock = (now, wall);
-        let mut changed = false;
-        for (name, node) in &mut self.nodes {
-            let state = node
-                .id
-                .and_then(|id| self.engine.health(id, now))
-                .map(|health| health.state);
-            if state != node.state {
-                changed |= (state == Some(State::Lost)) != (node.state == Some(State::Lost));
-                if let Some(state) = state {
-                    threads::log(&format!(
-                        "{name}: {}",
-                        match state {
-                            State::Connecting => "connecting",
-                            State::Up => "on",
-                            State::Lost => "no answer from the server",
-                        }
-                    ));
-                }
-                if state == Some(State::Up) {
-                    node.since.get_or_insert(now);
-                } else if state.is_none() {
-                    node.since = None;
-                }
-                node.state = state;
-            }
-        }
-        if changed
-            || self
-                .failed
-                .is_some_and(|failed| now.duration_since(failed) > AGAIN)
+        self.look();
+        if self
+            .failed
+            .is_some_and(|failed| now.duration_since(failed) > AGAIN)
         {
             self.report(Self::arrange);
         }
@@ -192,6 +210,7 @@ impl Service {
         let silent: Vec<Name> = self
             .nodes
             .iter()
+            .filter(|(_, node)| !node.ended && node.running.is_none())
             .filter(|(_, node)| node.id.is_none() || node.state == Some(State::Lost))
             .filter(|(_, node)| {
                 node.looked
@@ -205,6 +224,42 @@ impl Service {
         }
         if self.nodes.values().any(|node| node.id.is_none()) {
             self.start_all();
+        }
+    }
+
+    /// Looks at the state of every VPN, and makes the system fit when one works no longer or again.
+    fn look(&mut self) {
+        let now = Instant::now();
+        let mut changed = false;
+        for (name, node) in &mut self.nodes {
+            let state = node
+                .id
+                .and_then(|id| self.engine.health(id, now))
+                .map(|health| health.state);
+            if state != node.state {
+                changed |= state.is_some_and(down) != node.state.is_some_and(down);
+                if let Some(state) = state {
+                    threads::log(&format!(
+                        "{name}: {}",
+                        match state {
+                            State::Connecting => "connecting",
+                            State::Up => "on",
+                            State::Lost => "no answer from the server",
+                            State::Asks => "waits for an answer",
+                            State::Ended => "ended",
+                        }
+                    ));
+                }
+                if state == Some(State::Up) {
+                    node.since.get_or_insert(now);
+                } else if state.is_none() {
+                    node.since = None;
+                }
+                node.state = state;
+            }
+        }
+        if changed {
+            self.report(Self::arrange);
         }
     }
 
@@ -252,7 +307,19 @@ impl Service {
                 replace,
             } => self.store.add(*profile, secrets, replace).map_err(failed),
             Request::Remove { name } => self.store.remove(&name).map_err(failed),
+            Request::Answer {
+                name,
+                number,
+                answer,
+            } => self.answer(&name, number, answer),
             Request::On { names } => {
+                for name in &names {
+                    for hop in self.store.hops(name).unwrap_or_default() {
+                        if let Err(reason) = self.revive(&hop) {
+                            return Reply::Refused { reason };
+                        }
+                    }
+                }
                 let mut on = self.store.on().to_vec();
                 on.extend(
                     names
@@ -317,6 +384,13 @@ impl Service {
             }
             Event::Moved => self.moved(),
             Event::Found { vpn, peer, found } => self.found(&vpn, peer, found),
+            Event::News { turn, news } => self.told(turn, news),
+            Event::Open {
+                turn,
+                server,
+                adopted,
+                reply,
+            } => self.open(turn, server, adopted, &reply),
             Event::Stop => *stop = true,
         }
         self.send(output);
@@ -394,6 +468,9 @@ pub(crate) fn run(owner: u32) -> anyhow::Result<()> {
     threads::log("started");
     service.report(Service::refresh);
     service.work(&events);
+    for name in service.nodes.keys().cloned().collect::<Vec<_>>() {
+        service.close(&name);
+    }
     service.nodes.clear();
     let left = service.leave();
     let _ = std::fs::remove_file(places::socket());

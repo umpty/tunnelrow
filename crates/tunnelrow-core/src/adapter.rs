@@ -1,5 +1,6 @@
 //! What every kind of VPN is to the router: something that takes packets and gives packets.
 
+use crate::kind::{Answer, News};
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,9 @@ pub enum Action {
     Receive(Vec<u8>),
     /// Give this packet to the driver of the VPN, see [`crate::kind`].
     Hand(Vec<u8>),
+    /// Something that the service has to know, as a driver says it. For a kind that learns its addresses while
+    /// connecting, asks for a password, or can end. The state itself is in [`Adapter::health`].
+    Tell(News),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,4 +61,8 @@ pub trait Adapter: Send {
     fn servers(&self) -> Vec<SocketAddr>;
     /// Takes over what a driver says about itself. An adapter that knows its own state leaves this out.
     fn set_state(&mut self, _: State, _: Instant) {}
+    /// Takes the answer to the last question.
+    fn answer(&mut self, _: Answer, _: Instant, _: &mut Vec<Action>) {}
+    /// Says goodbye, for a server that would keep the session otherwise. Nothing is called after this.
+    fn close(&mut self, _: Instant, _: &mut Vec<Action>) {}
 }

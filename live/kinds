@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# The service with a kind of VPN that has a driver, on Linux and as root. The program is built with --features made-up.
+# live/kinds <tunnelrow>
+set -euo pipefail
+
+program=$(realpath "$1")
+work=$(mktemp -d)
+failed=0
+is() {
+  if [ "$2" = "$3" ]; then echo "ok    $1"; else echo "WRONG $1: expected \"$2\", got \"$3\""; failed=1; fi
+}
+tr() { "$program" "$@"; }
+start() {
+  "$program" service run --owner 0 2>> "$work/log" &
+  service=$!
+  for _ in {1..50}; do ! tr status > /dev/null 2>&1 || return 0; sleep 0.1; done
+}
+finish() {
+  code=$?
+  [ "$code$failed" = 00 ] || { cat "$work/log"; tr --json status; nft list table inet tunnelrow; } || true
+  kill "$service" 2> /dev/null || true
+  wait "$service" 2> /dev/null || true
+  rm -rf "$work"
+}
+trap finish EXIT
+condition() { tr --json status | jq -r '.lines[0].condition'; }
+until_it_is() {
+  for _ in {1..50}; do [ "$(condition)" != "$1" ] || break; sleep 0.1; done
+  is "$2" "$1" "$(condition)"
+}
+back() {
+  python3 - "$1" << 'END'
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(1)
+try:
+    s.sendto(b"hello", (sys.argv[1], 7))
+    print(s.recv(99).decode())
+except OSError:
+    print("nothing")
+END
+}
+answer() { printf '%s\n' "$1" | tr answer work "${@:2}" > /dev/null 2>&1 || true; }
+
+start
+python3 - << 'END'
+import json, socket
+s = socket.socket(socket.AF_UNIX)
+s.connect("/run/tunnelrow/control")
+profile = {"name": "work", "offer": {"addresses": []}, "kind": {"made-up": {"user": "eva"}}}
+s.sendall(json.dumps({"add": {"profile": profile, "secrets": {"texts": {}}, "replace": False}}).encode() + b"\n")
+print(s.makefile().readline(), end="")
+END
+is "it stops at the question" 3 "$(tr on work < /dev/null > /dev/null 2>&1; echo $?)"
+is "it asks" asks "$(condition)"
+is "it names the user" eva "$(tr --json status | jq -r '.lines[0].asked.question.text.user')"
+answer wrong
+until_it_is asks "a wrong password is asked again"
+answer right
+until_it_is on "the right one connects"
+is "a packet comes back" hello "$(back 10.66.1.1)"
+is "an excluded network goes directly" 0 "$(ip route get 10.66.5.1 | grep -c tunnelrow0 || true)"
+is "its own networks do not" 1 "$(ip route get 10.66.1.1 | grep -c tunnelrow0 || true)"
+is "a password that is not kept is nowhere" 0 "$(grep -c right /var/lib/tunnelrow/keys.json || true)"
+
+kill -9 "$service"
+wait "$service" 2> /dev/null || true
+start
+until_it_is asks "it asks again after a crash"
+is "its networks are held meanwhile" nothing "$(back 10.66.1.1)"
+answer right --keep
+until_it_is on "it is on again"
+is "a password that is kept is there" 1 "$(grep -c right /var/lib/tunnelrow/keys.json || true)"
+is "only root can read it" 600 "$(stat -c %a /var/lib/tunnelrow/keys.json)"
+kill -9 "$service"
+wait "$service" 2> /dev/null || true
+start
+until_it_is on "with a kept password it needs nobody"
+is "a packet comes back" hello "$(back 10.66.1.1)"
+
+tr off work
+sed -i 's/"right"/"wrong"/' /var/lib/tunnelrow/keys.json
+kill "$service"
+wait "$service" 2> /dev/null || true
+start
+tr on work < /dev/null > /dev/null 2>&1 || true
+until_it_is asks "a kept password that is wrong is asked"
+is "and not kept any longer" 0 "$(grep -c wrong /var/lib/tunnelrow/keys.json || true)"
+answer ""
+until_it_is ended "an empty answer cancels"
+is "its networks are still held" nothing "$(back 10.66.1.1)"
+sleep 2
+is "it does not start by itself" ended "$(condition)"
+kill -9 "$service"
+wait "$service" 2> /dev/null || true
+start
+sleep 1
+is "not after a crash either" ended "$(condition)"
+tr on work < /dev/null > /dev/null 2>&1 || true
+is "the user starts it again" asks "$(condition)"
+answer right
+until_it_is on "and it is on"
+is "no password is in the log" 0 "$(grep -c -e right -e wrong "$work/log" || true)"
+tr off --all
+is "nothing is left" "" "$(ip -o link show tunnelrow0 2> /dev/null; nft list tables | grep tunnelrow)"
+exit "$failed"

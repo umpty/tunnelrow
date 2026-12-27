@@ -2,8 +2,8 @@
 
 use super::{
     Active, Arrangement, DNS_PORT, DNS4, DNS6, Device, Dns, Endpoint, Guard, Id, Instant, IpAddr,
-    Journal, Kind, Name, Offer, Questions, Resolver, Service, SocketAddr, State, System, Table,
-    Way, all4, firewall, journal_path, plan, platform, threads,
+    Journal, Name, Offer, Protocol, Questions, Resolver, Server, Service, SocketAddr, System,
+    Table, Way, all4, down, firewall, journal_path, plan, platform, threads,
 };
 use tunnelrow_system::device::wait_until_gone;
 
@@ -11,7 +11,7 @@ impl Service {
     /// The offer of a VPN or of the last VPN of a chain, and the node that carries it.
     pub(super) fn last(&self, name: &Name) -> Option<(Name, &Offer)> {
         let last = self.store.hops(name)?.pop()?;
-        let offer = &self.store.profile(&last)?.offer;
+        let offer = self.store.offer(&last)?;
         Some((last, offer))
     }
 
@@ -20,7 +20,7 @@ impl Service {
         hops.iter().any(|hop| {
             self.nodes
                 .get(hop)
-                .is_some_and(|node| node.state == Some(State::Lost))
+                .is_some_and(|node| node.ended || node.state.is_some_and(down))
         })
     }
 
@@ -113,35 +113,51 @@ impl Service {
         )
     }
 
-    /// Servers that we have to reach ourselves, over the network of this machine.
-    pub(super) fn outside(&self) -> Vec<SocketAddr> {
-        let mut servers = Vec::new();
-        let mut names = false;
+    /// Servers that we have to reach ourselves, over the network of this machine, and those of them that another
+    /// program has the socket for.
+    pub(super) fn outside(&self) -> (Vec<Server>, Vec<Server>) {
+        let (mut servers, mut adopted) = (Vec::new(), Vec::new());
+        let mut asks = false;
         for (name, node) in self.nodes.iter().filter(|(_, node)| node.via.is_none()) {
-            servers.extend(node.servers.iter().flatten().copied());
-            let Some(Kind::WireGuard(wireguard)) =
-                self.store.profile(name).map(|profile| &profile.kind)
-            else {
+            let Some(profile) = self.store.profile(name) else {
                 continue;
             };
-            for peer in &wireguard.peers {
-                match peer.endpoint {
-                    Endpoint::Address(address) => servers.push(address),
-                    Endpoint::Name(..) => names = true,
-                }
+            for (at, (endpoint, protocol)) in profile.kind.servers().into_iter().enumerate() {
+                let found = node.servers.get(at).copied().flatten();
+                let named = match endpoint {
+                    Endpoint::Address(address) => Some(address),
+                    Endpoint::Name(..) => {
+                        asks = true;
+                        None
+                    }
+                };
+                servers.extend(
+                    [found, named]
+                        .into_iter()
+                        .flatten()
+                        .map(|address| Server { address, protocol }),
+                );
             }
-        }
-        if names {
-            servers.extend(
-                self.link
-                    .resolvers
+            asks |= node.running.is_some();
+            servers.extend(node.opened.keys().copied());
+            adopted.extend(
+                node.opened
                     .iter()
-                    .map(|server| SocketAddr::new(*server, DNS_PORT)),
+                    .filter(|(_, adopted)| **adopted)
+                    .map(|(server, _)| *server),
             );
         }
-        servers.sort_unstable();
-        servers.dedup();
-        servers
+        if asks {
+            servers.extend(self.link.resolvers.iter().map(|server| Server {
+                address: SocketAddr::new(*server, DNS_PORT),
+                protocol: Protocol::Udp,
+            }));
+        }
+        for list in [&mut servers, &mut adopted] {
+            list.sort_unstable();
+            list.dedup();
+        }
+        (servers, adopted)
     }
 
     pub(super) fn arrange(&mut self) -> Result<(), String> {
@@ -162,12 +178,13 @@ impl Service {
             .values()
             .filter_map(|node| self.engine.mtu(node.id?))
             .min();
-        let mtu = mtu
-            .or(self.applied.as_ref().map(|(before, _)| before.mtu))
-            .unwrap_or(1280);
+        let mtu = mtu.or(self.mtu).unwrap_or(1280);
+        self.mtu = Some(mtu);
+        let (servers, adopted) = self.outside();
         let arrangement = Arrangement {
             table,
-            servers: self.outside(),
+            servers,
+            adopted,
             mtu,
             dns,
         };
@@ -215,6 +232,7 @@ impl Service {
     /// Takes everything back that was changed in the system.
     pub(super) fn leave(&mut self) -> Result<(), String> {
         self.applied = None;
+        self.mtu = None;
         self.guarded = false;
         let name = self.device.take().map(|device| device.name().to_owned());
         if let Some(reader) = self.reader.take() {
@@ -245,29 +263,48 @@ impl Service {
             link.resolvers.clone_from(&self.link.resolvers);
         }
         if link == self.link {
+            // The system also forgets routes when an address goes and comes back.
+            if self
+                .system
+                .as_mut()
+                .is_some_and(|system| !system.complete())
+            {
+                self.applied = None;
+                self.report(Self::arrange);
+            }
             return;
         }
-        let elsewhere = (&link.interface, link.gateway4, link.gateway6, link.mtu)
-            != (
-                &self.link.interface,
-                self.link.gateway4,
-                self.link.gateway6,
-                self.link.mtu,
-            );
+        // Everything that this network has to know is told again.
+        self.applied = None;
+        if let Some(system) = self.system.as_mut() {
+            system.complete();
+        }
+        let elsewhere = (
+            &link.interface,
+            link.address4,
+            link.gateway4,
+            link.gateway6,
+            link.mtu,
+        ) != (
+            &self.link.interface,
+            self.link.address4,
+            self.link.gateway4,
+            self.link.gateway6,
+            self.link.mtu,
+        );
         self.link = link;
         if elsewhere {
-            for (_, node) in self.nodes.iter_mut().filter(|(_, node)| node.via.is_none()) {
-                node.sockets.clear();
-                if let Some(id) = node.id.take() {
+            for node in self.nodes.values_mut() {
+                node.looked = None;
+                if node.running.is_none()
+                    && !node.ended
+                    && let Some(id) = node.id.take()
+                {
                     self.engine.remove(id);
                 }
-                node.state = None;
-                node.looked = None;
             }
-            for node in self.nodes.values_mut().filter(|node| node.via.is_some()) {
-                node.id = None;
-                node.state = None;
-            }
+            self.sweep();
+            self.renew();
         }
         self.report(Self::arrange);
         self.start_all();

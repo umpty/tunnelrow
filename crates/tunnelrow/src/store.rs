@@ -5,13 +5,15 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use tunnelrow_core::profile::{MOST_VPNS, Profile, Secrets};
+use tunnelrow_core::kind::{Fingerprint, Purpose};
+use tunnelrow_core::profile::{MOST_VPNS, Offer, Profile, SecretText, Secrets};
 use tunnelrow_core::settings::{BadSettings, Settings, Target};
 use tunnelrow_core::text::Name;
 use tunnelrow_system::journal::write_whole;
 use zeroize::Zeroizing;
 
 const VERSION: u32 = 1;
+const MOST_TRUSTED: usize = 4;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Kept {
@@ -19,6 +21,12 @@ struct Kept {
     profiles: Vec<Profile>,
     settings: Settings,
     on: Vec<Name>,
+    /// What a VPN handed out the last time, for kinds that only tell it once connected. The guard needs it before.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    offers: BTreeMap<Name, Offer>,
+    /// VPNs that ended, and why. Only the user starts them again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    ended: BTreeMap<Name, String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -100,6 +108,81 @@ impl Store {
         self.kept = kept;
         self.changes += 1;
         Ok(())
+    }
+
+    /// Writes something that no window changes, so the version of the settings stays.
+    fn note(&mut self, act: impl FnOnce(&mut Kept)) -> Result<(), StoreError> {
+        let mut kept = self.kept.clone();
+        act(&mut kept);
+        let changes = self.changes;
+        let result = self.save(kept);
+        self.changes = changes;
+        result
+    }
+
+    /// What a VPN hands out, or did the last time.
+    pub(crate) fn offer(&self, name: &Name) -> Option<&Offer> {
+        let profile = self.profile(name)?;
+        Some(self.kept.offers.get(name).unwrap_or(&profile.offer))
+    }
+
+    pub(crate) fn offered(&mut self, name: &Name, offer: Offer) -> Result<(), StoreError> {
+        if self.offer(name) == Some(&offer) {
+            return Ok(());
+        }
+        self.note(|kept| drop(kept.offers.insert(name.clone(), offer)))
+    }
+
+    pub(crate) fn ended(&self, name: &Name) -> Option<&String> {
+        self.kept.ended.get(name)
+    }
+
+    /// `None` when it may start again.
+    pub(crate) fn end(&mut self, name: &Name, reason: Option<String>) -> Result<(), StoreError> {
+        if self.ended(name) == reason.as_ref() {
+            return Ok(());
+        }
+        self.note(|kept| match reason {
+            Some(reason) => drop(kept.ended.insert(name.clone(), reason)),
+            None => drop(kept.ended.remove(name)),
+        })
+    }
+
+    /// The user trusts the certificate with this fingerprint.
+    pub(crate) fn trust(&mut self, name: &Name, print: Fingerprint) -> Result<(), StoreError> {
+        self.note(|kept| {
+            let profile = kept.profiles.iter_mut().find(|other| other.name == *name);
+            if let Some(profile) = profile
+                && !profile.trusted.contains(&print)
+            {
+                // Servers change their certificate, so the oldest one goes.
+                if profile.trusted.len() >= MOST_TRUSTED {
+                    profile.trusted.remove(0);
+                }
+                profile.trusted.push(print);
+            }
+        })
+    }
+
+    /// Keeps a text of the user, or forgets it.
+    pub(crate) fn keep(
+        &mut self,
+        name: &Name,
+        purpose: Purpose,
+        text: Option<SecretText>,
+    ) -> Result<(), StoreError> {
+        let mut keys = self.keys.clone();
+        let Some(Secrets::Texts(texts)) = keys.get_mut(name) else {
+            return Ok(());
+        };
+        if texts.get(&purpose) == text.as_ref() {
+            return Ok(());
+        }
+        match text {
+            Some(text) => drop(texts.insert(purpose, text)),
+            None => drop(texts.remove(&purpose)),
+        }
+        self.save_keys(keys)
     }
 
     fn save_keys(&mut self, keys: BTreeMap<Name, Secrets>) -> Result<(), StoreError> {
@@ -186,6 +269,8 @@ impl Store {
         keys.insert(profile.name.clone(), secrets);
         // The keys first: keys without a profile are harmless, a profile without keys is not.
         self.save_keys(keys)?;
+        kept.offers.remove(&profile.name);
+        kept.ended.remove(&profile.name);
         match same {
             Some(at) => kept.profiles[at] = profile,
             None => kept.profiles.push(profile),
@@ -229,6 +314,8 @@ impl Store {
         let mut kept = self.kept.clone();
         kept.profiles.remove(at);
         kept.settings.guards.remove(name);
+        kept.offers.remove(name);
+        kept.ended.remove(name);
         self.save(kept)?;
         let mut keys = self.keys.clone();
         keys.remove(name);
@@ -383,6 +470,39 @@ mod tests {
         store.arrange(Settings::default()).unwrap();
         store.remove(&named("a")).unwrap();
         assert!(store.secrets(&named("a")).is_none());
+    }
+
+    #[test]
+    fn what_ended_and_what_was_offered_is_known_after_a_restart() {
+        let (place, mut store) = with(&["a"]);
+        let (name, before) = (named("a"), store.changes);
+        let offer = Offer {
+            addresses: vec!["10.0.0.9".parse().unwrap()],
+            ..Offer::default()
+        };
+        store.offered(&name, offer.clone()).unwrap();
+        store.end(&name, Some("no".to_owned())).unwrap();
+        // A window that shows the settings has nothing new to show.
+        assert_eq!(store.changes, before);
+        let mut again = Store::open(place.path().to_owned()).unwrap();
+        assert_eq!(again.offer(&name), Some(&offer));
+        assert_eq!(again.ended(&name).unwrap(), "no");
+        again.end(&name, None).unwrap();
+        let (profile, secrets) = vpn("a");
+        again.add(profile.clone(), secrets, true).unwrap();
+        assert_eq!(again.offer(&name), Some(&profile.offer));
+        assert!(again.ended(&name).is_none());
+    }
+
+    #[test]
+    fn only_the_last_certificates_stay_trusted() {
+        let (_place, mut store) = with(&["a"]);
+        let print = |digit: &str| Fingerprint::try_from(digit.repeat(64)).unwrap();
+        for digit in ["1", "1", "2", "3", "4", "5"] {
+            store.trust(&named("a"), print(digit)).unwrap();
+        }
+        let trusted = &store.profile(&named("a")).unwrap().trusted;
+        assert_eq!(*trusted, ["2", "3", "4", "5"].map(print));
     }
 
     #[test]

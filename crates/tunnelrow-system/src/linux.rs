@@ -13,6 +13,7 @@ use std::fs;
 use std::net::IpAddr;
 use std::path::Path;
 use tunnelrow_core::engine::{NEAR4, NEAR6};
+use tunnelrow_core::kind::Protocol;
 use tunnelrow_core::plan::Way;
 
 /// After the rules of Tailscale, which end at 5270, and before the main table.
@@ -98,6 +99,9 @@ pub fn link(own: Option<&str>) -> Link {
             if let (Some(ip), Some(length)) = (ip, length)
                 && let Ok(network) = IpNet::new(ip, length)
             {
+                if ip.is_ipv4() && link.interface.as_deref() == Some(name) {
+                    link.address4.get_or_insert(ip);
+                }
                 link.networks.push(network.trunc());
             }
         }
@@ -171,18 +175,26 @@ fn rules(arrangement: &Arrangement, six: bool) -> BTreeSet<Vec<String>> {
     // The check for a source that cannot be asks for the way back without the mark. Kernels differ in whether they
     // exchange the ports for that question.
     for server in &arrangement.servers {
-        let family = FAMILIES[usize::from(server.is_ipv6())];
-        let (ip, port) = (server.ip().to_string(), server.port().to_string());
-        for end in ["sport", "dport"]
-            .into_iter()
-            .filter(|_| six || server.is_ipv4())
-        {
-            add(
-                family,
-                &[
-                    "pref", SERVERS, "to", &ip, "ipproto", "udp", end, &port, "lookup", "main",
-                ],
-            );
+        let family = FAMILIES[usize::from(server.address.is_ipv6())];
+        if !six && server.address.is_ipv6() {
+            continue;
+        }
+        let (ip, port) = (
+            server.address.ip().to_string(),
+            server.address.port().to_string(),
+        );
+        let to = ["pref", SERVERS, "to", &ip, "ipproto"];
+        let protocol = match server.protocol {
+            Protocol::Udp => "udp",
+            Protocol::Tcp => "tcp",
+            Protocol::Esp => {
+                add(family, &[&to[..], &["esp", "lookup", "main"]].concat());
+                continue;
+            }
+        };
+        for end in ["sport", "dport"] {
+            let rest = [protocol, end, &port, "lookup", "main"];
+            add(family, &[&to[..], &rest].concat());
         }
     }
     rules
@@ -393,6 +405,15 @@ impl System {
     /// True when questions about single domains can be sent to a VPN.
     pub fn splits_dns() -> bool {
         resolved()
+    }
+
+    /// Our routes lead only into our interface, so they stay while that is there.
+    #[expect(
+        clippy::unused_self,
+        reason = "other systems have something to look at"
+    )]
+    pub fn complete(&mut self) -> bool {
+        true
     }
 
     /// Puts everything back.

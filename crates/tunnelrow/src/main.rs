@@ -1,5 +1,6 @@
 //! The command line, and the start of the service.
 
+mod answer;
 #[cfg(unix)]
 mod install;
 mod options;
@@ -15,11 +16,12 @@ use anyhow::{Context, bail, ensure};
 use clap::{CommandFactory, Parser};
 use options::{ChainOrder, Command, GuardChoice, Options, RuleOrder, ServiceOrder};
 use print::Printer;
+use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use tunnelrow_client::bring::{Wish, bring};
 use tunnelrow_client::{files, service as client};
-use tunnelrow_core::control::{Condition, Reply, Request};
+use tunnelrow_core::control::{Condition, Line, Reply, Request};
 use tunnelrow_core::settings::{Chain, Guard, Otherwise, Rule, Target, What};
 use tunnelrow_core::text::{Name, shown};
 
@@ -81,6 +83,15 @@ fn act(command: Command, printer: &mut Printer) -> anyhow::Result<ExitCode> {
             if !no_wait {
                 return wait_for(&names, printer);
             }
+        }
+        Command::Answer { name, keep } => {
+            let asked = client::status()?
+                .lines
+                .into_iter()
+                .find_map(|line| line.asked.filter(|asked| asked.name == name));
+            let asked = asked.with_context(|| format!("{name} asks nothing"))?;
+            answer::answer(asked, keep)?;
+            return wait_for(&[name], printer);
         }
         Command::Off { all: true, .. } => client::order(&Request::AllOff {})?,
         Command::Off { names, .. } => client::order(&Request::Off { names })?,
@@ -235,7 +246,7 @@ fn bring_in(paths: &[String], wish: &Wish<'_>, printer: &mut Printer) -> anyhow:
 /// Waits until the VPNs answer, and says of each how it went.
 fn wait_for(names: &[Name], printer: &mut Printer) -> anyhow::Result<ExitCode> {
     const PATIENCE: Duration = Duration::from_secs(12);
-    let started = Instant::now();
+    let mut started = Instant::now();
     loop {
         let status = client::status()?;
         let lines: Vec<_> = status
@@ -244,8 +255,15 @@ fn wait_for(names: &[Name], printer: &mut Printer) -> anyhow::Result<ExitCode> {
             .filter(|line| names.contains(&line.name))
             .cloned()
             .collect();
+        let asked = lines.iter().find_map(|line| line.asked.clone());
+        if let Some(asked) = asked.filter(|_| std::io::stdin().is_terminal()) {
+            answer::answer(asked, false)?;
+            started = Instant::now();
+            continue;
+        }
+        let waits = |line: &Line| matches!(line.condition, Condition::Asks | Condition::Ended);
         let on = lines.iter().all(|line| line.condition == Condition::On);
-        if on || started.elapsed() > PATIENCE {
+        if on || lines.iter().any(waits) || started.elapsed() > PATIENCE {
             printer.switched(&status, &lines)?;
             return Ok(if on {
                 ExitCode::SUCCESS

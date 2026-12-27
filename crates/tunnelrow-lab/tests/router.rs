@@ -167,7 +167,9 @@ mod router {
                             self.answers.push((ticket, data));
                             continue;
                         }
-                        Output::Hand { .. } => panic!("no VPN here has a driver"),
+                        Output::Hand { .. } | Output::Tell { .. } => {
+                            panic!("no VPN here has a driver")
+                        }
                     };
                     let from = SocketAddr::new(MACHINE.parse().unwrap(), self.ids[&tunnel]);
                     let bytes = packet::datagram(from, to, &data).unwrap();

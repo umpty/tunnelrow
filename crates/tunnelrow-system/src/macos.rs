@@ -1,7 +1,7 @@
 //! macOS: routes, an anchor of the packet filter, and the store with the DNS servers.
 
 use crate::arrange::{Arrangement, Dns, Questions, SystemError};
-use crate::command::{find, run};
+use crate::command::{find, run, spawn};
 use crate::firewall;
 use crate::journal::Journal;
 use crate::link::{Link, USUAL_MTU};
@@ -43,6 +43,8 @@ pub struct System {
     interface: String,
     journal: Journal,
     routes: BTreeSet<Route>,
+    /// How the routes show in the list of the system, without those into our interface.
+    listed: BTreeSet<String>,
     dns: Option<Dns>,
     /// Holds the DNS servers in the store. They leave it when this program ends, however it ends.
     store: Option<Child>,
@@ -58,6 +60,7 @@ struct Found {
     name: String,
     mtu: Option<u16>,
     networks: Vec<IpNet>,
+    address4: Option<IpAddr>,
 }
 
 /// Reads what ifconfig says about all interfaces.
@@ -73,6 +76,7 @@ fn interfaces(text: &str) -> Vec<Found> {
                 name,
                 mtu,
                 networks: Vec::new(),
+                address4: None,
             });
             continue;
         }
@@ -102,6 +106,9 @@ fn interfaces(text: &str) -> Vec<Found> {
             _ => None,
         };
         if let (Some(network), Some(last)) = (network, found.last_mut()) {
+            if network.addr().is_ipv4() {
+                last.address4.get_or_insert(network.addr());
+            }
             last.networks.push(network.trunc());
         }
     }
@@ -141,6 +148,7 @@ pub fn link(own: Option<&str>) -> Link {
         }
         if link.interface.as_ref() == Some(&found.name) {
             link.mtu = found.mtu.unwrap_or(USUAL_MTU);
+            link.address4 = found.address4;
         }
         if tunnel(&found.name) {
             link.others.push(found.name);
@@ -261,6 +269,17 @@ fn routes(table: &Table, link: &Link, six: bool) -> BTreeSet<(IpNet, Option<IpAd
     routes
 }
 
+/// The routes of the system: where to, over what, which kind and which card.
+fn listed(own: &str) -> BTreeSet<String> {
+    run("netstat", &["-rn"], None)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| line.split_whitespace().take(4).collect::<Vec<_>>())
+        .filter(|words| words.len() == 4 && words[3] != own)
+        .map(|words| words.join(" "))
+        .collect()
+}
+
 fn family(network: &IpNet) -> &'static str {
     if network.addr().is_ipv6() {
         "-inet6"
@@ -275,6 +294,7 @@ impl System {
             interface: interface.to_owned(),
             journal,
             routes: BTreeSet::new(),
+            listed: BTreeSet::new(),
             dns: None,
             store: None,
         }
@@ -282,7 +302,7 @@ impl System {
 
     /// What is needed and not there.
     pub fn missing() -> Vec<&'static str> {
-        ["route", "ifconfig", "pfctl", "scutil"]
+        ["route", "ifconfig", "netstat", "pfctl", "scutil"]
             .into_iter()
             .filter(|tool| find(tool).is_none())
             .collect()
@@ -389,8 +409,9 @@ impl System {
             return wanted;
         };
         for server in &arrangement.servers {
-            let network = IpNet::from(server.ip());
-            let gateway = if server.is_ipv6() {
+            let ip = server.address.ip();
+            let network = IpNet::from(ip);
+            let gateway = if ip.is_ipv6() {
                 link.gateway6
             } else {
                 link.gateway4
@@ -401,7 +422,7 @@ impl System {
                 let arguments = [
                     family(&network),
                     "-host",
-                    &server.ip().to_string(),
+                    &ip.to_string(),
                     &gateway.to_string(),
                     "-ifscope",
                     card,
@@ -428,6 +449,7 @@ impl System {
         self.journal
             .update(|changes| changes.routes = both)
             .map_err(file)?;
+        let before = listed(&self.interface);
         for route in self.routes.difference(&wanted) {
             // It can be gone already, with the network it belonged to.
             let _ = act(&route.with("delete"));
@@ -438,10 +460,24 @@ impl System {
             }
         }
         self.routes = wanted;
+        let after = listed(&self.interface);
+        self.listed
+            .extend(after.difference(&before).cloned().collect::<Vec<_>>());
+        self.listed.retain(|line| after.contains(line));
         let left = journal(&mut self.routes.iter());
         self.journal
             .update(|changes| changes.routes = left)
             .map_err(file)
+    }
+
+    /// False when routes of ours went away with an address of this machine, also when that is back since.
+    pub fn complete(&mut self) -> bool {
+        let now = listed(&self.interface);
+        let complete = self.listed.is_subset(&now);
+        if !complete {
+            self.routes.clear();
+        }
+        complete
     }
 
     fn answer(&mut self, dns: Option<&Dns>) -> Result<(), SystemError> {
@@ -466,12 +502,13 @@ impl System {
             let failed = |error| SystemError::File("scutil", error);
             let path = find("scutil")
                 .ok_or_else(|| SystemError::Unable("scutil is not there".to_owned()))?;
-            let mut child = Command::new(path)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(failed)?;
+            let mut child = spawn(
+                Command::new(path)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null()),
+            )
+            .map_err(failed)?;
             if let Some(input) = child.stdin.as_mut() {
                 input
                     .write_all(text.as_bytes())
@@ -507,10 +544,15 @@ impl System {
 fn enable() -> Result<String, SystemError> {
     // The token is on the error output, which only comes back when the tool fails. A shell would be worse.
     let path = find("pfctl").ok_or_else(|| SystemError::Unable("pfctl is not there".to_owned()))?;
-    let output = Command::new(path)
-        .arg("-E")
-        .output()
-        .map_err(|error| SystemError::File("pfctl", error))?;
+    let output = spawn(
+        Command::new(path)
+            .arg("-E")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .and_then(Child::wait_with_output)
+    .map_err(|error| SystemError::File("pfctl", error))?;
     let text = [output.stdout, output.stderr].concat();
     let text = String::from_utf8_lossy(&text);
     let token = text

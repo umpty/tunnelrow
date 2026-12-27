@@ -5,6 +5,7 @@
 
 use crate::adapter::{Action, Adapter, Health, State};
 use crate::flows::{Flow, Flows, FragmentKey, Key};
+use crate::kind::{Answer, News, Remote};
 use crate::packet::{self, End, Fragment, Kind, Parsed, Refusal, UDP};
 use crate::pieces::Pieces;
 use crate::plan::{Table, Way};
@@ -43,6 +44,8 @@ pub enum Output {
     },
     /// For the driver of a VPN.
     Hand { tunnel: Id, data: Vec<u8> },
+    /// What an adapter says about its VPN.
+    Tell { tunnel: Id, news: News },
     /// The answer to a question of our own.
     Answer { ticket: u16, data: Vec<u8> },
 }
@@ -131,14 +134,14 @@ enum Verdict {
 }
 
 impl Engine {
-    /// Adds a VPN. `outer` is the largest packet of the network that it runs over, when that is not another VPN.
-    pub fn add(
-        &mut self,
-        adapter: Box<dyn Adapter>,
-        offer: Offer,
+    /// The largest packet that fits into a VPN.
+    fn room(
+        &self,
+        adapter: &dyn Adapter,
+        offer: &Offer,
         via: Option<Id>,
         outer: u16,
-    ) -> Result<Id, BadTunnel> {
+    ) -> Result<u16, BadTunnel> {
         let mut mtu = outer;
         let servers = adapter.servers();
         if let Some(via) = via {
@@ -161,9 +164,21 @@ impl Engine {
         let room = mtu.saturating_sub(most);
         let room = room - room % adapter.step().max(1);
         let mtu = offer.mtu.map_or(room, |wanted| wanted.min(room));
-        if mtu < smallest(&offer) {
+        if mtu < smallest(offer) {
             return Err(BadTunnel::Room);
         }
+        Ok(mtu)
+    }
+
+    /// Adds a VPN. `outer` is the largest packet of the network that it runs over, when that is not another VPN.
+    pub fn add(
+        &mut self,
+        adapter: Box<dyn Adapter>,
+        offer: Offer,
+        via: Option<Id>,
+        outer: u16,
+    ) -> Result<Id, BadTunnel> {
+        let mtu = self.room(adapter.as_ref(), &offer, via, outer)?;
         let id = self.next;
         self.next += 1;
         let carrier = FIRST_CARRIER + u16::try_from(id % 16_000).unwrap_or(0);
@@ -184,13 +199,12 @@ impl Engine {
 
     /// Takes what a VPN hands out now. Everything that runs through it has to be started again after this.
     pub fn offer(&mut self, id: Id, offer: Offer, outer: u16) -> Result<(), BadTunnel> {
-        let tunnel = self.tunnels.get_mut(&id).ok_or(BadTunnel::NoCarrier)?;
-        let mtu = offer.mtu.map_or(outer, |wanted| wanted.min(outer));
-        if mtu < smallest(&offer) {
-            return Err(BadTunnel::Room);
+        let tunnel = self.tunnels.get(&id).ok_or(BadTunnel::NoCarrier)?;
+        let mtu = self.room(tunnel.adapter.as_ref(), &offer, tunnel.via, outer)?;
+        if let Some(tunnel) = self.tunnels.get_mut(&id) {
+            tunnel.mtu = mtu;
+            tunnel.offer = offer;
         }
-        tunnel.mtu = mtu;
-        tunnel.offer = offer;
         self.flows.forget(id);
         Ok(())
     }
@@ -199,6 +213,27 @@ impl Engine {
         if let Some(tunnel) = self.tunnels.get_mut(&id) {
             tunnel.adapter.set_state(state, now);
         }
+    }
+
+    pub fn answer(&mut self, id: Id, answer: Answer, now: Instant, output: &mut Vec<Output>) {
+        let mut actions = Vec::new();
+        if let Some(tunnel) = self.tunnels.get_mut(&id) {
+            tunnel.adapter.answer(answer, now, &mut actions);
+        }
+        self.act(id, actions, now, output);
+    }
+
+    /// Lets a VPN say goodbye. It takes nothing after this, and holds its traffic until it is removed.
+    pub fn close(&mut self, id: Id, now: Instant, output: &mut Vec<Output>) {
+        let mut actions = Vec::new();
+        if let Some(tunnel) = self.tunnels.get_mut(&id) {
+            tunnel.adapter.close(now, &mut actions);
+            actions.retain(|action| matches!(action, Action::Send { .. }));
+            let mut ended = Remote::default();
+            ended.set_state(State::Ended, now);
+            tunnel.adapter = Box::new(ended);
+        }
+        self.act(id, actions, now, output);
     }
 
     /// Takes a packet that the driver of a VPN got out of it.
@@ -506,6 +541,7 @@ impl Engine {
                 Action::Send { to, data } => self.wrap(id, to, data, now, output),
                 Action::Receive(bytes) => self.arrived(id, bytes, now, output),
                 Action::Hand(data) => output.push(Output::Hand { tunnel: id, data }),
+                Action::Tell(news) => output.push(Output::Tell { tunnel: id, news }),
             }
         }
     }
