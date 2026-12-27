@@ -1,0 +1,335 @@
+//! L2TP version 2, RFC 2661: one tunnel with one call in it.
+
+use crate::Fault;
+use std::time::{Duration, Instant};
+use tunnelrow_ipsec::suite::random;
+
+const CONTROL: u16 = 0x8000;
+const LENGTH: u16 = 0x4000;
+const NUMBERED: u16 = 0x0800;
+const OFFSET: u16 = 0x0200;
+const VERSION: u16 = 2;
+const MANDATORY: u16 = 0x8000;
+const HIDDEN: u16 = 0x4000;
+
+const START: u16 = 1;
+const STARTED: u16 = 2;
+const CONNECTED: u16 = 3;
+const STOP: u16 = 4;
+const HELLO: u16 = 6;
+const CALL: u16 = 10;
+const CALLED: u16 = 11;
+const IN_CALL: u16 = 12;
+const HANG_UP: u16 = 14;
+
+const RESULT: u16 = 1;
+const TUNNEL: u16 = 9;
+const CHALLENGE: u16 = 11;
+const SESSION: u16 = 14;
+
+const WAIT: Duration = Duration::from_secs(1);
+const LONGEST: Duration = Duration::from_secs(8);
+const TRIES: u32 = 6;
+const QUIET: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Starting,
+    Calling,
+    Open,
+}
+
+struct Unheard {
+    number: u16,
+    data: Vec<u8>,
+    due: Instant,
+    wait: Duration,
+    tries: u32,
+}
+
+pub(crate) struct Tunnel {
+    stage: Stage,
+    ours: (u16, u16),
+    theirs: (u16, u16),
+    next: u16,
+    wanted: u16,
+    waiting: Vec<Unheard>,
+    /// The server counts packets, so it wants us to do the same.
+    counted: Option<u16>,
+    heard: Instant,
+}
+
+pub(crate) enum Event {
+    /// For the server, as the content of a datagram.
+    Send(Vec<u8>),
+    /// The call stands.
+    Open,
+    Frame(Vec<u8>),
+    Down(Fault),
+}
+
+fn half(data: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(data.get(at..at + 2)?.try_into().ok()?))
+}
+
+fn put(out: &mut Vec<u8>, kind: u16, value: &[u8]) {
+    let length = u16::try_from(value.len() + 6).unwrap_or(u16::MAX);
+    out.extend((MANDATORY | length).to_be_bytes());
+    out.extend([0, 0]);
+    out.extend(kind.to_be_bytes());
+    out.extend(value);
+}
+
+/// The values in a control message. `None` when it is broken, or needs something that we do not know.
+fn values(mut data: &[u8]) -> Option<Vec<(u16, &[u8])>> {
+    let mut found = Vec::new();
+    while !data.is_empty() {
+        let head = half(data, 0)?;
+        let length = usize::from(head & 0x03ff);
+        let (vendor, kind) = (half(data, 2)?, half(data, 4)?);
+        let value = data.get(6..length)?;
+        if vendor == 0 && head & HIDDEN == 0 {
+            found.push((kind, value));
+        }
+        data = &data[length..];
+    }
+    Some(found)
+}
+
+fn get<'a>(values: &[(u16, &'a [u8])], kind: u16) -> Option<&'a [u8]> {
+    let found = values.iter().find(|(other, _)| *other == kind);
+    found.map(|(_, value)| *value)
+}
+
+fn identity() -> u16 {
+    u16::from_be_bytes(*random::<2>()).max(1)
+}
+
+impl Tunnel {
+    pub(crate) fn new(now: Instant, events: &mut Vec<Event>) -> Self {
+        let mut tunnel = Self {
+            stage: Stage::Starting,
+            ours: (identity(), identity()),
+            theirs: (0, 0),
+            next: 0,
+            wanted: 0,
+            waiting: Vec::new(),
+            counted: None,
+            heard: now,
+        };
+        let mut body = Vec::new();
+        put(&mut body, 2, &[1, 0]);
+        put(&mut body, 3, &3_u32.to_be_bytes());
+        put(&mut body, 4, &0_u32.to_be_bytes());
+        put(&mut body, 7, b"client");
+        put(&mut body, TUNNEL, &tunnel.ours.0.to_be_bytes());
+        put(&mut body, 10, &4_u16.to_be_bytes());
+        tunnel.say(START, 0, &body, now, events);
+        tunnel
+    }
+
+    fn say(&mut self, kind: u16, session: u16, body: &[u8], now: Instant, events: &mut Vec<Event>) {
+        let mut data = Vec::new();
+        data.extend((CONTROL | LENGTH | NUMBERED | VERSION).to_be_bytes());
+        data.extend([0, 0]);
+        for value in [self.theirs.0, session, self.next, self.wanted] {
+            data.extend(value.to_be_bytes());
+        }
+        if kind != 0 {
+            put(&mut data, 0, &kind.to_be_bytes());
+            data.extend(body);
+        }
+        let length = u16::try_from(data.len()).unwrap_or(u16::MAX);
+        data[2..4].copy_from_slice(&length.to_be_bytes());
+        if kind != 0 {
+            self.waiting.push(Unheard {
+                number: self.next,
+                data: data.clone(),
+                due: now + WAIT,
+                wait: WAIT,
+                tries: 1,
+            });
+            self.next = self.next.wrapping_add(1);
+        }
+        events.push(Event::Send(data));
+    }
+
+    pub(crate) fn frame(&mut self, frame: &[u8]) -> Option<Vec<u8>> {
+        if self.stage != Stage::Open {
+            return None;
+        }
+        let flags = if self.counted.is_some() {
+            NUMBERED | VERSION
+        } else {
+            VERSION
+        };
+        let mut out = Vec::with_capacity(10 + frame.len());
+        for value in [flags, self.theirs.0, self.theirs.1] {
+            out.extend(value.to_be_bytes());
+        }
+        if let Some(number) = &mut self.counted {
+            out.extend(number.to_be_bytes());
+            out.extend([0, 0]);
+            *number = number.wrapping_add(1);
+        }
+        out.extend(frame);
+        Some(out)
+    }
+
+    pub(crate) fn take(&mut self, data: &[u8], now: Instant, events: &mut Vec<Event>) {
+        // Whatever is broken is dropped, as on any network.
+        let _ = self.read(data, now, events);
+    }
+
+    fn read(&mut self, data: &[u8], now: Instant, events: &mut Vec<Event>) -> Option<()> {
+        let flags = half(data, 0)?;
+        if flags & 0x000f != VERSION {
+            return None;
+        }
+        let (mut at, mut data) = (2, data);
+        if flags & LENGTH != 0 {
+            data = data.get(..usize::from(half(data, 2)?))?;
+            at += 2;
+        }
+        let (tunnel, session) = (half(data, at)?, half(data, at + 2)?);
+        at += 4;
+        let mut numbers = None;
+        if flags & NUMBERED != 0 {
+            numbers = Some((half(data, at)?, half(data, at + 2)?));
+            at += 4;
+        }
+        if tunnel != self.ours.0 {
+            return None;
+        }
+        if flags & CONTROL != 0 {
+            let (number, heard) = numbers?;
+            return self.control(number, heard, data.get(at..)?, now, events);
+        }
+        if flags & OFFSET != 0 {
+            at += 2 + usize::from(half(data, at)?);
+        }
+        if session != self.ours.1 || self.stage != Stage::Open {
+            return None;
+        }
+        if numbers.is_some() {
+            self.counted.get_or_insert(0);
+        }
+        self.heard = now;
+        events.push(Event::Frame(data.get(at..)?.to_vec()));
+        Some(())
+    }
+
+    fn control(
+        &mut self,
+        number: u16,
+        heard: u16,
+        body: &[u8],
+        now: Instant,
+        events: &mut Vec<Event>,
+    ) -> Option<()> {
+        self.heard = now;
+        self.waiting
+            .retain(|one| one.number.wrapping_sub(heard) < 0x8000);
+        if body.is_empty() {
+            return None;
+        }
+        let ahead = number.wrapping_sub(self.wanted);
+        if ahead != 0 {
+            if ahead >= 0x8000 {
+                self.say(0, 0, &[], now, events);
+            }
+            return None;
+        }
+        let values = values(body)?;
+        self.wanted = self.wanted.wrapping_add(1);
+        let before = events.len();
+        self.obey(&values, now, events);
+        if !events[before..]
+            .iter()
+            .any(|event| matches!(event, Event::Send(_)))
+        {
+            self.say(0, 0, &[], now, events);
+        }
+        Some(())
+    }
+
+    fn obey(&mut self, values: &[(u16, &[u8])], now: Instant, events: &mut Vec<Event>) {
+        let kind = get(values, 0).and_then(|value| half(value, 0));
+        let number = |kind| get(values, kind).and_then(|value| half(value, 0));
+        match (kind, self.stage) {
+            (Some(STARTED), Stage::Starting) => {
+                if get(values, CHALLENGE).is_some() {
+                    events.push(Event::Down(Fault::TunnelPassword));
+                    return;
+                }
+                let Some(theirs) = number(TUNNEL).filter(|theirs| *theirs != 0) else {
+                    return;
+                };
+                self.theirs.0 = theirs;
+                self.stage = Stage::Calling;
+                self.say(CONNECTED, 0, &[], now, events);
+                let mut body = Vec::new();
+                put(&mut body, SESSION, &self.ours.1.to_be_bytes());
+                put(&mut body, 15, &1_u32.to_be_bytes());
+                self.say(CALL, 0, &body, now, events);
+            }
+            (Some(CALLED), Stage::Calling) => {
+                let Some(theirs) = number(SESSION).filter(|theirs| *theirs != 0) else {
+                    return;
+                };
+                self.theirs.1 = theirs;
+                self.stage = Stage::Open;
+                let mut body = Vec::new();
+                put(&mut body, 24, &1_000_000_000_u32.to_be_bytes());
+                put(&mut body, 19, &1_u32.to_be_bytes());
+                self.say(IN_CALL, theirs, &body, now, events);
+                events.push(Event::Open);
+            }
+            (Some(STOP | HANG_UP), stage) => {
+                let fault = match (stage, number(RESULT)) {
+                    (Stage::Open, _) | (_, None) => Fault::Ended,
+                    (_, Some(code)) => Fault::Refused(code),
+                };
+                events.push(Event::Down(fault));
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn tick(&mut self, now: Instant, events: &mut Vec<Event>) {
+        for one in &mut self.waiting {
+            if now < one.due {
+                continue;
+            }
+            if one.tries == TRIES {
+                events.push(Event::Down(Fault::Silent));
+                return;
+            }
+            one.tries += 1;
+            one.wait = (one.wait * 2).min(LONGEST);
+            one.due = now + one.wait;
+            one.data[10..12].copy_from_slice(&self.wanted.to_be_bytes());
+            events.push(Event::Send(one.data.clone()));
+        }
+        if self.stage == Stage::Open
+            && self.waiting.is_empty()
+            && now.duration_since(self.heard) >= QUIET
+        {
+            self.probe(now, events);
+        }
+    }
+
+    /// Asks whether the server is still there.
+    pub(crate) fn probe(&mut self, now: Instant, events: &mut Vec<Event>) {
+        if self.waiting.is_empty() {
+            self.say(HELLO, 0, &[], now, events);
+        }
+    }
+
+    pub(crate) fn close(&mut self, now: Instant, events: &mut Vec<Event>) {
+        let mut body = Vec::new();
+        put(&mut body, TUNNEL, &self.ours.0.to_be_bytes());
+        put(&mut body, RESULT, &[0, 1]);
+        self.say(STOP, 0, &body, now, events);
+    }
+}

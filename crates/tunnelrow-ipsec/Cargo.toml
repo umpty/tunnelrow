@@ -1,0 +1,25 @@
+[package]
+name = "tunnelrow-ipsec"
+description = "IKE and ESP without the kernel and without a socket"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+aes.workspace = true
+cbc.workspace = true
+crypto-bigint.workspace = true
+des.workspace = true
+getrandom.workspace = true
+hmac.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true

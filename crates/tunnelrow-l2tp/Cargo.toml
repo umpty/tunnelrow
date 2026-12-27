@@ -1,0 +1,21 @@
+[package]
+name = "tunnelrow-l2tp"
+description = "L2TP over IPsec without the kernel and without a socket"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+des.workspace = true
+md-5.workspace = true
+md4.workspace = true
+sha1.workspace = true
+thiserror.workspace = true
+tunnelrow-ipsec.workspace = true
+zeroize.workspace = true

@@ -1,0 +1,239 @@
+#!/usr/bin/env bash
+# Runs our L2TP over IPsec as root in namespaces of its own, against strongSwan or Libreswan with xl2tpd, and watches
+# the wire. Only for a container or a worker: it needs root, and makes namespaces called tl-*.
+set -uo pipefail
+
+probe=${1:?usage: live/l2tp <probe> <strongswan|libreswan>}
+kind=${2:-strongswan}
+work=$(mktemp -d)
+failed=0
+server=203.0.113.1
+export SECRET=a-shared-secret PASSWORD=a-password
+
+on() { local at=$1; shift; ip netns exec "tl-$at" "$@"; }
+try() { on home timeout 90 "$probe" "$server" "$@" 2>&1; }
+
+has() {
+  if [[ "$3" == *"$2"* ]]; then
+    echo "ok    $1"
+  else
+    echo "WRONG $1: expected \"$2\", got: $3"
+    [ -z "${GITHUB_ACTIONS:-}" ] || echo "::error title=$1::expected $2, got ${3//$'\n'/, }"
+    failed=1
+  fi
+}
+
+# Whether at least so many pings were sent, and all but the first and the last came back.
+answered() {
+  awk -v least="$1" '/^pings/ { yes = $2 >= least && $2 - $4 <= 3 } { all = all $0 " " } END { print yes ? "yes" : all }'
+}
+
+stop() {
+  for name in home nat1 net nat2 server; do
+    ip netns pids "tl-$name" 2> /dev/null | xargs --no-run-if-empty kill -9 || true
+  done
+}
+
+finish() {
+  [ "$failed" = 0 ] || tail -n 200 "$work"/*.log
+  stop
+  for name in home nat1 net nat2 server; do ip netns del "tl-$name" 2> /dev/null || true; done
+  rm -rf "$work"
+}
+trap finish EXIT
+
+wire() {
+  ip link add "tl$1$3" netns "tl-$1" type veth peer name "tl$3$1" netns "tl-$3"
+  ip -n "tl-$1" address add "$2" dev "tl$1$3"
+  ip -n "tl-$3" address add "$4" dev "tl$3$1"
+  ip -n "tl-$1" link set "tl$1$3" up
+  ip -n "tl-$3" link set "tl$3$1" up
+}
+
+for name in home nat1 net nat2 server; do
+  ip netns add "tl-$name"
+  ip -n "tl-$name" link set lo up
+  on "$name" sysctl -qw net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0 net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1
+done
+wire home 192.168.1.2/24 nat1 192.168.1.1/24
+wire nat1 192.0.2.2/24 net 192.0.2.1/24
+wire net 203.0.113.254/24 nat2 203.0.113.1/24
+wire nat2 10.9.9.1/24 server 10.9.9.2/24
+ip -n tl-home route add default via 192.168.1.1
+ip -n tl-nat1 route add default via 192.0.2.1
+ip -n tl-nat2 route add default via 203.0.113.254
+ip -n tl-server route add default via 10.9.9.1
+on nat1 iptables -t nat -A POSTROUTING -o tlnat1net -j MASQUERADE --random
+on nat2 iptables -t nat -A PREROUTING -i tlnat2net -p udp -m multiport --dports 500,4500 -j DNAT --to 10.9.9.2
+
+strongswan() {
+  mkdir -p "$work/etc/swanctl"
+  cat > /etc/swanctl/conf.d/tl.conf <<END
+connections {
+  l2tp {
+    version = 1
+    proposals = $1
+    encap = yes
+    dpd_delay = 0
+    rekey_time = ${3:-4h}
+    local { auth = psk
+      id = 10.9.9.2 }
+    remote { auth = psk
+      id = %any }
+    children { l2tp {
+      mode = transport
+      esp_proposals = $2
+      local_ts = dynamic[udp/1701]
+      remote_ts = dynamic[udp]
+      rekey_time = ${4:-1h}
+    } }
+  }
+}
+secrets { ike-any { secret = "$SECRET" } }
+END
+  on server /usr/lib/ipsec/charon --use-syslog no > "$work/charon.log" 2>&1 &
+  for _ in {1..50}; do ! on server swanctl --load-all > "$work/load.log" 2>&1 || return 0; sleep 0.1; done
+  echo "WRONG strongSwan does not start"
+  failed=1
+}
+
+libreswan() {
+  local ike=$1 esp=$2
+  cat > /etc/ipsec.conf <<END
+config setup
+  logfile=$work/pluto.log
+  uniqueids=no
+  ikev1-policy=accept
+conn l2tp
+  authby=secret
+  auto=add
+  keyexchange=ikev1
+  pfs=no
+  type=transport
+  ike=$ike
+  esp=$esp
+  left=10.9.9.2
+  leftprotoport=17/1701
+  right=%any
+  rightprotoport=17/%any
+  rightsubnet=vhost:%priv,%no
+  encapsulation=yes
+  dpddelay=0
+  ikelifetime=${3:-4h}
+  salifetime=${4:-1h}
+END
+  printf '%%any %%any : PSK "%s"\n' "$SECRET" > /etc/ipsec.secrets
+  rm -f /run/pluto/pluto.*
+  on server ipsec initnss > /dev/null 2>&1 || true
+  on server ipsec pluto --config /etc/ipsec.conf --nofork > "$work/pluto.out.log" 2>&1 &
+  for _ in {1..50}; do ! on server ipsec add l2tp > "$work/load.log" 2>&1 || return 0; sleep 0.1; done
+  echo "WRONG Libreswan does not start"
+  failed=1
+}
+
+xl2tpd() {
+  cat > "$work/xl2tpd.conf" <<END
+[global]
+port = 1701
+[lns default]
+ip range = 10.20.12.10-10.20.12.20
+local ip = 10.255.255.0
+require authentication = yes
+name = l2tpd
+pppoptfile = $work/options
+length bit = yes
+END
+  printf '%s\n' "$@" auth ms-dns\ 10.20.12.53 mtu\ 1400 mru\ 1400 noccp debug nodefaultroute \
+    "logfile $work/pppd.log" lcp-echo-interval\ 5 lcp-echo-failure\ 4 > "$work/options"
+  printf 'eva * "%s" *\n"OFFICE\\\\eva" * "%s" *\n' "$PASSWORD" "$PASSWORD" > /etc/ppp/chap-secrets
+  cp /etc/ppp/chap-secrets /etc/ppp/pap-secrets
+  mkdir -p /run/xl2tpd
+  on server /usr/sbin/xl2tpd -D -c "$work/xl2tpd.conf" -p "$work/xl2tpd.pid" > "$work/xl2tpd.log" 2>&1 &
+  sleep 0.5
+}
+
+begin() {
+  ip netns pids tl-server | xargs --no-run-if-empty kill -9
+  sleep 0.3
+  rm -f /run/charon.pid /var/run/charon.vici
+  "$kind" "$1" "$2" "${@:4}"
+  # shellcheck disable=SC2086
+  xl2tpd $3
+}
+
+watch_wire() {
+  on net tcpdump --immediate-mode -Ulnqi tlnetnat1 > "$work/wire" 2> "$work/tcpdump" &
+  watcher=$!
+  until grep -q listening "$work/tcpdump"; do sleep 0.05; done
+}
+others() {
+  sleep 0.3
+  kill "$watcher"
+  { grep -Ev "ARP|192.0.2.2.[0-9]+ > $server.4?500: |$server.4?500 > 192.0.2.2.[0-9]+: " "$work/wire" || true; } | tee /dev/stderr | wc -l
+}
+
+if [ "$kind" = strongswan ]; then
+  new=aes256-sha256-modp2048 newesp=aes256-sha256
+  old=3des-sha1-modp1024 oldesp=3des-sha1
+  middle=aes256-sha1-modp2048 middleesp=aes128-sha1
+else
+  new=aes256-sha2_256-modp2048 newesp=aes256-sha2_256
+  old=3des-sha1-modp1536 oldesp=3des-sha1
+  middle=aes256-sha1-modp2048 middleesp=aes128-sha1
+fi
+v2="refuse-pap refuse-chap refuse-mschap require-mschap-v2"
+up='Up(Given { address: 10.20.12.1'
+
+echo "== new ciphers"
+begin "$new" "$newesp" "$v2"
+watch_wire
+got=$(try eva ping=10.255.255.0 seconds=12)
+has "connects with MS-CHAPv2" "$up" "$got"
+has "the DNS server came along" "dns: [10.20.12.53]" "$got"
+has "it is not called weak" "weak=false" "$got"
+has "pings of every size come back" yes "$(answered 20 <<< "$got")"
+has "only IPsec was on the wire" 0 "$(others)"
+has "no packet was in pieces" 0 "$(grep -c frag "$work/wire")"
+has "a name with a domain" "$up" "$(try 'OFFICE\eva' seconds=6)"
+
+echo "== what the server refuses"
+has "a wrong password" "Refused(Password)" "$(PASSWORD=wrong try eva seconds=30)"
+has "an unknown user" "Refused(Password)" "$(try nobody seconds=30)"
+has "a wrong secret" "Refused(Ipsec(Secret))" "$(SECRET=wrong try eva seconds=60)"
+
+echo "== the server goes away"
+try eva ping=10.255.255.0 seconds=75 > "$work/away" &
+away=$!
+sleep 6
+ip netns pids tl-server | xargs --no-run-if-empty kill -9
+on server ip xfrm state flush
+on server ip xfrm policy flush
+sleep 35
+begin "$new" "$newesp" "$v2"
+wait "$away"
+got=$(cat "$work/away")
+has "it says so" "Lost(" "$got"
+has "it comes back by itself" "Lost(" "$(grep -B1 'Up(' <<< "$got" | tail -n 2 | head -n 1)"
+
+echo "== new keys"
+got=$(try eva ping=10.255.255.0 fast=400 seconds=40)
+has "we make new ones without losing a packet" yes "$(answered 150 <<< "$got")"
+has "the connection stays" 1 "$(grep -c 'Up(' <<< "$got")"
+begin "$new" "$newesp" "$v2" 25s 8s
+got=$(try eva ping=10.255.255.0 seconds=40)
+has "the server makes new ones without losing a packet" yes "$(answered 150 <<< "$got")"
+has "the connection stays" 1 "$(grep -c 'Up(' <<< "$got")"
+
+echo "== another way to prove the password"
+begin "$middle" "$middleesp" "refuse-chap refuse-mschap refuse-mschap-v2 require-pap"
+has "PAP" "$up" "$(try eva seconds=6)"
+begin "$middle" "$middleesp" "refuse-pap refuse-mschap refuse-mschap-v2 require-chap"
+has "CHAP" "$up" "$(try eva seconds=6)"
+
+echo "== a server with old ciphers only"
+begin "$old" "$oldesp" "$v2"
+has "it is refused" "Refused(Ipsec(Ciphers))" "$(try eva seconds=60)"
+got=$(try eva weak ping=10.255.255.0 seconds=8)
+has "it connects when that is allowed" "$up" "$got"
+has "it is called weak" "weak=true" "$got"
+exit "$failed"
