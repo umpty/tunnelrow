@@ -17,7 +17,7 @@ mod l2tp {
     use tunnelrow_core::settings::Settings;
     use tunnelrow_core::text::Name;
     use tunnelrow_core::wireguard;
-    use tunnelrow_lab::gateway::{PASSWORD, SECRET, USER};
+    use tunnelrow_lab::gateway::{Gateway, PASSWORD, SECRET, Said, USER};
     use tunnelrow_lab::world::{Setup, WHO, World, keys};
 
     const MACHINE: &str = "192.0.2.2";
@@ -91,9 +91,18 @@ mod l2tp {
         }
 
         fn add(&mut self, texts: BTreeMap<Purpose, SecretText>, via: Option<Id>) -> Id {
+            self.add_with(settings(), texts, via)
+        }
+
+        fn add_with(
+            &mut self,
+            settings: L2tp,
+            texts: BTreeMap<Purpose, SecretText>,
+            via: Option<Id>,
+        ) -> Id {
             let local = if via.is_some() { "10.2.0.2" } else { MACHINE };
             let device = Device::new(
-                settings(),
+                settings,
                 everything(),
                 texts,
                 GATEWAY.parse().unwrap(),
@@ -183,6 +192,34 @@ mod l2tp {
                 }
             }
             near
+        }
+
+        /// Changes how the server is, before the client comes.
+        fn change(&mut self, change: impl FnOnce(&mut Gateway)) {
+            let nothing = |gateway: &mut Gateway| {
+                change(gateway);
+                Said::default()
+            };
+            assert_eq!(self.world.with_gateway(nothing).len(), 0);
+        }
+
+        /// Lets the server say something by itself.
+        fn says(&mut self, id: Id, act: impl FnOnce(&mut Gateway) -> Said) {
+            let came = self.world.with_gateway(act);
+            assert_eq!(came.len(), 1);
+            for back in came {
+                let parsed = packet::parse(&back).unwrap();
+                let Some(Kind::Ports(from, _)) = packet::kind(&back, &parsed) else {
+                    panic!("a datagram")
+                };
+                let data = packet::datagram_data(&back, &parsed).unwrap().to_vec();
+                let from = SocketAddr::new(parsed.source, from);
+                let mut output = Vec::new();
+                self.engine.far(id, from, &data, self.now, &mut output);
+                // The same again changes nothing.
+                self.engine.far(id, from, &data, self.now, &mut output);
+                self.carry(output);
+            }
         }
 
         fn everything_through(&mut self, id: Id) {
@@ -391,7 +428,7 @@ mod l2tp {
     #[test]
     fn a_password_that_worked_is_not_forgotten_and_not_repeated() {
         let mut lab = Lab::new();
-        lab.world.busy(1);
+        lab.change(|gateway| gateway.busy = 1);
         let id = lab.add(known(SECRET, PASSWORD), None);
         assert_eq!(lab.asks(), Some(Purpose::Password));
         assert!(!lab.news.contains(&News::Refused(Purpose::Password)));
@@ -415,6 +452,75 @@ mod l2tp {
         // PPP, the call and the tunnel. The keys go when the server confirmed these.
         assert_eq!(output.len(), 3);
         assert_eq!(lab.state(id), State::Ended);
+    }
+
+    #[test]
+    fn a_server_may_ask_for_new_keys_and_whether_we_are_there() {
+        let mut lab = Lab::new();
+        let id = lab.add(known(SECRET, PASSWORD), None);
+        lab.everything_through(id);
+        for _ in 0..5 {
+            lab.says(id, Gateway::new_keys);
+            assert_eq!(lab.ask(b"who").unwrap(), GATEWAY.as_bytes());
+            lab.says(id, Gateway::are_you_there);
+            lab.wait(Duration::from_secs(1));
+        }
+        lab.wait(Duration::from_mins(5));
+        lab.change(|gateway| assert!(gateway.questions > 0));
+        assert_eq!(lab.state(id), State::Up);
+    }
+
+    #[test]
+    fn a_server_may_end_it() {
+        for everything in [false, true] {
+            let mut lab = Lab::new();
+            let id = lab.add(known(SECRET, PASSWORD), None);
+            lab.everything_through(id);
+            lab.says(id, |gateway| gateway.delete(everything));
+            // Without the agreement the keys of ESP are still good.
+            assert_eq!(lab.state(id) == State::Up, everything);
+            lab.wait(Duration::from_secs(10));
+            assert_eq!(lab.state(id), State::Up);
+            assert_eq!(lab.ask(b"who").unwrap(), GATEWAY.as_bytes());
+        }
+    }
+
+    #[test]
+    fn old_ciphers_are_only_for_a_vpn_that_may_use_them() {
+        let mut lab = Lab::new();
+        lab.change(|gateway| gateway.old = true);
+        let id = lab.add(known(SECRET, PASSWORD), None);
+        lab.wait(Duration::from_secs(4));
+        assert_eq!(lab.state(id), State::Ended);
+        let Some(News::Ended { reason }) = lab.news.last() else {
+            panic!("{:?}", lab.news)
+        };
+        assert!(reason.contains("ciphers"), "{reason}");
+
+        let old = L2tp {
+            old_ciphers: true,
+            ..settings()
+        };
+        let id = lab.add_with(old, known(SECRET, PASSWORD), None);
+        assert_eq!(lab.state(id), State::Up);
+        assert!(lab.engine.weak(id));
+        lab.everything_through(id);
+        let most = usize::from(lab.engine.mtu(id).unwrap()) - 28;
+        assert_eq!(lab.ask(&vec![b'x'; most]).unwrap(), GATEWAY.as_bytes());
+    }
+
+    #[test]
+    fn a_refusal_that_nobody_proved_is_not_the_end() {
+        let mut lab = Lab::new();
+        lab.change(|gateway| gateway.refuses = Some(29));
+        let id = lab.add(known(SECRET, PASSWORD), None);
+        lab.wait(Duration::from_secs(5));
+        assert_eq!(lab.state(id), State::Lost);
+        let told = |news: &News| matches!(news, News::Problem { reason } if reason.contains("29"));
+        assert!(lab.news.iter().any(told), "{:?}", lab.news);
+        lab.change(|gateway| gateway.refuses = None);
+        lab.wait(Duration::from_secs(40));
+        assert_eq!(lab.state(id), State::Up);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Takes the packets that a machine sends to the internet, and gives the ones that come back.
 
-use crate::gateway::Gateway;
+use crate::gateway::{Gateway, Said};
 use crate::web::Web;
 use boringtun::noise::rate_limiter::RateLimiter;
 use boringtun::noise::{Tunn, TunnResult};
@@ -127,13 +127,18 @@ impl World {
         });
     }
 
-    /// Lets the servers for L2TP refuse the right password so many times.
-    pub fn busy(&mut self, times: u8) {
-        for server in &mut self.servers {
-            if let Speech::L2tp(gateway) = &mut server.speech {
-                gateway.busy = times;
+    /// Lets a server for L2TP do something by itself. Gives what the machine gets of that.
+    pub fn with_gateway(&mut self, act: impl FnOnce(&mut Gateway) -> Said) -> Vec<Vec<u8>> {
+        let mut back = Vec::new();
+        for at in 0..self.servers.len() {
+            if let Speech::L2tp(gateway) = &mut self.servers[at].speech {
+                for (port, data) in act(gateway).datagrams {
+                    self.answer(at, port, &data, &mut back);
+                }
+                break;
             }
         }
+        back
     }
 
     pub fn name(&mut self, name: &str, address: &str) {

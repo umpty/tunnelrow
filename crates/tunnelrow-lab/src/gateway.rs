@@ -13,16 +13,15 @@ pub const USER: &str = "eva";
 pub const PASSWORD: &str = "a-password";
 
 const HASH: Hash = Hash::Sha1;
-const CIPHER: Cipher = Cipher::Aes256;
-const SUITE: Suite = Suite {
-    cipher: Cipher::Aes256,
-    check: Hash::Sha1,
-};
-const BLOCK: usize = 16;
 const UDP: u8 = 17;
 const NAT: [u8; 16] = [
     0x4a, 0x13, 0x1c, 0x81, 0x07, 0x03, 0x58, 0x45, 0x5c, 0x57, 0x28, 0xf2, 0x0e, 0x95, 0x45, 0x2f,
 ];
+
+const ALIVE: [u8; 16] = [
+    0xaf, 0xca, 0xd7, 0x13, 0x68, 0xa1, 0xf1, 0xc9, 0x6b, 0x86, 0x96, 0xfc, 0x77, 0x57, 0x01, 0x00,
+];
+const DOMAIN: [u8; 4] = [0, 0, 0, 1];
 
 #[derive(Default)]
 struct Keys {
@@ -40,6 +39,9 @@ struct Quick {
     last: Vec<u8>,
     pair: Pair,
 }
+
+/// New keys that the server asked for: the message, the nonce, the number and the end of the question.
+type Question = (u32, Vec<u8>, [u8; 4], Vec<u8>);
 
 #[derive(Default)]
 struct Call {
@@ -64,6 +66,14 @@ pub struct Gateway {
     closed: Option<u16>,
     /// How often it still refuses the right password, because it holds an old connection.
     pub busy: u8,
+    /// Only knows what was usual long ago.
+    pub old: bool,
+    /// Answers the first message with this refusal.
+    pub refuses: Option<u16>,
+    /// How often the client asked whether anybody is there.
+    pub questions: u32,
+    agreed: Option<Header>,
+    asked: Option<Question>,
 }
 
 /// What comes out of the server: datagrams for the client from one of its ports, and packets of the client.
@@ -107,22 +117,184 @@ impl Gateway {
             port: 1701,
             closed: None,
             busy: 0,
+            old: false,
+            refuses: None,
+            questions: 0,
+            agreed: None,
+            asked: None,
         }
+    }
+
+    fn suite(&self) -> Suite {
+        let cipher = if self.old {
+            Cipher::TripleDes
+        } else {
+            Cipher::Aes256
+        };
+        Suite {
+            cipher,
+            check: HASH,
+        }
+    }
+
+    fn block(&self) -> usize {
+        self.suite().cipher.block()
+    }
+
+    /// The transform for ESP that this server knows, with its number.
+    fn wanted(&self) -> (u8, Vec<(u16, u32)>) {
+        if self.old {
+            (3, vec![(4, 4), (5, 2)])
+        } else {
+            (12, vec![(4, 4), (5, 2), (6, 256)])
+        }
+    }
+
+    /// Something that the server says by itself.
+    fn inform(&mut self, kind: u8, body: Vec<u8>) -> Vec<u8> {
+        let message = u32::from_be_bytes(*random::<4>());
+        let payloads = wire::build(&[(kind, body)]);
+        let check = HASH.keyed(&self.keys.prove, &[&message.to_be_bytes(), &payloads]);
+        let mut whole = wire::build(&[(8, check.to_vec())]);
+        whole[0] = kind;
+        whole.extend(payloads);
+        let mut header = self.agreed.expect("it is connected");
+        (header.exchange, header.message, header.next) = (5, message, 8);
+        let data = self.encrypt(header, &self.start(message), whole);
+        [&[0; 4], &data[..]].concat()
+    }
+
+    fn cookies(&self) -> Vec<u8> {
+        let header = self.agreed.expect("it is connected");
+        [header.ours, header.theirs].concat()
+    }
+
+    /// Asks the client whether it is there.
+    pub fn are_you_there(&mut self) -> Said {
+        let body = [
+            &DOMAIN[..],
+            &[1, 16, 0x8d, 0x28],
+            &self.cookies(),
+            &[0, 0, 0, 9],
+        ]
+        .concat();
+        let data = self.inform(11, body);
+        Said {
+            datagrams: vec![(4500, data)],
+            packets: Vec::new(),
+        }
+    }
+
+    /// Takes back the keys of ESP, or the whole agreement.
+    pub fn delete(&mut self, everything: bool) -> Said {
+        let body = if everything {
+            [&DOMAIN[..], &[1, 16, 0, 1], &self.cookies()].concat()
+        } else {
+            let spi = self.pair.as_ref().map_or(0, Pair::ours);
+            [&DOMAIN[..], &[3, 4, 0, 1], &spi.to_be_bytes()].concat()
+        };
+        let data = self.inform(12, body);
+        Said {
+            datagrams: vec![(4500, data)],
+            packets: Vec::new(),
+        }
+    }
+
+    /// Asks for new keys, as a server does whose own clock is faster.
+    pub fn new_keys(&mut self) -> Said {
+        let message = u32::from_be_bytes(*random::<4>());
+        let (nonce, spi) = (random::<32>().to_vec(), *random::<4>());
+        let (id, attributes) = self.wanted();
+        let offer = wire::write_proposal(&Proposal {
+            number: 1,
+            protocol: 3,
+            spi: spi.to_vec(),
+            transforms: vec![wire::Transform {
+                number: 1,
+                id,
+                attributes,
+            }],
+        });
+        let own = [1, 17, 6, 165, 10, 9, 9, 2];
+        let payloads = wire::build(&[
+            (1, offer),
+            (10, nonce.clone()),
+            (5, own.to_vec()),
+            (5, own.to_vec()),
+        ]);
+        let check = HASH.keyed(&self.keys.prove, &[&message.to_be_bytes(), &payloads]);
+        let mut whole = wire::build(&[(8, check.to_vec())]);
+        whole[0] = 1;
+        whole.extend(payloads);
+        let mut header = self.agreed.expect("it is connected");
+        (header.exchange, header.message, header.next) = (32, message, 8);
+        let data = self.encrypt(header, &self.start(message), whole);
+        let last = data[data.len() - self.block()..].to_vec();
+        self.asked = Some((message, nonce, spi, last));
+        Said {
+            datagrams: vec![(4500, [&[0; 4], &data[..]].concat())],
+            packets: Vec::new(),
+        }
+    }
+
+    /// The end of what [`Gateway::new_keys`] began.
+    fn renewed(&mut self, mut header: Header, rest: &[u8], now: Instant) -> Option<Vec<u8>> {
+        let (message, nonce, spi, last) = self.asked.take()?;
+        let mut plain = rest.to_vec();
+        self.key().decrypt(&last, &mut plain).then_some(())?;
+        let payloads = wire::chain(8, &plain)?;
+        let theirs = wire::proposals(&body(&payloads, 1)?)?.first()?.spi.clone();
+        let nonces = [&nonce[..], &body(&payloads, 10)?].concat();
+        self.pair = Some(self.pair(&spi, &theirs, &nonces, now)?);
+        let check = HASH.keyed(&self.keys.prove, &[&[0], &message.to_be_bytes(), &nonces]);
+        header.next = 8;
+        let whole = wire::build(&[(8, check.to_vec())]);
+        Some(self.encrypt(header, &rest[rest.len() - self.block()..], whole))
+    }
+
+    fn pair(&self, ours: &[u8], theirs: &[u8], nonces: &[u8], now: Instant) -> Option<Pair> {
+        let number = |spi: &[u8]| u32::from_be_bytes(spi.try_into().expect("four bytes"));
+        Pair::new(
+            self.suite(),
+            (number(ours), &self.keyed(ours, nonces)),
+            (number(theirs), &self.keyed(theirs, nonces)),
+            now,
+            Duration::from_hours(1),
+        )
+    }
+
+    fn informed(&mut self, header: Header, rest: &[u8]) -> Option<Vec<u8>> {
+        let mut plain = rest.to_vec();
+        self.key()
+            .decrypt(&self.start(header.message), &mut plain)
+            .then_some(())?;
+        let payloads = wire::chain(8, &plain)?;
+        let notice = body(&payloads, 11)?;
+        // Are you there, and the answer to it.
+        if notice.get(6..8)? != [0x8d, 0x28] {
+            return None;
+        }
+        self.questions += 1;
+        let mut answer = notice;
+        answer[7] = 0x29;
+        let answer = self.inform(11, answer);
+        Some(answer[4..].to_vec())
     }
 
     fn key(&self) -> Key {
         // Longer than one round of the hash, so it is stretched as RFC 2409 says in appendix B.
         let one = HASH.keyed(&self.keys.hide, &[&[0]]);
         let two = HASH.keyed(&self.keys.hide, &[&one]);
-        Key::new(CIPHER, &[&one[..], &two[..]].concat()[..CIPHER.key()]).expect("a key")
+        let cipher = self.suite().cipher;
+        Key::new(cipher, &[&one[..], &two[..]].concat()[..cipher.key()]).expect("a key")
     }
 
     fn start(&self, message: u32) -> Vec<u8> {
-        HASH.of(&[&self.keys.last, &message.to_be_bytes()])[..BLOCK].to_vec()
+        HASH.of(&[&self.keys.last, &message.to_be_bytes()])[..self.block()].to_vec()
     }
 
     fn encrypt(&self, mut header: Header, last: &[u8], mut data: Vec<u8>) -> Vec<u8> {
-        data.resize(data.len().next_multiple_of(BLOCK), 0);
+        data.resize(data.len().next_multiple_of(self.block()), 0);
         assert!(self.key().encrypt(last, &mut data));
         header.flags = 1;
         header.message(&data)
@@ -159,15 +331,36 @@ impl Gateway {
                 let payloads = wire::chain(header.next, rest)?;
                 if let Some(offer) = body(&payloads, 1) {
                     self.offer = offer;
+                    let wanted = if self.old {
+                        vec![(1, 5), (2, 2), (4, 2), (3, 1)]
+                    } else {
+                        vec![(1, 7), (14, 256), (2, 2), (4, 14), (3, 1)]
+                    };
+                    let chosen = choose(&self.offer, 1, &wanted);
+                    let refused = self.refuses.or(chosen.is_none().then_some(14));
+                    if let Some(code) = refused {
+                        let [high, low] = code.to_be_bytes();
+                        header.exchange = 5;
+                        header.next = 11;
+                        let said = [&DOMAIN[..], &[1, 0, high, low]].concat();
+                        return Some(header.message(&wire::build(&[(11, said)])));
+                    }
                     header.theirs = *random::<8>();
-                    let wanted = [(1, 7), (14, 256), (2, 2), (4, 14), (3, 1)];
-                    let chosen = choose(&self.offer, 1, &wanted)?;
                     header.next = 1;
-                    let payloads = [(1, wire::write_proposal(&chosen)), (13, NAT.to_vec())];
+                    let payloads = [
+                        (1, wire::write_proposal(&chosen?)),
+                        (13, NAT.to_vec()),
+                        (13, ALIVE.to_vec()),
+                    ];
                     return Some(header.message(&wire::build(&payloads)));
                 }
                 let (theirs, nonce) = (body(&payloads, 4)?, body(&payloads, 10)?);
-                let (half, ours) = (Half::new(Group::Modp2048), random::<32>());
+                let group = if self.old {
+                    Group::Modp1024
+                } else {
+                    Group::Modp2048
+                };
+                let (half, ours) = (Half::new(group), random::<32>());
                 let shared = half.agree(&theirs)?;
                 let root = HASH.keyed(SECRET.as_bytes(), &[&nonce, &ours[..]]);
                 let round = |before: &[u8], number: u8| {
@@ -177,7 +370,7 @@ impl Gateway {
                 let derive = round(&[], 0);
                 let prove = round(&derive, 1);
                 let hide = round(&prove, 2);
-                let last = HASH.of(&[&theirs, &half.public])[..BLOCK].to_vec();
+                let last = HASH.of(&[&theirs, &half.public])[..self.block()].to_vec();
                 self.keys = Keys {
                     root: root.to_vec(),
                     derive,
@@ -210,11 +403,21 @@ impl Gateway {
                 let own = [1, 0, 0, 0, 10, 9, 9, 2];
                 let proof = check([ours, theirs], [cookies[1], cookies[0]], &own);
                 header.next = 5;
-                let last = &rest[rest.len() - BLOCK..];
+                let last = &rest[rest.len() - self.block()..];
                 let payloads = wire::build(&[(5, own.to_vec()), (8, proof)]);
                 let answer = self.encrypt(header, last, payloads);
-                self.keys.last = answer[answer.len() - BLOCK..].to_vec();
+                self.keys.last = answer[answer.len() - self.block()..].to_vec();
+                self.agreed = Some(header);
                 Some(answer)
+            }
+            (5, 1) => self.informed(header, rest),
+            (32, 1)
+                if self
+                    .asked
+                    .as_ref()
+                    .is_some_and(|asked| asked.0 == header.message) =>
+            {
+                self.renewed(header, rest, now)
             }
             (32, 1) => self.quick(header, rest, now),
             _ => None,
@@ -224,7 +427,7 @@ impl Gateway {
     fn keyed(&self, spi: &[u8], nonces: &[u8]) -> Secret {
         let mut out: Vec<u8> = Vec::new();
         let mut last: Vec<u8> = Vec::new();
-        while out.len() < SUITE.keys() {
+        while out.len() < self.suite().keys() {
             last = HASH
                 .keyed(&self.keys.derive, &[&last, &[3], spi, nonces])
                 .to_vec();
@@ -251,18 +454,14 @@ impl Gateway {
         }
         let payloads = wire::chain(8, &plain)?;
         let (offer, nonce) = (body(&payloads, 1)?, body(&payloads, 10)?);
-        let mut chosen = choose(&offer, 12, &[(4, 4), (5, 2), (6, 256)])?;
+        let mut chosen = {
+            let (id, wanted) = self.wanted();
+            choose(&offer, id, &wanted)?
+        };
         let (ours, spi) = (random::<32>(), *random::<4>());
         let theirs = std::mem::replace(&mut chosen.spi, spi.to_vec());
         let nonces = [&nonce, &ours[..]].concat();
-        let number = |spi: &[u8]| u32::from_be_bytes(spi.try_into().expect("four bytes"));
-        let pair = Pair::new(
-            SUITE,
-            (number(&spi), &self.keyed(&spi, &nonces)),
-            (number(&theirs), &self.keyed(&theirs, &nonces)),
-            now,
-            Duration::from_hours(1),
-        )?;
+        let pair = self.pair(&spi, &theirs, &nonces, now)?;
         let mut answer = vec![(1, wire::write_proposal(&chosen)), (10, ours.to_vec())];
         let named = payloads.iter().filter(|payload| payload.kind == 5);
         answer.extend(named.map(|payload| (5, payload.body.to_vec())));
@@ -273,10 +472,10 @@ impl Gateway {
         whole[0] = 1;
         whole.extend(answer);
         header.next = 8;
-        let data = self.encrypt(header, &rest[rest.len() - BLOCK..], whole);
+        let data = self.encrypt(header, &rest[rest.len() - self.block()..], whole);
         self.quick = Some(Quick {
             message: header.message,
-            last: data[data.len() - BLOCK..].to_vec(),
+            last: data[data.len() - self.block()..].to_vec(),
             pair,
         });
         Some(data)
