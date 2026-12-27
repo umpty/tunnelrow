@@ -242,14 +242,13 @@ impl Tunnel {
         }
         let values = values(body)?;
         self.wanted = self.wanted.wrapping_add(1);
-        let before = events.len();
-        self.obey(&values, now, events);
-        if !events[before..]
-            .iter()
-            .any(|event| matches!(event, Event::Send(_)))
-        {
+        let mut said = Vec::new();
+        self.obey(&values, now, &mut said);
+        // A server that ends it waits for this before it lets go.
+        if !said.iter().any(|event| matches!(event, Event::Send(_))) {
             self.say(0, 0, &[], now, events);
         }
+        events.extend(said);
         Some(())
     }
 
@@ -327,9 +326,25 @@ impl Tunnel {
     }
 
     pub(crate) fn close(&mut self, now: Instant, events: &mut Vec<Event>) {
+        if self.stage == Stage::Open {
+            let mut body = Vec::new();
+            put(&mut body, RESULT, &[0, 3]);
+            put(&mut body, SESSION, &self.ours.1.to_be_bytes());
+            self.say(HANG_UP, self.theirs.1, &body, now, events);
+        }
         let mut body = Vec::new();
         put(&mut body, TUNNEL, &self.ours.0.to_be_bytes());
         put(&mut body, RESULT, &[0, 1]);
         self.say(STOP, 0, &body, now, events);
+    }
+
+    /// True when the server has not said anything so far.
+    pub(crate) fn unanswered(&self) -> bool {
+        self.stage == Stage::Starting
+    }
+
+    /// True when the server confirmed everything that was said.
+    pub(crate) fn heard_all(&self) -> bool {
+        self.waiting.is_empty()
     }
 }

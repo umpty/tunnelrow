@@ -25,8 +25,10 @@ const ECHOED: u8 = 10;
 const MD5: u8 = 5;
 const MICROSOFT: u8 = 0x81;
 
+/// A server often starts its side only after the call stands, so the first message is lost.
+const FIRST_WAIT: Duration = Duration::from_millis(400);
 const WAIT: Duration = Duration::from_secs(2);
-const TRIES: u32 = 10;
+const TRIES: u32 = 12;
 /// After this many corrections both sides will never agree.
 const CORRECTIONS: u32 = 10;
 const USUAL: u16 = 1500;
@@ -153,7 +155,7 @@ impl Talk {
 
     fn repeat(&mut self, now: Instant, events: &mut Vec<Event>) {
         self.tries += 1;
-        self.due = now + WAIT;
+        self.due = now + if self.tries <= 4 { FIRST_WAIT } else { WAIT };
         let options = self.options.iter().map(|(kind, value)| (*kind, &value[..]));
         let body = message(REQUEST, self.id, &write_options(options));
         events.push(Event::Send(frame(self.protocol, &body)));
@@ -242,6 +244,14 @@ impl Ppp {
         };
         ppp.link.ask(now, events);
         ppp
+    }
+
+    pub(crate) fn close(&mut self, events: &mut Vec<Event>) {
+        if self.stage != Stage::Link {
+            self.link.id = self.link.id.wrapping_add(1);
+            let body = message(END, self.link.id, &[]);
+            events.push(Event::Send(frame(LINK, &body)));
+        }
     }
 
     pub(crate) fn packet(&self, packet: &[u8]) -> Option<Vec<u8>> {

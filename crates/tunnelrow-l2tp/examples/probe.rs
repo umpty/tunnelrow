@@ -1,9 +1,10 @@
 //! Connects over a plain socket, sends a ping of each size inside, and says what happened. For the lab only.
 //! With `fast` the clock of this side runs that much faster, so keys get old soon.
-//! `probe <server> <user> [weak] [name=<name>] [ping=<address>] [seconds=<n>] [fast=<n>]`, with SECRET and PASSWORD in the environment.
+//! `probe <server> <user> [weak] [name=<name>] [ping=<address>] [seconds=<n>] [fast=<n>]
+//! [port=<own port>] [rude] [trace]`, with SECRET and PASSWORD in the environment.
 
 use std::io::Write;
-use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
 use tunnelrow_l2tp::{Client, Config, Output, Secret, State};
 
@@ -34,6 +35,7 @@ fn ping(from: Ipv4Addr, to: Ipv4Addr, size: u16, number: u16) -> Vec<u8> {
     packet
 }
 
+#[expect(clippy::too_many_lines, reason = "it is read from top to bottom")]
 fn main() -> std::io::Result<()> {
     let words: Vec<String> = std::env::args().skip(1).collect();
     let value = |name: &str| {
@@ -42,7 +44,8 @@ fn main() -> std::io::Result<()> {
     };
     let secret = |name| Secret::new(std::env::var(name).unwrap_or_default().into_bytes());
     let server: IpAddr = words[0].parse().map_err(std::io::Error::other)?;
-    let socket = UdpSocket::bind("0.0.0.0:0")?;
+    let port = value("port=").unwrap_or_else(|| "0".to_owned());
+    let socket = UdpSocket::bind(format!("0.0.0.0:{port}"))?;
     socket.set_read_timeout(Some(Duration::from_millis(50)))?;
     let look = UdpSocket::bind("0.0.0.0:0")?;
     look.connect((server, 500))?;
@@ -53,6 +56,17 @@ fn main() -> std::io::Result<()> {
         .unwrap_or(1);
     let start = Instant::now();
     let clock = || start + start.elapsed() * fast;
+    let trace = words.iter().any(|word| word == "trace");
+    let note = |way: &str, other: SocketAddr, size: usize| {
+        if trace {
+            let after = start.elapsed().as_secs_f32();
+            let _ = writeln!(
+                std::io::stdout(),
+                "{after:7.2} {way:3} {} {size}",
+                other.port()
+            );
+        }
+    };
     let mut client = Client::new(
         Config {
             server,
@@ -77,6 +91,7 @@ fn main() -> std::io::Result<()> {
     while Instant::now() < end {
         let mut out = Vec::new();
         if let Ok((length, from)) = socket.recv_from(&mut buffer) {
+            note("in", from, length);
             client.receive(&buffer[..length], from, clock(), &mut out);
         }
         client.tick(clock(), &mut out);
@@ -91,25 +106,50 @@ fn main() -> std::io::Result<()> {
         }
         for one in out {
             match one {
-                Output::Send { to, data } => drop(socket.send_to(&data, to)?),
+                Output::Send { to, data } => {
+                    note("out", to, data.len());
+                    socket.send_to(&data, to)?;
+                }
                 Output::Receive(packet) if packet.get(20) == Some(&0) => came += 1,
                 Output::Receive(_) => {}
             }
         }
         if before.as_ref() != Some(client.state()) {
             before = Some(client.state().clone());
-            writeln!(say, "{:?} weak={}", client.state(), client.weak())?;
+            let after = start.elapsed().as_secs_f32();
+            writeln!(
+                say,
+                "{:?} weak={} after {after:.1} s",
+                client.state(),
+                client.weak()
+            )?;
         }
         if matches!(client.state(), State::Refused(_)) {
             break;
         }
     }
+    if words.iter().any(|word| word == "rude") {
+        return writeln!(say, "gone without a word");
+    }
     let mut out = Vec::new();
     client.close(clock(), &mut out);
-    for one in out {
-        if let Output::Send { to, data } = one {
-            socket.send_to(&data, to)?;
+    let mut gone = false;
+    let end = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < end {
+        for one in out.drain(..) {
+            if let Output::Send { to, data } = one {
+                note("out", to, data.len());
+                socket.send_to(&data, to)?;
+            }
         }
+        if gone {
+            break;
+        }
+        if let Ok((length, from)) = socket.recv_from(&mut buffer) {
+            note("in", from, length);
+            client.receive(&buffer[..length], from, clock(), &mut out);
+        }
+        gone = client.leave(clock(), &mut out);
     }
     writeln!(say, "pings {asked} answers {came}")
 }

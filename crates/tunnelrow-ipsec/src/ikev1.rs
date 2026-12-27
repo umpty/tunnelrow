@@ -31,6 +31,7 @@ const SECONDS: u32 = 1;
 const NO_PROPOSAL: u16 = 14;
 const LAST_ERROR: u16 = 8192;
 const LIFETIME: u16 = 24576;
+const FIRST_CONTACT: u16 = 24578;
 const ARE_YOU_THERE: u16 = 36136;
 const I_AM: u16 = 36137;
 
@@ -53,6 +54,10 @@ const ALIVE: [u8; 16] = [
 
 const FIRST_WAIT: Duration = Duration::from_secs(1);
 const TRIES: u32 = 4;
+/// The first message is repeated more often, and at an even pace: some servers do not listen for a while after a
+/// goodbye, and nobody wants to wait longer than that.
+const STEADY: Duration = Duration::from_secs(2);
+const STEADY_TRIES: u32 = 15;
 const IKE_LIFE: Duration = Duration::from_hours(8);
 const ESP_LIFE: Duration = Duration::from_hours(1);
 const LEAST_LIFE: Duration = Duration::from_secs(10);
@@ -70,8 +75,12 @@ const MOST_PAIRS: usize = 8;
 /// What the keys are for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protect {
-    /// Packets between the two machines themselves, of one protocol and one port on both sides.
-    Transport { protocol: u8, port: u16 },
+    /// Packets between the two machines themselves, of one protocol and one port on each side.
+    Transport {
+        protocol: u8,
+        ours: u16,
+        theirs: u16,
+    },
 }
 
 #[derive(Clone)]
@@ -262,6 +271,7 @@ struct Pending {
     due: Instant,
     wait: Duration,
     tries: u32,
+    steady: bool,
 }
 
 impl Pending {
@@ -276,6 +286,7 @@ impl Pending {
             due: now + FIRST_WAIT,
             wait: FIRST_WAIT,
             tries: 1,
+            steady: false,
         }
     }
 
@@ -284,11 +295,11 @@ impl Pending {
         if now < self.due {
             return true;
         }
-        if self.tries == TRIES {
+        if self.tries == if self.steady { STEADY_TRIES } else { TRIES } {
             return false;
         }
         self.tries += 1;
-        self.wait *= 2;
+        self.wait = if self.steady { STEADY } else { self.wait * 2 };
         self.due = now + self.wait;
         out.push(Output::Send {
             to: self.to,
@@ -348,6 +359,8 @@ struct First {
     pending: Pending,
     /// What somebody said who did not prove to be the server.
     hint: Option<Fault>,
+    /// There is an agreement already, that this one follows.
+    again: bool,
 }
 
 /// An agreement that new keys for ESP can be made under.
@@ -587,7 +600,7 @@ impl Agreement {
 }
 
 impl First {
-    fn new(config: &Config, now: Instant, out: &mut Vec<Output>) -> Self {
+    fn new(config: &Config, again: bool, now: Instant, out: &mut Vec<Output>) -> Self {
         let header = Header {
             ours: *random::<8>(),
             theirs: [0; 8],
@@ -626,8 +639,12 @@ impl First {
             nat: None,
             alive: false,
             life: IKE_LIFE,
-            pending: Pending::new(to, data, now, out),
+            pending: Pending {
+                steady: true,
+                ..Pending::new(to, data, now, out)
+            },
             hint: None,
+            again,
         }
     }
 
@@ -732,7 +749,11 @@ impl First {
                     },
                 );
                 let proof = fresh.proof(offer.hash, &self.header, &self.offer, &identity, true);
-                let body = wire::build(&[(IDENTITY, identity), (HASH, proof.to_vec())]);
+                let mut payloads = vec![(IDENTITY, identity), (HASH, proof.to_vec())];
+                if !self.again {
+                    payloads.push(self.first_contact());
+                }
+                let body = wire::build(&payloads);
                 let header = Header {
                     next: IDENTITY,
                     ..self.header
@@ -769,6 +790,17 @@ impl First {
         }
     }
 
+    /// Whatever the server still has of this machine is from before, and in the way.
+    fn first_contact(&self) -> (u8, Vec<u8>) {
+        let notice = wire::write_notice(&Notice {
+            protocol: ISAKMP,
+            kind: FIRST_CONTACT,
+            spi: &[self.header.ours, self.header.theirs].concat(),
+            data: &[],
+        });
+        (NOTICE, [&DOMAIN[..], &notice].concat())
+    }
+
     /// Why it did not work, once it is clear that it does not.
     fn fault(&self) -> Fault {
         match (&self.hint, &self.step) {
@@ -791,7 +823,7 @@ fn number() -> u32 {
 
 impl Session {
     pub fn new(config: Config, now: Instant, out: &mut Vec<Output>) -> Self {
-        let first = First::new(&config, now, out);
+        let first = First::new(&config, false, now, out);
         Self {
             config,
             first: Some(first),
@@ -808,6 +840,15 @@ impl Session {
             number: number(),
             retry: None,
         }
+    }
+
+    /// Protects something else from now on, under the same agreement. Until the server took it, nothing can be sent.
+    pub fn protect(&mut self, protect: Protect, now: Instant, out: &mut Vec<Output>) {
+        self.config.protect = protect;
+        for pair in &mut self.pairs {
+            pair.replaced.get_or_insert(now);
+        }
+        self.ask(now, out);
     }
 
     pub fn state(&self) -> State {
@@ -919,7 +960,7 @@ impl Session {
             && !self.agreement.as_ref().is_some_and(young)
             && self.retry.is_none_or(|retry| now >= retry)
         {
-            self.first = Some(First::new(&self.config, now, out));
+            self.first = Some(First::new(&self.config, true, now, out));
         }
     }
 
@@ -984,7 +1025,11 @@ impl Session {
         };
         let (message, spi) = (number(), number());
         let nonce = random::<32>();
-        let Protect::Transport { protocol, port } = self.config.protect;
+        let Protect::Transport {
+            protocol,
+            ours,
+            theirs,
+        } = self.config.protect;
         let nat = agreement.nat;
         let transforms = suites(self.config.weak)
             .into_iter()
@@ -1007,8 +1052,8 @@ impl Session {
             &[
                 (SA, offer),
                 (NONCE, nonce.to_vec()),
-                (IDENTITY, address_identity(local, protocol, port)),
-                (IDENTITY, address_identity(server, protocol, port)),
+                (IDENTITY, address_identity(local, protocol, ours)),
+                (IDENTITY, address_identity(server, protocol, theirs)),
                 (nat.original(), original(local)),
                 (nat.original(), original(server)),
             ],
@@ -1362,8 +1407,8 @@ impl Session {
                     self.ask(now, out);
                 }
             }
-            Some(_) => self.first = Some(First::new(&self.config, now, out)),
-            None if due => self.first = Some(First::new(&self.config, now, out)),
+            Some(_) => self.first = Some(First::new(&self.config, true, now, out)),
+            None if due => self.first = Some(First::new(&self.config, true, now, out)),
             None => {}
         }
     }
