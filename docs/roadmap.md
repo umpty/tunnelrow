@@ -1,23 +1,14 @@
 # Roadmap
 
-Each milestone is a program someone can use. Milestones are finished in order.
-
-## 0.1
-
-Status: not started
-
-Adds:
-
-Leaves out:
-
-Done when:
-
-## 0.2
-
-Status: not started
-
-Adds:
-
-Leaves out:
-
-Done when:
+| Milestone | Adds | Leaves out |
+|---|---|---|
+| 1. One VPN | Service, WireGuard files, folders and zips, command line, Linux and macOS | Rules |
+| 2. Several at once | Rules for networks, the guard against leaks and its three choices | Domains, applications |
+| 3. Chains | One VPN through others, up to four | |
+| 4. Window | A window and a menu in the bar | |
+| 5. OpenVPN | `.ovpn` files with certificates, user name and password | |
+| 6. SSL VPNs | Those that openconnect speaks, first the one of FortiGate, with one-time codes | A check that wants a managed machine |
+| 7. IPsec | IKEv2, and L2TP where the system allows it | |
+| 8. Domains and applications | Rules for names, then for programs | |
+| 9. Hopping | Another VPN of a group after some time, or when one stops | |
+| 10. Windows | The same on Windows | |

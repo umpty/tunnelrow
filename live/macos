@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+# Installs the service of tunnelrow on a Mac and watches a fake network card while VPNs come, drop and crash.
+# Only for a virtual Mac or a worker: it needs sudo, and replaces the default route.
+set -euo pipefail
+
+program=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+internet=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+work=$(mktemp -d)
+failed=0
+installed=/Library/PrivilegedHelperTools/tunnelrow
+old=$(route -n get default | awk '$1 == "gateway:" { print $2 }')
+
+tr() { "$program" "$@"; }
+get() { curl --silent --max-time "${2:-5}" "http://$1/" || echo nothing; }
+size() { curl --silent --max-time 60 --output /dev/null --write-out '%{size_download}' "http://$1"; }
+
+is() {
+  if [ "$2" = "$3" ]; then
+    echo "ok    $1"
+  else
+    echo "WRONG $1: expected \"$2\", got \"$3\""
+    failed=1
+  fi
+}
+
+network() {
+  netstat -rn | awk '$3 !~ /L/ { print $1, $2, $4 }' | sort -u
+  ifconfig -l
+  scutil --dns
+  sudo pfctl -a 'com.apple/tunnelrow' -s rules 2> /dev/null
+}
+
+same() {
+  network > "$work/now"
+  if diff "$work/before" "$work/now"; then
+    echo "ok    $1"
+  else
+    echo "WRONG $1"
+    failed=1
+  fi
+}
+
+order() { echo "$1" >&3; }
+
+watch_wire() {
+  order clear
+  sleep 0.5
+}
+
+leaked() {
+  sleep 0.5
+  sed -n '/^cleared$/h; /^cleared$/!H; ${x;p;}' "$work/wire" | { grep '^wire' || true; } | { grep -Ev "$1" || true; } | tee /dev/stderr | wc -l | awk '{ print $1 }'
+}
+
+wait_for() {
+  for _ in {1..60}; do [ "$(get 198.51.100.1 1)" != "$1" ] || return 0; done
+}
+
+finish() {
+  code=$?
+  [ "$code" = 0 ] || { echo "== log"; route -n get -ifscope feth0 203.0.113.1; sudo pfctl -vs rules -a com.apple/tunnelrow | grep -A1 51820; cat /Library/Logs/tunnelrow.log; tr --json status; sudo pfctl -a com.apple/tunnelrow -s rules; netstat -rnf inet; tail -40 "$work/wire"; } 2>&1 || true
+  sudo "$program" service uninstall --forget || true
+  sudo route -qn delete default > /dev/null || true
+  sudo route -qn add default "$old" > /dev/null || true
+  sudo pkill -9 -f "$internet" || true
+  sudo ifconfig feth0 destroy || true
+  sudo ifconfig feth1 destroy || true
+  rm -rf "$work"
+}
+trap finish EXIT
+
+csrutil status
+sudo ifconfig feth0 create
+sudo ifconfig feth1 create
+sudo ifconfig feth0 peer feth1
+sudo ifconfig feth0 inet 192.0.2.2/24 up
+sudo ifconfig feth0 inet6 2001:db8::2 prefixlen 64
+sudo ifconfig feth1 up
+mkfifo "$work/orders"
+sudo "$internet" feth1 < "$work/orders" > "$work/wire" 2>&1 &
+exec 3> "$work/orders"
+sudo route -qn delete default > /dev/null
+sudo route -qn add default 192.0.2.1 > /dev/null
+sudo route -qn add -inet6 default 2001:db8::fe > /dev/null
+wait_for 192.0.2.2
+for _ in {1..30}; do [ "$(get '[2001:db8:f::1]' 1)" != 2001:db8::2 ] || break; sleep 0.5; done
+is "goes directly at first" 192.0.2.2 "$(get 198.51.100.1)"
+is "IPv6 goes directly at first" 2001:db8::2 "$(get '[2001:db8:f::1]')"
+watch_wire
+get 198.51.100.1 > /dev/null
+is "the watcher sees what goes directly" 1 "$(leaked nothing 2> /dev/null)"
+network > "$work/before"
+
+key() { "$internet" key "$1" "$2"; }
+file() {
+  printf '[Interface]\nPrivateKey = %s\nAddress = 10.2.0.2/32\nDNS = 10.2.0.1\nPostUp = touch %s/ran\n[Peer]\nPublicKey = %s\nEndpoint = %s:51820\nAllowedIPs = 0.0.0.0/0\n' \
+    "$(key private "$((100 + $1))")" "$work" "$(key public "$1")" "$2" > "$work/$3.conf"
+}
+file 1 203.0.113.1 one
+file 2 203.0.114.1 two
+file 1 one.example.com one-name
+file 2 two.example.com two-name
+
+echo "== one VPN"
+sudo "$program" service install
+same "nothing changes while everything is off"
+is "the copy belongs to root" "root wheel -rwxr-xr-x" "$(stat -f '%Su %Sg %Sp' "$installed")"
+tr import "$work"/*.conf > /dev/null 2>&1
+tr on one
+is "goes out at the server" 203.0.113.1 "$(get 198.51.100.1)"
+watch_wire
+is "names are looked up inside" 203.0.113.1 "$(get web.example.com)"
+is "IPv6 does not go around a VPN without it" nothing "$(get '[2001:db8:f::1]')"
+bound() { python3 -c "import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(1); s.setsockopt(0, 25, socket.if_nametoindex('feth0')); s.sendto(b'x', ('$1', $2)); print(s.recv(99).decode())" 2> /dev/null || echo nothing; }
+is "a program that picks the network card is stopped" nothing "$(bound 198.51.100.1 7)"
+is "a large file comes through" 20000000 "$(size 198.51.100.1/size/20000000)"
+is "nothing else was on the wire" 0 "$(leaked '> 203.0.113.1 17')"
+
+is "the exit address is that of the server" 203.0.113.1 "$(tr exit one)"
+is "another user is refused" "tunnelrow: the service of tunnelrow belongs to another user of this machine" "$(sudo -u nobody "$installed" status 2>&1 || true)"
+
+echo "== the server is gone"
+order "off 203.0.113.1"
+watch_wire
+is "traffic stops" nothing "$(get 198.51.100.1 2)"
+is "IPv6 stops" nothing "$(get '[2001:db8:f::1]' 2)"
+is "names stop" nothing "$(get web.example.com 2)"
+sleep 16
+is "it says so" lost "$(tr --json status | plutil -extract lines.0.condition raw -)"
+is "still nothing gets out" nothing "$(get 198.51.100.1 2)"
+is "nothing leaked" 0 "$(leaked '> 203.0.113.1 17')"
+order "on 203.0.113.1"
+wait_for 203.0.113.1
+is "it comes back by itself" 203.0.113.1 "$(get 198.51.100.1)"
+
+echo "== the service is killed"
+crash() {
+  sudo mv "$installed" "$installed.away"
+  sudo pkill -9 -f "$installed service run"
+  sleep 0.5
+}
+watch_wire
+crash
+is "it is really gone" 0 "$(pgrep -f "$installed service run" | wc -l | awk '{ print $1 }')"
+is "nothing gets out" nothing "$(get 198.51.100.1 2)"
+is "IPv6 neither" nothing "$(get '[2001:db8:f::1]' 2)"
+is "names neither" nothing "$(get web.example.com 2)"
+sudo mv "$installed.away" "$installed"
+sudo launchctl kickstart system/io.github.umpty.tunnelrow
+wait_for 203.0.113.1
+is "the VPN is back with the service" 203.0.113.1 "$(get 198.51.100.1)"
+sudo pkill -9 -f "$installed service run"
+wait_for 203.0.113.1
+is "macOS starts it again by itself" 203.0.113.1 "$(get 198.51.100.1)"
+is "nothing leaked" 0 "$(leaked '> 203.0.113.1 17')"
+tr off one
+same "the network is as before"
+is "goes directly again" 192.0.2.2 "$(get 198.51.100.1)"
+tr on one
+crash
+sudo "$program" service repair
+same "the network is as before after a repair without the service"
+sudo mv "$installed.away" "$installed"
+sudo launchctl kickstart system/io.github.umpty.tunnelrow
+for _ in {1..50}; do ! tr status > /dev/null 2>&1 || break; sleep 0.1; done
+tr off --all
+
+echo "== servers by name"
+tr on one-name
+is "goes out at the server" 203.0.113.1 "$(get 198.51.100.1)"
+
+echo "== another network"
+sudo ifconfig feth0 inet 192.0.2.2 delete
+sudo ifconfig feth0 inet 192.0.2.9/24
+sudo route -qn delete default > /dev/null || true
+sudo route -qn add default 192.0.2.1 > /dev/null
+wait_for 203.0.113.1
+is "it goes on" 203.0.113.1 "$(get 198.51.100.1)"
+sudo "$program" service uninstall
+is "nothing of it is left" "" "$(ls -d "$installed" /Library/LaunchDaemons/io.github.umpty.tunnelrow.plist /var/run/tunnelrow/control 2> /dev/null)"
+is "no rule of it is left" "" "$(sudo pfctl -a com.apple/tunnelrow -s rules 2> /dev/null)"
+is "goes directly" 192.0.2.9 "$(get 198.51.100.1)"
+is "no script ran" no "$([ -e "$work/ran" ] && echo yes || echo no)"
+is "no key is in the log" 0 "$(grep -c -F -e "$(key private 101)" -e "$(key private 102)" /Library/Logs/tunnelrow.log || true)"
+exit "$failed"

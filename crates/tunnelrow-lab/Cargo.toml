@@ -1,0 +1,21 @@
+[package]
+name = "tunnelrow-lab"
+description = "A small internet for the tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+boringtun.workspace = true
+smoltcp.workspace = true
+tunnelrow-core.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true

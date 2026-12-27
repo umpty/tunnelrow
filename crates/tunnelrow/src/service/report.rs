@@ -1,0 +1,123 @@
+//! What the service says about itself.
+
+use super::{Answer, Condition, Instant, IpAddr, Kind, Line, Name, Reply, Service, State, Status};
+use tunnelrow_core::control::Hop;
+
+impl Service {
+    pub(super) fn which(&self, address: IpAddr) -> Reply {
+        match self.table().find(address) {
+            Some(entry) => Reply::Which(Answer {
+                address,
+                network: entry.network,
+                way: entry.way.clone(),
+                reason: entry.reason.clone(),
+                guarded: entry.guarded,
+            }),
+            None => Reply::Refused {
+                reason: "nothing is decided about this address".to_owned(),
+            },
+        }
+    }
+
+    pub(super) fn condition(&self, hop: &Name) -> Condition {
+        let Some(node) = self.nodes.get(hop) else {
+            return Condition::Off;
+        };
+        match (node.id, node.state) {
+            (None, _) if self.link.interface.is_none() => Condition::Waiting,
+            (None, _) if node.servers.iter().any(Option::is_none) => Condition::LookingUp,
+            (Some(_), Some(State::Up)) => Condition::On,
+            (_, Some(State::Lost)) => Condition::Lost,
+            _ => Condition::Connecting,
+        }
+    }
+
+    pub(super) fn line(&self, name: &Name, hops: Vec<Name>) -> Line {
+        let on = self.store.on().contains(name);
+        let way = if hops.is_empty() {
+            vec![name.clone()]
+        } else {
+            hops.clone()
+        };
+        let worst = |conditions: Vec<Condition>| {
+            use Condition::{Connecting, LookingUp, Lost, On, Waiting};
+            [Waiting, Lost, LookingUp, Connecting, On]
+                .into_iter()
+                .find(|condition| conditions.contains(condition))
+        };
+        let condition = if on {
+            worst(way.iter().map(|hop| self.condition(hop)).collect()).unwrap_or(Condition::Off)
+        } else {
+            Condition::Off
+        };
+        let last = way
+            .last()
+            .and_then(|last| self.nodes.get(last))
+            .filter(|_| on);
+        let id = last.and_then(|node| node.id);
+        let traffic = id.and_then(|id| self.engine.traffic(id));
+        let profile = self.store.profile(name);
+        let servers = profile.map(|profile| {
+            let Kind::WireGuard(wireguard) = &profile.kind;
+            wireguard
+                .peers
+                .iter()
+                .map(|peer| peer.endpoint.to_string())
+                .collect()
+        });
+        Line {
+            name: name.clone(),
+            group: profile.and_then(|profile| profile.group.clone()),
+            kind: if hops.is_empty() {
+                "wireguard"
+            } else {
+                "chain"
+            }
+            .to_owned(),
+            hops: hops
+                .into_iter()
+                .map(|name| Hop {
+                    condition: if on {
+                        self.condition(&name)
+                    } else {
+                        Condition::Off
+                    },
+                    name,
+                })
+                .collect(),
+            servers: servers.unwrap_or_default(),
+            condition,
+            agreed: id
+                .and_then(|id| self.engine.health(id, Instant::now())?.agreed)
+                .map(|agreed| agreed.as_secs()),
+            received: traffic.map_or(0, |traffic| traffic.received),
+            sent: traffic.map_or(0, |traffic| traffic.sent),
+            problem: way
+                .iter()
+                .filter(|_| on)
+                .find_map(|hop| self.nodes.get(hop)?.problem.clone()),
+        }
+    }
+
+    pub(super) fn status(&self) -> Status {
+        let vpns = self
+            .store
+            .profiles()
+            .iter()
+            .map(|profile| self.line(&profile.name, Vec::new()));
+        let chains = self
+            .store
+            .settings()
+            .chains
+            .iter()
+            .map(|chain| self.line(&chain.name, chain.hops.clone()));
+        Status {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            lines: vpns.chain(chains).collect(),
+            network: self.link.interface.clone(),
+            guarded: self.guarded,
+            dns_outside: self.dns_outside,
+            problem: self.problem.clone(),
+        }
+    }
+}

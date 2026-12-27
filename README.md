@@ -4,37 +4,65 @@
 
 Runs several VPNs at the same time, each for its own part of the traffic, also one through another.
 
-Not released yet.
+Not released yet, see the [roadmap](docs/roadmap.md). Today it runs WireGuard files from the command line, on Linux and macOS. Each VPN carries the networks that its file names. Rules, chains and a window come next.
 
 ## Install and update
 
-Linux and macOS:
-
 ```sh
 curl -fsSL https://raw.githubusercontent.com/umpty/install/main/install.sh | sh -s -- tunnelrow
+sudo tunnelrow service install
 ```
 
-Windows:
+The same two commands update it. With Homebrew: `brew install umpty/tap/tunnelrow` and `brew upgrade`, then the second line again.
 
-```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/umpty/install/main/install.ps1))) -Name tunnelrow
-```
+The second line copies the program to a place that only root can write, and lets the system run it. It serves the user who typed `sudo`, and nobody else. Linux needs systemd, `ip` and `nft`.
 
-Run the same command again to update. With Homebrew: `brew install umpty/tap/tunnelrow` and `brew upgrade`.
+`sudo tunnelrow service uninstall` stops it, puts the network back and removes it. Your VPNs stay, unless you add `--forget`.
 
 ## Usage
 
 ```sh
-tunnelrow
+tunnelrow import ~/Downloads/nl-1.conf
+tunnelrow on nl-1
+tunnelrow status
+tunnelrow off nl-1
 ```
+
+`import` also takes a folder or a zip with files, and `-` for standard input. Nothing in a file is ever run: scripts such as `PostUp` are shown and left out.
+
+| Command | |
+|---|---|
+| `import <file> --name home --group work` | Adds VPNs. `--replace` takes the place of one with the same name |
+| `on <name>`, `off <name>`, `off --all` | Several can be on. They are on again after a restart |
+| `status` | Every VPN and what it does |
+| `exit <name>` | From which address the VPN lets traffic out. This asks a public DNS server |
+| `remove <name>` | Removes a VPN and its keys |
+
+`--json` writes one document. Exit codes: 0 done, 1 not done, 2 wrong usage, 3 switched on and not connected yet.
+
+### When a VPN drops
+
+What belongs in a VPN that is on does not leave in another way. That holds when its server disappears, when the service crashes, for IPv6 and for the DNS. The traffic waits until the VPN is back, or until you switch it off. Your own local network stays reachable. On Linux a test counts the packets on the wire for each of these. On macOS that test has not passed yet.
+
+The system starts the service again after a crash. If it does not come back, this puts the network as it was:
+
+```sh
+sudo tunnelrow service repair
+```
+
+**When the machine starts**, there is no protection until the service runs. On Linux it starts before the network. On macOS nothing guarantees that order, so programs that start early may send something in the open.
+
+### Next to other programs
+
+A VPN for everything also stops the connection of another VPN program to its own server. Leave one of the two off.
+
+### Keys
+
+Keys are in one file that only root can read. They are never shown again, also not in a log or a message.
 
 ## Development
 
-```sh
-make check
-```
-
-See [CONTRIBUTING.md](CONTRIBUTING.md).
+`make check` runs what CI runs. See [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/architecture.md](docs/architecture.md).
 
 ## License
 

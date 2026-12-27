@@ -1,0 +1,241 @@
+//! Everything that is written goes through here.
+
+use std::fmt::Write as _;
+use std::io::{self, ErrorKind, Write};
+use std::net::IpAddr;
+use tunnelrow_client::bring::Outcome;
+use tunnelrow_core::control::{Condition, Line, Status};
+use tunnelrow_core::text::shown;
+
+pub(crate) struct Printer {
+    json: bool,
+    imported: Vec<Outcome>,
+}
+
+/// Writes a line to standard error.
+pub(crate) fn complain(text: &str) {
+    let _ = writeln!(io::stderr().lock(), "tunnelrow: {text}");
+}
+
+fn write(text: &str) -> anyhow::Result<()> {
+    match io::stdout().lock().write_all(text.as_bytes()) {
+        Err(error) if error.kind() != ErrorKind::BrokenPipe => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
+fn document(value: &impl serde::Serialize) -> anyhow::Result<()> {
+    write(&format!("{}\n", serde_json::to_string_pretty(value)?))
+}
+
+fn condition(condition: Condition) -> &'static str {
+    match condition {
+        Condition::Off => "off",
+        Condition::Waiting => "no network",
+        Condition::LookingUp => "looking up",
+        Condition::Connecting => "connecting",
+        Condition::On => "on",
+        Condition::Lost => "no answer",
+    }
+}
+
+fn amount(bytes: u64) -> String {
+    let units = ["B", "kB", "MB", "GB", "TB"];
+    let mut at = 0;
+    let mut tenths = u128::from(bytes) * 10;
+    while tenths >= 10_000 && at + 1 < units.len() {
+        tenths /= 1000;
+        at += 1;
+    }
+    if at == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{}.{} {}", tenths / 10, tenths % 10, units[at])
+    }
+}
+
+fn row(text: &mut String, line: &Line, width: usize) {
+    let detail = if line.hops.is_empty() {
+        line.servers.join(", ")
+    } else {
+        line.hops
+            .iter()
+            .map(|hop| hop.name.to_string())
+            .collect::<Vec<_>>()
+            .join(" > ")
+    };
+    let _ = write!(
+        text,
+        "{:width$}  {:10}  {detail}",
+        line.name,
+        condition(line.condition)
+    );
+    if line.condition != Condition::Off {
+        let _ = write!(
+            text,
+            "  in {}, out {}",
+            amount(line.received),
+            amount(line.sent)
+        );
+    }
+    if let Some(problem) = &line.problem {
+        let _ = write!(text, "\n{:width$}  {}", "", shown(problem));
+    }
+    text.push('\n');
+}
+
+impl Printer {
+    pub(crate) fn new(json: bool) -> Self {
+        Self {
+            json,
+            imported: Vec::new(),
+        }
+    }
+
+    #[expect(clippy::unused_self, reason = "the counterpart of new")]
+    pub(crate) fn finish(&self) -> anyhow::Result<()> {
+        match io::stdout().flush() {
+            Err(error) if error.kind() != ErrorKind::BrokenPipe => Err(error.into()),
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn status(&self, status: &Status) -> anyhow::Result<()> {
+        if self.json {
+            return document(status);
+        }
+        let mut text = String::new();
+        let width = status
+            .lines
+            .iter()
+            .map(|line| line.name.as_str().chars().count())
+            .max()
+            .unwrap_or(0);
+        let mut group = None;
+        for line in &status.lines {
+            if line.group != group {
+                if let Some(name) = &line.group {
+                    let _ = writeln!(text, "\n{name}");
+                }
+                group.clone_from(&line.group);
+            }
+            row(&mut text, line, width);
+        }
+        if status.lines.is_empty() {
+            text.push_str("No VPN yet. Add one with: tunnelrow import <file>\n");
+        }
+        write(text.trim_start_matches('\n'))?;
+        Self::warn(status);
+        Ok(())
+    }
+
+    fn warn(status: &Status) {
+        if let Some(problem) = &status.problem {
+            complain(&format!(
+                "the network could not be arranged: {}",
+                shown(problem)
+            ));
+        }
+        if status.dns_outside {
+            complain(
+                "questions for the DNS go directly: the VPN for everything names no DNS server",
+            );
+        }
+        if status.network.is_none() {
+            complain("this machine has no network");
+        }
+    }
+
+    pub(crate) fn switched(&self, status: &Status, lines: &[Line]) -> anyhow::Result<()> {
+        if self.json {
+            return document(&lines);
+        }
+        for line in lines.iter().filter(|line| line.condition != Condition::On) {
+            let reason = line
+                .problem
+                .as_deref()
+                .map_or_else(|| condition(line.condition).to_owned(), shown);
+            complain(&format!(
+                "{} is not connected: {reason}. Its traffic is stopped until it is, or until: tunnelrow off",
+                line.name
+            ));
+        }
+        Self::warn(status);
+        Ok(())
+    }
+
+    pub(crate) fn exit(&self, address: IpAddr) -> anyhow::Result<()> {
+        if self.json {
+            return document(&serde_json::json!({ "address": address }));
+        }
+        write(&format!("{address}\n"))
+    }
+
+    pub(crate) fn imported(&mut self, outcome: Outcome) -> anyhow::Result<()> {
+        if let Some(problem) = &outcome.problem {
+            complain(&format!("{}: {problem}", outcome.file));
+        }
+        if let (false, Some(profile)) = (self.json, &outcome.added) {
+            let networks = &profile.offer.networks;
+            let named: Vec<String> = networks.iter().take(4).map(ToString::to_string).collect();
+            let more = networks.len().saturating_sub(named.len());
+            let more = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            write(&format!(
+                "{}: carries {}{more}\n",
+                profile.name,
+                named.join(", ")
+            ))?;
+            for left in &outcome.left_out {
+                let what = if left.script {
+                    "a script, never run"
+                } else {
+                    "arranged by tunnelrow itself"
+                };
+                complain(&format!(
+                    "{}: line {} left out, {what}: {} = {}",
+                    profile.name, left.line, left.key, left.value
+                ));
+            }
+            if profile.offer.dns.is_empty() {
+                complain(&format!("{}: names no DNS server", profile.name));
+            }
+        }
+        self.imported.push(outcome);
+        Ok(())
+    }
+
+    pub(crate) fn imports(&self) -> anyhow::Result<()> {
+        let count = self
+            .imported
+            .iter()
+            .filter(|outcome| outcome.added.is_some())
+            .count();
+        match (self.json, count) {
+            (true, _) => document(&self.imported),
+            (false, 0 | 1) => Ok(()),
+            (false, count) => write(&format!("{count} VPNs added\n")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn amounts_are_short() {
+        for (bytes, text) in [
+            (0, "0 B"),
+            (999, "999 B"),
+            (1000, "1.0 kB"),
+            (1_234_567, "1.2 MB"),
+            (u64::MAX, "18446744.0 TB"),
+        ] {
+            assert_eq!(amount(bytes), text);
+        }
+    }
+}

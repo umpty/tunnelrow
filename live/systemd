@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# Installs the service with systemd on this very machine, and uses a VPN with a domain next to systemd-resolved.
+# Only for a worker: it changes the machine. Needs root.
+set -euo pipefail
+
+program=$(realpath "${1:?usage: live/systemd <tunnelrow>}")
+work=$(mktemp -d)
+failed=0
+
+is() {
+  if [ "$2" = "$3" ]; then
+    echo "ok    $1"
+  else
+    echo "WRONG $1: expected \"$2\", got \"$3\""
+    [ -z "${GITHUB_ACTIONS:-}" ] || echo "::error title=$1::expected ${2//$'\n'/, }, got ${3//$'\n'/, }"
+    failed=1
+  fi
+}
+
+finish() {
+  journalctl --unit tunnelrow --no-pager --lines 40
+  "$program" service uninstall --forget || true
+  ip netns pids tr-server 2> /dev/null | xargs --no-run-if-empty kill -9 || true
+  ip netns del tr-server || true
+  rm -rf "$work"
+}
+trap finish EXIT
+
+address() { resolvectl query --legend=no -4 "$1" 2> /dev/null | awk '{ print $2; exit }'; }
+
+network() {
+  ip rule
+  ip -6 rule
+  ip route show table all
+  nft --stateless list ruleset 2> /dev/null
+  resolvectl dns
+  resolvectl domain
+}
+
+ip netns add tr-server
+ip link add tr-near type veth peer name eth0 netns tr-server
+ip address add 203.0.113.2/24 dev tr-near
+ip link set tr-near up
+ip -n tr-server address add 203.0.113.1/24 dev eth0
+ip -n tr-server link set lo up
+ip -n tr-server link set eth0 up
+ip -n tr-server address add 10.9.0.53/32 dev lo
+umask 077
+wg genkey > "$work/server"
+wg genkey > "$work/client"
+ip -n tr-server link add wg0 type wireguard
+ip netns exec tr-server wg set wg0 private-key "$work/server" listen-port 51820 peer "$(wg pubkey < "$work/client")" allowed-ips 10.2.0.2/32
+ip -n tr-server link set wg0 up
+ip -n tr-server route add 10.2.0.2/32 dev wg0
+ip netns exec tr-server python3 "$(dirname "$0")/web.py" 10.9.0.53 &
+cat > "$work/work.conf" << FILE
+[Interface]
+PrivateKey = $(cat "$work/client")
+Address = 10.2.0.2/32
+DNS = 10.9.0.53, corp.example
+[Peer]
+PublicKey = $(wg pubkey < "$work/server")
+Endpoint = 203.0.113.1:51820
+AllowedIPs = 10.9.0.0/16
+FILE
+
+until ip -6 address show dev tr-near | grep -q fe80 && ! ip -6 address show dev tr-near | grep -q tentative; do sleep 0.1; done
+network > "$work/before"
+"$program" service install --owner 0
+is "systemd runs it" active "$(systemctl is-active tunnelrow)"
+is "the copy belongs to root" "root root 755" "$(stat -c '%U %G %a' /usr/local/libexec/tunnelrow)"
+"$program" import "$work/work.conf"
+"$program" on work
+is "a name of the company" 10.9.0.7 "$(address db.corp.example)"
+is "is reached through the VPN" 10.2.0.2 "$(curl --silent --max-time 5 http://10.9.0.53/)"
+is "other names go on" yes "$([ -n "$(address one.one.one.one)" ] && echo yes)"
+crashed=$(systemctl show --property MainPID --value tunnelrow)
+kill -9 "$crashed"
+while [ -d "/proc/$crashed" ]; do sleep 0.05; done
+for _ in {1..100}; do [ "$(address db.corp.example)" != 10.9.0.7 ] || break; sleep 0.2; done
+is "systemd starts it again after a crash" 10.9.0.7 "$(address db.corp.example)"
+"$program" off work
+network > "$work/after"
+is "the network is as before" "" "$(diff "$work/before" "$work/after")"
+"$program" on work
+"$program" service uninstall
+network > "$work/after"
+is "also after it is removed" "" "$(diff "$work/before" "$work/after")"
+is "nothing of it runs" inactive "$(systemctl is-active tunnelrow || true)"
+exit "$failed"

@@ -1,0 +1,164 @@
+//! Is the internet for a Mac: `internet <interface>`. Or writes a key of the tests: `internet key public 1`. Reads orders from standard input, and writes every pair of
+//! addresses that it sees for the first time since the last `clear`.
+
+#[cfg(target_os = "macos")]
+fn main() -> std::io::Result<()> {
+    mac::main()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    std::process::exit(2);
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use std::collections::BTreeSet;
+    use std::io::{self, BufRead, Write};
+    use std::net::{IpAddr, Ipv6Addr};
+    use std::sync::mpsc::{Receiver, channel};
+    use tunnelrow_core::packet;
+    use tunnelrow_lab::card::Card;
+    use tunnelrow_lab::world::{Setup, World, keys};
+
+    const ROUTER: [u8; 6] = [2, 0, 0, 0, 0, 1];
+    const ROUTER4: [u8; 4] = [192, 0, 2, 1];
+    const ROUTER6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0xfe);
+    const HEAD: usize = 14;
+
+    /// Answers who has the address of the router.
+    fn neighbour(frame: &[u8]) -> Option<Vec<u8>> {
+        let from = frame.get(6..12)?;
+        let mut answer = [from, &ROUTER, &frame[12..14]].concat();
+        match frame[12..14] {
+            [8, 6] if frame.get(20..22)? == [0, 1] && frame.get(38..42)? == ROUTER4 => {
+                answer.extend(&frame[14..20]);
+                answer.extend([0, 2]);
+                answer.extend(ROUTER);
+                answer.extend(ROUTER4);
+                answer.extend(&frame[22..32]);
+                Some(answer)
+            }
+            [0x86, 0xdd] if *frame.get(20)? == packet::ICMP6 && *frame.get(54)? == 135 => {
+                let target: [u8; 16] = frame.get(62..78)?.try_into().ok()?;
+                let asker: [u8; 16] = frame.get(22..38)?.try_into().ok()?;
+                if Ipv6Addr::from(target) != ROUTER6 {
+                    return None;
+                }
+                answer.extend(packet::advertise(ROUTER6, asker.into(), ROUTER)?);
+                Some(answer)
+            }
+            _ => None,
+        }
+    }
+
+    fn orders() -> Receiver<String> {
+        let (sender, receiver) = channel();
+        std::thread::spawn(move || {
+            for line in io::stdin().lock().lines().map_while(Result::ok) {
+                if sender.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        receiver
+    }
+
+    fn obey(world: &mut World, seen: &mut BTreeSet<(IpAddr, IpAddr, u8)>, order: &str) {
+        match order.split_whitespace().collect::<Vec<_>>()[..] {
+            ["off", server] => world.power(server, false),
+            ["on", server] => world.power(server, true),
+            ["clear"] => {
+                seen.clear();
+                say("cleared");
+            }
+            _ => say("unknown order"),
+        }
+    }
+
+    fn say(text: &str) {
+        let mut out = io::stdout().lock();
+        let _ = writeln!(out, "{text}").and_then(|()| out.flush());
+    }
+
+    pub(super) fn main() -> io::Result<()> {
+        let arguments: Vec<String> = std::env::args().skip(1).collect();
+        if let [first, side, seed] = &arguments[..]
+            && first == "key"
+        {
+            let (private, public) = keys(seed.parse().map_err(|_| io::ErrorKind::InvalidInput)?);
+            say(if side == "public" { &public } else { &private });
+            return Ok(());
+        }
+        let interface = arguments.first().ok_or(io::ErrorKind::InvalidInput)?;
+        let mut card = Card::open(interface)?;
+        let mut world = World::new(&["192.0.2.2", "192.0.2.9", "2001:db8::2"]);
+        for (seed, addresses) in [
+            (1, ["203.0.113.1", "2001:db8:113::1"]),
+            (2, ["203.0.114.1", "2001:db8:114::1"]),
+        ] {
+            world.server(&Setup {
+                seed,
+                client_seed: seed + 100,
+                addresses: &addresses,
+                clients: &["10.2.0.2"],
+            });
+        }
+        for (name, address) in [
+            ("one", "203.0.113.1"),
+            ("two", "203.0.114.1"),
+            ("web", "198.51.100.1"),
+        ] {
+            world.name(&format!("{name}.example.com"), address);
+        }
+        let orders = orders();
+        let mut seen = BTreeSet::new();
+        let mut machine = [0xff; 6];
+        say("ready");
+        loop {
+            while let Ok(order) = orders.try_recv() {
+                obey(&mut world, &mut seen, &order);
+            }
+            let mut back = world.tick();
+            for frame in card.frames()? {
+                if frame.len() < HEAD || frame[6..12] == ROUTER {
+                    continue;
+                }
+                machine.copy_from_slice(&frame[6..12]);
+                if let Some(answer) = neighbour(&frame) {
+                    card.send(&answer)?;
+                    continue;
+                }
+                let length = match frame[12..14] {
+                    [8, 0] if frame.len() > 18 => {
+                        usize::from(u16::from_be_bytes([frame[16], frame[17]]))
+                    }
+                    [0x86, 0xdd] if frame.len() > 20 => {
+                        usize::from(u16::from_be_bytes([frame[18], frame[19]])) + 40
+                    }
+                    _ => continue,
+                };
+                let Some(bytes) = frame.get(HEAD..HEAD + length) else {
+                    continue;
+                };
+                if let Some(parsed) = packet::parse(bytes) {
+                    let link = parsed.destination.is_multicast()
+                        || parsed.destination.to_string().ends_with(".255");
+                    let pair = (parsed.source, parsed.destination, parsed.protocol);
+                    if !link && seen.insert(pair) {
+                        say(&format!("wire {} > {} {}", pair.0, pair.1, pair.2));
+                    }
+                }
+                back.extend(world.take(bytes.to_vec()));
+            }
+            for bytes in back {
+                let kind = if bytes[0] >> 4 == 4 {
+                    [8, 0]
+                } else {
+                    [0x86, 0xdd]
+                };
+                card.send(&[&machine[..], &ROUTER, &kind, &bytes].concat())?;
+            }
+        }
+    }
+}
