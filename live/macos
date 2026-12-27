@@ -211,6 +211,59 @@ is "nothing leaked" 0 "$(leaked '> 203.0.113.1 17')"
 order "on 203.0.113.1"
 tr off --all
 
+echo "== L2TP over IPsec"
+tr add l2tp three --server three.example.com --user eva --network 0.0.0.0/0
+l2tp_answer() { tr --json status | python3 -c 'import json, sys; print([line["asked"]["question"]["text"]["purpose"] for line in json.load(sys.stdin)["lines"] if line["name"] == "three" and line.get("asked")][0])'; }
+tr on three 2> /dev/null
+is "it asks for the secret" shared-secret "$(l2tp_answer)"
+echo a-shared-secret | tr answer three --keep 2> /dev/null
+is "it asks for the password" password "$(l2tp_answer)"
+is "nothing goes around it meanwhile" nothing "$(get 198.51.100.1 1)"
+echo wrong | tr answer three --keep 2> /dev/null
+is "a wrong password is asked again" password "$(l2tp_answer)"
+watch_wire
+echo a-password | tr answer three --keep
+is "goes out at the server" 203.0.115.1 "$(get 198.51.100.1)"
+is "names are looked up inside" 203.0.115.1 "$(get web.example.com)"
+is "a large file comes through" 20000000 "$(size 198.51.100.1/size/20000000)"
+is "nothing else was on the wire" 0 "$(leaked '> 203.0.115.1 17')"
+order "off 203.0.115.1"
+watch_wire
+is "traffic stops with the server" nothing "$(get 198.51.100.1 2)"
+order "on 203.0.115.1"
+for _ in {1..40}; do [ "$(get 198.51.100.1 1)" != 203.0.115.1 ] || break; done
+is "it comes back by itself" 203.0.115.1 "$(get 198.51.100.1)"
+watch_wire
+crash
+is "nothing gets out after a crash" nothing "$(get 198.51.100.1 2)"
+sudo mv "$installed.away" "$installed"
+sudo launchctl kickstart system/io.github.umpty.tunnelrow
+wait_for 203.0.115.1
+is "it is back with what was kept" 203.0.115.1 "$(get 198.51.100.1)"
+is "nothing leaked" 0 "$(leaked '> 203.0.115.1 17')"
+tr off three
+same "the network is as before"
+tr chain add outside one three
+tr chain add inside three two
+watch_wire
+tr on outside
+is "it runs through WireGuard" 203.0.115.1 "$(get 198.51.100.1)"
+is "the wire shows only the first server" 0 "$(leaked '> 203.0.113.1 17')"
+tr off --all
+watch_wire
+tr on inside
+is "it carries WireGuard" 203.0.114.1 "$(get 198.51.100.1)"
+is "a large file comes through both" 20000000 "$(size 198.51.100.1/size/20000000)"
+is "the wire shows only the first server" 0 "$(leaked '> 203.0.115.1 17')"
+tr off --all
+tr rule add 198.51.100.2 --to three
+tr on one three
+is "the rest goes through WireGuard" 203.0.113.1 "$(get 198.51.100.1)"
+is "a rule sends some through L2TP" 203.0.115.1 "$(get 198.51.100.2)"
+tr off --all
+tr rule remove 1
+is "no secret is in the log" 0 "$(grep -c -e a-shared-secret -e a-password /Library/Logs/tunnelrow.log || true)"
+
 echo "== servers by name"
 tr chain add named one-name two-name
 tr on named

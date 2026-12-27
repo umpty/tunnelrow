@@ -260,3 +260,51 @@ pub fn write_notice(notice: &Notice<'_>) -> Vec<u8> {
     let [high, low] = notice.kind.to_be_bytes();
     [&[notice.protocol, size, high, low], notice.spi, notice.data].concat()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn what_is_written_is_read_again() {
+        let proposal = Proposal {
+            number: 1,
+            protocol: 3,
+            spi: vec![1, 2, 3, 4],
+            transforms: vec![Transform {
+                number: 1,
+                id: 12,
+                attributes: vec![(1, 1), (2, 100_000)],
+            }],
+        };
+        let body = write_proposal(&proposal);
+        let read = proposals(&body).unwrap();
+        assert_eq!(read, [proposal]);
+        assert_eq!(read[0].transforms[0].get(2), Some(100_000));
+        for length in 0..body.len() {
+            assert_ne!(proposals(&body[..length]).map(|all| all.len()), Some(1));
+        }
+    }
+
+    #[test]
+    fn a_length_that_lies_is_refused() {
+        assert_eq!(chain(1, &[0, 0, 0, 3]), None);
+        assert_eq!(chain(1, &[0, 0, 0, 9, 1]), None);
+        assert_eq!(chain(1, &[1, 0, 0, 4].repeat(100)), None);
+        assert_eq!(notice(&[1, 200, 0, 1, 0]), None);
+        assert_eq!(attributes(&[0, 1, 0, 9, 1]), None);
+    }
+
+    proptest! {
+        #[test]
+        fn noise_does_no_harm(noise in proptest::collection::vec(any::<u8>(), 0..400), kind: u8) {
+            let _ = open(&noise);
+            let _ = chain(kind, &noise);
+            let _ = notice(&noise);
+            let _ = attributes(&noise);
+            let _ = proposals(&noise);
+            let _ = proposals(&[&SITUATION[..], &noise].concat());
+        }
+    }
+}

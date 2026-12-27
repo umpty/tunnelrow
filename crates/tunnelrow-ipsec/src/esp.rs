@@ -187,3 +187,90 @@ impl Pair {
         Some((protocol, data))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    const SUITES: [(Cipher, Hash); 5] = [
+        (Cipher::Aes128, Hash::Sha1),
+        (Cipher::Aes192, Hash::Sha384),
+        (Cipher::Aes256, Hash::Sha256),
+        (Cipher::Aes256, Hash::Sha512),
+        (Cipher::TripleDes, Hash::Sha1),
+    ];
+
+    fn sides(suite: Suite) -> (Pair, Pair) {
+        let key = |byte: u8| {
+            let bytes = (0..suite.keys()).map(|at| byte.wrapping_add(u8::try_from(at).unwrap()));
+            Secret::new(bytes.collect())
+        };
+        let (one, two, now) = (key(1), key(77), Instant::now());
+        let life = Duration::from_secs(100);
+        let new = |ours, theirs| Pair::new(suite, ours, theirs, now, life).unwrap();
+        (new((300, &one), (400, &two)), new((400, &two), (300, &one)))
+    }
+
+    #[test]
+    fn a_packet_is_taken_once_and_only_whole() {
+        for (cipher, check) in SUITES {
+            let suite = Suite { cipher, check };
+            let (mut here, mut there) = sides(suite);
+            for size in [0, 1, 13, 14, 15, 16, 1400] {
+                let data = vec![7; size];
+                let sealed = here.seal(17, &data).unwrap();
+                assert!(sealed.len() <= size + suite.overhead());
+                assert!(!sealed.windows(14).any(|part| part == [7; 14]));
+                for at in [0, 5, 9, sealed.len() / 2, sealed.len() - 1] {
+                    let mut broken = sealed.clone();
+                    broken[at] ^= 1;
+                    assert_eq!(there.open(&broken), None);
+                }
+                assert_eq!(there.open(&sealed), Some((17, data)));
+                assert_eq!(there.open(&sealed), None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_late_packet_is_taken_and_a_very_late_one_is_not() {
+        let suite = Suite {
+            cipher: Cipher::Aes256,
+            check: Hash::Sha256,
+        };
+        let (mut here, mut there) = sides(suite);
+        let sent: Vec<Vec<u8>> = (0..3000).map(|_| here.seal(17, b"x").unwrap()).collect();
+        assert!(there.open(&sent[10]).is_some());
+        assert!(there.open(&sent[3]).is_some());
+        assert!(there.open(&sent[1500]).is_some());
+        assert!(there.open(&sent[1500 - 1023]).is_some());
+        assert!(there.open(&sent[1500 - 1024]).is_none());
+        assert!(there.open(&sent[1499]).is_some());
+        assert!(there.open(&sent[1499]).is_none());
+        assert!(there.open(&sent[2999]).is_some());
+        assert!(there.open(&sent[1500]).is_none());
+    }
+
+    #[test]
+    fn numbers_never_start_again() {
+        let suite = Suite {
+            cipher: Cipher::Aes128,
+            check: Hash::Sha1,
+        };
+        let (mut here, _) = sides(suite);
+        assert!(!here.worn());
+        here.sent = u32::MAX - 1;
+        assert!(here.worn());
+        assert!(here.seal(17, b"x").is_some());
+        assert!(here.seal(17, b"x").is_none());
+    }
+
+    proptest! {
+        #[test]
+        fn noise_is_dropped(noise in proptest::collection::vec(any::<u8>(), 0..200)) {
+            let (_, mut there) = sides(Suite { cipher: Cipher::Aes256, check: Hash::Sha1 });
+            prop_assert_eq!(there.open(&noise), None);
+        }
+    }
+}

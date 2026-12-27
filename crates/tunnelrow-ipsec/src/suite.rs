@@ -300,3 +300,86 @@ pub fn random<const N: usize>() -> Zeroizing<[u8; N]> {
     getrandom::fill(bytes.as_mut_slice()).expect("the system gives random bytes");
     bytes
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GROUPS: [Group; 5] = [
+        Group::Modp1024,
+        Group::Modp1536,
+        Group::Modp2048,
+        Group::Modp3072,
+        Group::Modp4096,
+    ];
+
+    #[test]
+    fn both_sides_agree_on_one_key() {
+        for group in GROUPS {
+            let (one, other) = (Half::new(group), Half::new(group));
+            assert_eq!(one.public.len(), group.size());
+            let key = one.agree(&other.public).unwrap();
+            assert_eq!(key, other.agree(&one.public).unwrap());
+            assert_eq!(key.len(), group.size());
+        }
+        assert!(Group::Modp1536.weak() && !Group::Modp2048.weak());
+    }
+
+    #[test]
+    fn a_half_that_gives_the_key_away_is_refused() {
+        for group in GROUPS {
+            let half = Half::new(group);
+            let small = |last| {
+                let mut value = vec![0; group.size()];
+                value[group.size() - 1] = last;
+                value
+            };
+            let modulus = group.modulus().get().to_be_bytes().into_vec();
+            let mut minus_one = modulus.clone();
+            minus_one[group.size() - 1] -= 1;
+            for bad in [small(0), small(1), modulus, minus_one, vec![2; 3]] {
+                assert!(half.agree(&bad).is_none());
+            }
+            assert!(half.agree(&small(2)).is_some());
+        }
+    }
+
+    #[test]
+    fn the_hashes_are_the_known_ones() {
+        // RFC 2202 and RFC 4231, test case 2.
+        let known = [
+            (Hash::Sha1, [0xef, 0xfc, 0xdf, 0x6a]),
+            (Hash::Sha256, [0x5b, 0xdc, 0xc1, 0x46]),
+            (Hash::Sha384, [0xaf, 0x45, 0xd2, 0xe3]),
+            (Hash::Sha512, [0x16, 0x4b, 0x7a, 0x7b]),
+        ];
+        for (hash, start) in known {
+            let sum = hash.keyed(b"Jefe", &[b"what do ya want ", b"for nothing?"]);
+            assert_eq!(sum[..4], start);
+            assert_eq!(sum.len(), hash.size());
+            assert_eq!(hash.of(&[b"ab", b"c"]), hash.of(&[b"abc"]));
+        }
+    }
+
+    #[test]
+    fn blocks_have_to_be_whole() {
+        for cipher in [
+            Cipher::Aes128,
+            Cipher::Aes192,
+            Cipher::Aes256,
+            Cipher::TripleDes,
+        ] {
+            assert!(Key::new(cipher, &[1; 7]).is_none());
+            let key = Key::new(cipher, &vec![1; cipher.key()]).unwrap();
+            let start = vec![0; cipher.block()];
+            assert!(!key.encrypt(&start, &mut [0; 17]));
+            assert!(!key.encrypt(&[0; 3], &mut [0; 16]));
+            assert!(!key.decrypt(&start, &mut [0; 17]));
+            let mut data = [9; 32];
+            assert!(key.encrypt(&start, &mut data));
+            assert_ne!(data, [9; 32]);
+            assert!(key.decrypt(&start, &mut data));
+            assert_eq!(data, [9; 32]);
+        }
+    }
+}
