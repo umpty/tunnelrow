@@ -39,6 +39,8 @@ pub(crate) enum StoreError {
     Newer(String),
     #[error("{0} is damaged: {1}")]
     Damaged(String, serde_json::Error),
+    #[error("{0} is damaged: it names a VPN that is not in it")]
+    Broken(String),
     #[error(
         "{0}. Everything stays stopped until that is repaired, or until: tunnelrow off --all, which begins empty and keeps the old files"
     )]
@@ -102,6 +104,17 @@ impl Store {
             Some(bytes) => serde_json::from_slice(&bytes)
                 .map_err(|error| StoreError::Damaged(path.display().to_string(), error))?,
         };
+        // A name that leads nowhere would be passed over, and what belongs to it would go in the open.
+        let names: Vec<&Name> = kept.profiles.iter().map(|profile| &profile.name).collect();
+        let whole = kept.settings.check(&names).is_ok()
+            && kept
+                .on
+                .iter()
+                .all(|name| Self::behind(&kept, name).is_some());
+        if !whole {
+            let path = directory.join("state.json").display().to_string();
+            return Err(StoreError::Broken(path));
+        }
         Ok(Self {
             directory,
             kept,
@@ -663,6 +676,15 @@ mod tests {
         assert!(matches!(
             Store::open(place.path().to_owned()),
             Err(StoreError::Newer(_))
+        ));
+        fs::write(
+            &path,
+            "{\"version\":1,\"profiles\":[],\"settings\":{},\"on\":[\"gone\"]}",
+        )
+        .unwrap();
+        assert!(matches!(
+            Store::open(place.path().to_owned()),
+            Err(StoreError::Broken(_))
         ));
         fs::write(&path, "{").unwrap();
         assert!(matches!(
