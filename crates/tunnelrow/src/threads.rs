@@ -297,6 +297,25 @@ fn serve(stream: &UnixStream, events: &SyncSender<Event>) {
     }
 }
 
+/// Whether a line of the system is about a change that can matter. On macOS most are about single hosts that
+/// somebody talked to, or about our own questions, which would then lead to the next question.
+fn matters(line: &str) -> bool {
+    if !cfg!(target_os = "macos") {
+        return true;
+    }
+    let changes = [
+        "RTM_ADD:",
+        "RTM_DELETE:",
+        "RTM_CHANGE:",
+        "RTM_NEWADDR:",
+        "RTM_DELADDR:",
+        "RTM_IFINFO:",
+    ];
+    changes.iter().any(|kind| line.starts_with(kind))
+        && !line.contains("LLINFO")
+        && !line.contains("WASCLONED")
+}
+
 /// Tells about every change of the network, a moment after the last one of a row.
 pub(crate) fn watch_network(events: &SyncSender<Event>) {
     let (tool, arguments): (&str, &[&str]) = if cfg!(target_os = "macos") {
@@ -318,8 +337,10 @@ pub(crate) fn watch_network(events: &SyncSender<Event>) {
             });
             if let Some(mut child) = child {
                 if let Some(output) = child.stdout.take() {
-                    for _ in BufReader::new(output).split(b'\n').map_while(Result::ok) {
-                        let _ = lines.try_send(());
+                    for line in BufReader::new(output).split(b'\n').map_while(Result::ok) {
+                        if matters(&String::from_utf8_lossy(&line)) {
+                            let _ = lines.try_send(());
+                        }
                     }
                 }
                 let _ = child.kill();
@@ -350,4 +371,33 @@ pub(crate) fn watch_signals(events: &SyncSender<Event>) -> io::Result<()> {
             let _ = events.send(Event::Stop);
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn our_own_questions_are_no_change_of_the_network() {
+        for (line, matters) in [
+            (
+                "RTM_GET: Report Metrics: len 184, pid: 7, seq 1, errno 0, flags:<UP,GATEWAY,DONE,STATIC>",
+                false,
+            ),
+            (
+                "RTM_ADD: Add Route: len 148, pid: 0, seq 0, errno 0, flags:<UP,HOST,DONE,LLINFO,WASCLONED>",
+                false,
+            ),
+            (
+                "RTM_ADD: Add Route: len 148, pid: 0, seq 0, errno 0, flags:<UP,GATEWAY,DONE,STATIC>",
+                true,
+            ),
+            (
+                "RTM_NEWADDR: address being added to iface: len 96, metric 0, flags:<UP>",
+                true,
+            ),
+            ("sockaddrs: <DST,GATEWAY,NETMASK>", false),
+        ] {
+            assert_eq!(super::matters(line), matters, "{line}");
+        }
+    }
 }

@@ -4,7 +4,9 @@ use std::fmt::Write as _;
 use std::io::{self, ErrorKind, Write};
 use std::net::IpAddr;
 use tunnelrow_client::bring::Outcome;
-use tunnelrow_core::control::{Condition, Line, Status};
+use tunnelrow_core::control::{Answer, Condition, Line, Status};
+use tunnelrow_core::plan::{Reason, Way};
+use tunnelrow_core::settings::{Guard, Settings, Target, What};
 use tunnelrow_core::text::shown;
 
 pub(crate) struct Printer {
@@ -51,6 +53,31 @@ fn amount(bytes: u64) -> String {
         format!("{bytes} B")
     } else {
         format!("{}.{} {}", tenths / 10, tenths % 10, units[at])
+    }
+}
+
+fn way(way: &Way) -> String {
+    match way {
+        Way::Through(name) => format!("through {name}"),
+        Way::Direct => "directly".to_owned(),
+        Way::Block => "nowhere, it is blocked".to_owned(),
+    }
+}
+
+fn target(target: &Target) -> &str {
+    match target {
+        Target::Through(name) => name.as_str(),
+        Target::Direct => "direct",
+        Target::Block => "block",
+    }
+}
+
+fn guard(guard: Option<Guard>) -> &'static str {
+    match guard {
+        None => "",
+        Some(Guard::WhileOn) => "  (stopped when it drops)",
+        Some(Guard::Always) => "  (stopped when it drops or is off)",
+        Some(Guard::Never) => "  (directly when it drops)",
     }
 }
 
@@ -164,11 +191,53 @@ impl Printer {
         Ok(())
     }
 
+    pub(crate) fn which(&self, answer: &Answer) -> anyhow::Result<()> {
+        if self.json {
+            return document(answer);
+        }
+        let reason = match &answer.reason {
+            Reason::Rule(place) => format!("rule {place}"),
+            Reason::Own(name) => format!("{name} carries {}", answer.network),
+            Reason::Local => format!("{} is a network of this machine", answer.network),
+            Reason::Otherwise => "no rule".to_owned(),
+        };
+        write(&format!(
+            "{} goes {}: {reason}\n",
+            answer.address,
+            way(&answer.way)
+        ))
+    }
+
     pub(crate) fn exit(&self, address: IpAddr) -> anyhow::Result<()> {
         if self.json {
             return document(&serde_json::json!({ "address": address }));
         }
         write(&format!("{address}\n"))
+    }
+
+    pub(crate) fn settings(&self, settings: &Settings) -> anyhow::Result<()> {
+        if self.json {
+            return document(settings);
+        }
+        let mut text = String::new();
+        for (at, rule) in settings.rules.iter().enumerate() {
+            let What::Networks(networks) = &rule.what;
+            let networks: Vec<String> = networks.iter().map(ToString::to_string).collect();
+            let _ = writeln!(
+                text,
+                "{:3}  {}  ->  {}{}",
+                at + 1,
+                networks.join(", "),
+                target(&rule.to),
+                guard(rule.guard)
+            );
+        }
+        let rest = settings.otherwise.target.as_ref().map_or("own", target);
+        let _ = writeln!(text, "rest  ->  {rest}{}", guard(settings.otherwise.guard));
+        for (name, kept) in &settings.guards {
+            let _ = writeln!(text, "{name}{}", guard(Some(*kept)));
+        }
+        write(&text)
     }
 
     pub(crate) fn imported(&mut self, outcome: Outcome) -> anyhow::Result<()> {

@@ -53,6 +53,7 @@ struct Node {
     state: Option<State>,
     problem: Option<String>,
     looked: Option<Instant>,
+    since: Option<Instant>,
     /// Questions inside the VPN before it: the ticket, and which server they are about.
     tickets: BTreeMap<u16, (usize, u16)>,
 }
@@ -171,6 +172,11 @@ impl Service {
                             State::Lost => "no answer from the server",
                         }
                     ));
+                }
+                if state == Some(State::Up) {
+                    node.since.get_or_insert(now);
+                } else if state.is_none() {
+                    node.since = None;
                 }
                 node.state = state;
             }
@@ -345,15 +351,17 @@ fn journal_path() -> std::path::PathBuf {
 /// True when the firewall has to stay until the VPNs are back.
 fn keeps_guard(store: &Store) -> bool {
     let settings = store.settings();
-    let always = |target: Option<&Target>, guard| {
-        guard == Guard::Always && matches!(target, Some(Target::Through(_)))
-    };
+    let always = |guard: Option<Guard>| guard == Some(Guard::Always);
     !store.on().is_empty()
-        || always(settings.otherwise.target.as_ref(), settings.otherwise.guard)
+        || settings
+            .guards
+            .values()
+            .any(|guard| *guard == Guard::Always)
+        || always(settings.otherwise.guard)
         || settings
             .rules
             .iter()
-            .any(|rule| always(Some(&rule.to), rule.guard) || rule.to == Target::Block)
+            .any(|rule| always(rule.guard) || rule.to == Target::Block)
 }
 
 /// Runs until it is told to stop. Leaves the system as it was found.

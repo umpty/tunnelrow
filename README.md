@@ -4,7 +4,7 @@
 
 Runs several VPNs at the same time, each for its own part of the traffic, also one through another.
 
-Not released yet, see the [roadmap](docs/roadmap.md). Today it runs WireGuard files from the command line, on Linux and macOS. Each VPN carries the networks that its file names. Rules, chains and a window come next.
+Not released yet, see the [roadmap](docs/roadmap.md). Today it runs WireGuard files from the command line, on Linux and macOS. Chains and a window come next.
 
 ## Install and update
 
@@ -40,11 +40,42 @@ tunnelrow off nl-1
 
 `--json` writes one document. Exit codes: 0 done, 1 not done, 2 wrong usage, 3 switched on and not connected yet.
 
+### Rules
+
+Without rules each VPN carries the networks that its file names. When two name the same one, the VPN that was switched on first keeps it. Rules come before that, and the first one that fits counts:
+
+```sh
+tunnelrow rule add 10.9.0.0/16 --to work
+tunnelrow rule add 192.0.2.7 198.51.100.0/24 --to direct
+tunnelrow rule add 203.0.113.9 --to block
+tunnelrow rest nl-1
+tunnelrow which 10.9.4.1
+```
+
+| Command | |
+|---|---|
+| `rule add <networks> --to <vpn>` | Also `--to direct` and `--to block`. `--at 1` puts it first |
+| `rule list`, `rule move 3 1`, `rule remove 2` | Rules are known by their place |
+| `rest <vpn>` | Everything without a rule. Also `direct`, `block`, or `own` for what the files say |
+| `which <address>` | Where an address goes, and why |
+
+Two VPNs may hand out the same address. When both use the same networks inside, only one of them can have a network: the rules say which.
+
 ### When a VPN drops
 
 What belongs in a VPN that is on does not leave in another way. That holds when its server disappears, when the service crashes, for IPv6 and for the DNS. The traffic waits until the VPN is back, or until you switch it off. Your own local network stays reachable. On Linux a test counts the packets on the wire for each of these. On macOS that test has not passed yet.
 
-The system starts the service again after a crash. If it does not come back, this puts the network as it was:
+The system starts the service again after a crash.
+
+`tunnelrow guard <vpn> <choice>` changes this for one VPN, and `--guard` for one rule or for the rest:
+
+| | The VPN is on and drops | It is switched off |
+|---|---|---|
+| `while-on`, the usual one | Stopped | As if it were not there |
+| `always` | Stopped | Stopped |
+| `never` | Directly | As if it were not there |
+
+If the service does not come back, this puts the network as it was:
 
 ```sh
 sudo tunnelrow service repair

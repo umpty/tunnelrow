@@ -130,6 +130,7 @@ mod router {
                     name: &vpn.profile.name,
                     offer: &vpn.profile.offer,
                     lost: self.engine.health(*id, self.now).unwrap().state == State::Lost,
+                    on: true,
                 })
                 .collect();
             let names = on
@@ -246,7 +247,7 @@ mod router {
                 "block" => Target::Block,
                 to => Target::Through(name(to)),
             },
-            guard,
+            guard: Some(guard),
         }
     }
 
@@ -518,7 +519,7 @@ mod router {
         let to = |to: &str| Settings {
             otherwise: Otherwise {
                 target: Some(Target::Through(name(to))),
-                guard: Guard::WhileOn,
+                guard: None,
             },
             ..Settings::default()
         };

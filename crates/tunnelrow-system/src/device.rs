@@ -13,6 +13,7 @@ use std::os::fd::AsRawFd;
 #[cfg(target_os = "macos")]
 use std::os::fd::FromRawFd;
 use std::os::fd::{AsFd, OwnedFd};
+use std::time::{Duration, Instant};
 
 /// Bytes before each packet that say which family it is.
 #[cfg(target_os = "macos")]
@@ -147,6 +148,15 @@ impl Device {
         let family = if six { libc::AF_INET6 } else { libc::AF_INET }.to_be_bytes();
         let parts = [io::IoSlice::new(&family), io::IoSlice::new(packet)];
         (&self.file).write_vectored(&parts).map(|_| ())
+    }
+}
+
+/// Waits until an interface that was closed is gone. macOS takes a moment for that.
+pub fn wait_until_gone(name: &str) {
+    const PATIENCE: Duration = Duration::from_secs(3);
+    let started = Instant::now();
+    while nix::net::if_::if_nametoindex(name).is_ok() && started.elapsed() < PATIENCE {
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 

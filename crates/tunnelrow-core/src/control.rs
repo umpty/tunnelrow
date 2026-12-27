@@ -2,8 +2,9 @@
 
 use crate::plan::{Reason, Way};
 use crate::profile::{Profile, Secrets};
-use crate::settings::Settings;
+use crate::settings::{Guard, Settings};
 use crate::text::Name;
+use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
@@ -87,7 +88,16 @@ pub struct Line {
     pub hops: Vec<Hop>,
     pub kind: String,
     pub servers: Vec<String>,
+    /// What it carries by itself, and how many networks that are in all. The last VPN of a chain counts.
+    pub networks: Vec<IpNet>,
+    pub networks_in_all: usize,
+    pub dns: Vec<IpAddr>,
+    /// What happens to its traffic without it, when no rule says otherwise.
+    pub guard: Guard,
     pub condition: Condition,
+    /// Seconds since it connected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub since: Option<u64>,
     /// Seconds since the keys were last agreed on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agreed: Option<u64>,
@@ -115,7 +125,7 @@ pub struct Status {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Answer {
     pub address: IpAddr,
-    pub network: ipnet::IpNet,
+    pub network: IpNet,
     pub way: Way,
     pub reason: Reason,
     pub guarded: bool,
