@@ -3,7 +3,7 @@
 # Only for a container or a worker: it needs root, and makes namespaces called tr-*.
 set -euo pipefail
 
-program=$(realpath "${1:?usage: live/linux <tunnelrow>}")
+program=${1:?usage: live/linux <tunnelrow>}
 here=$(cd "$(dirname "$0")" && pwd)
 if [ -L /etc/resolv.conf ] || [ -e /run/systemd/resolve/stub-resolv.conf ]; then
   echo "systemd-resolved belongs to the whole machine and not to a namespace. Stop it, and make /etc/resolv.conf a file" >&2
@@ -169,8 +169,22 @@ is "the old DNS server cannot be asked around it" nothing "$(home timeout 2 pyth
 is "nothing else was on the wire" 0 "$(leaked '> 203.0.113.1.51820: UDP')"
 is "a large file comes through" 50000000 "$(home curl --silent --max-time 60 --output /dev/null --write-out '%{size_download}' http://198.51.100.1/large)"
 
+[ -z "${SPEED:-}" ] || home curl --silent --max-time 60 --output /dev/null --write-out 'speed through one: %{speed_download} bytes a second\n' http://198.51.100.1/large
 is "the exit address is that of the server" 203.0.113.1 "$(tr exit one)"
 is "another user is refused" "tunnelrow: the service of tunnelrow belongs to another user of this machine" "$(home setpriv --reuid 1234 --regid 1234 --clear-groups "$program" status 2>&1 || true)"
+
+usage() { echo "$1: $(awk '/VmRSS/ { print $2 }' "/proc/$service/status") kB, $(awk '{ print ($14 + $15) / 100 }' "/proc/$service/stat") s of processor"; }
+if [ -n "${LONG:-}" ]; then
+  usage "at the start"
+  sleep 60
+  usage "after a minute without traffic"
+  end=$((SECONDS + LONG))
+  while [ "$SECONDS" -lt "$end" ]; do
+    for _ in {1..20}; do get 198.51.100.1 > /dev/null; get web.example.com > /dev/null; done
+    get 198.51.100.1/large > /dev/null
+    [ $((SECONDS / 60)) = "${minute:-}" ] || { minute=$((SECONDS / 60)); usage "$minute min"; }
+  done
+fi
 
 echo "== the server is gone"
 ip -n tr-one link set wg0 down
@@ -205,6 +219,50 @@ tr service repair
 same "the network is as before after a repair without the service"
 start
 tr off --all
+
+echo "== a VPN that may be passed by"
+tr guard one never
+tr on one
+is "goes out at the server" 203.0.113.1 "$(get 198.51.100.1)"
+crash
+is "without protection the network is simply back" 192.0.2.2 "$(get 198.51.100.1)"
+start
+tr off --all
+tr guard one while-on
+
+echo "== two VPNs with one address"
+tr rule add 198.51.100.2 --to two
+tr rule add 198.51.100.3 --to direct
+tr rule add 198.51.100.4 --to block
+tr on one two
+is "the rest" 203.0.113.1 "$(get 198.51.100.1)"
+is "a rule for the second VPN" 203.0.114.1 "$(get 198.51.100.2)"
+is "a rule for direct" 192.0.2.2 "$(get 198.51.100.3)"
+is "a rule that blocks" nothing "$(get 198.51.100.4)"
+is "which rule" "198.51.100.2 goes through two: rule 1" "$(tr which 198.51.100.2)"
+ip -n tr-two link set wg0 down
+watch_wire
+is "one stops" nothing "$(get 198.51.100.2 2)"
+is "the other goes on" 203.0.113.1 "$(get 198.51.100.1)"
+is "nothing leaked" 0 "$(leaked '> 203.0.11[34].1.51820: UDP')"
+ip -n tr-two link set wg0 up
+tr off two
+is "a rule rests while its VPN is off" 203.0.113.1 "$(get 198.51.100.2)"
+tr rule add 198.51.100.2 --to two --at 1 --guard always
+is "or stops the traffic" nothing "$(get 198.51.100.2)"
+tr off --all
+is "also with everything off" nothing "$(get 198.51.100.2)"
+for _ in 1 2 3 4; do tr rule remove 1; done
+same "the network is as before"
+
+echo "== a VPN that always stops its traffic"
+tr guard two always
+is "also while it is off" nothing "$(get 198.51.100.1 2)"
+crash
+start
+is "and after a crash" nothing "$(get 198.51.100.1 2)"
+tr guard two while-on
+same "the network is as before"
 
 echo "== servers by name"
 watch_wire

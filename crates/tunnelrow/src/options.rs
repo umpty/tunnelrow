@@ -1,6 +1,8 @@
 //! The words of the command line.
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+use ipnet::IpNet;
+use std::net::IpAddr;
 use tunnelrow_core::text::Name;
 
 /// One manager for every VPN
@@ -8,7 +10,7 @@ use tunnelrow_core::text::Name;
 #[command(
     version,
     disable_help_subcommand = true,
-    after_help = "Example:\n  tunnelrow import ~/Downloads/nl-1.conf\n  tunnelrow on nl-1\n\nExit codes:\n  0  done\n  1  not done\n  2  wrong usage\n  3  switched on, and not connected yet"
+    after_help = "Example:\n  tunnelrow import ~/Downloads/nl-1.conf\n  tunnelrow on nl-1\n  tunnelrow rule add 10.9.0.0/16 --to work\n\nExit codes:\n  0  done\n  1  not done\n  2  wrong usage\n  3  switched on, and not connected yet"
 )]
 pub(crate) struct Options {
     /// Write one JSON document
@@ -16,6 +18,16 @@ pub(crate) struct Options {
     pub(crate) json: bool,
     #[command(subcommand)]
     pub(crate) command: Command,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub(crate) enum GuardChoice {
+    /// Stop the traffic while the VPN is on and does not work
+    WhileOn,
+    /// Stop it also while the VPN is off
+    Always,
+    /// Let it go directly
+    Never,
 }
 
 #[derive(Debug, Subcommand)]
@@ -54,8 +66,29 @@ pub(crate) enum Command {
     },
     /// Show every VPN and what it does
     Status,
+    /// Show where traffic to an address goes, and which rule says so
+    Which { address: IpAddr },
     /// Ask a public DNS server from which address a VPN lets traffic out
     Exit { name: Name },
+    /// Rules: the first one that fits counts
+    Rule {
+        #[command(subcommand)]
+        order: RuleOrder,
+    },
+    /// Choose what happens to everything without a rule: own, direct, block or a VPN
+    Rest {
+        /// "own" gives each VPN the networks that it names itself
+        to: String,
+        /// What happens without its VPN, instead of what that VPN itself has
+        #[arg(long, value_enum)]
+        guard: Option<GuardChoice>,
+    },
+    /// Choose what happens to the traffic of a VPN when it drops
+    Guard {
+        name: Name,
+        #[arg(value_enum)]
+        choice: GuardChoice,
+    },
     /// The part that runs as root
     Service {
         #[command(subcommand)]
@@ -63,6 +96,31 @@ pub(crate) enum Command {
     },
     /// Write completions for a shell
     Completions { shell: clap_complete::Shell },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum RuleOrder {
+    /// Show all rules in order
+    List,
+    /// Add a rule for addresses or networks
+    Add {
+        /// Such as 10.9.0.0/16 or 192.0.2.7
+        #[arg(required = true, value_parser = network)]
+        networks: Vec<IpNet>,
+        /// direct, block or a VPN
+        #[arg(long)]
+        to: String,
+        /// Its place in the list, from 1. Without this it is the last
+        #[arg(long)]
+        at: Option<usize>,
+        /// What happens without its VPN, instead of what that VPN itself has
+        #[arg(long, value_enum)]
+        guard: Option<GuardChoice>,
+    },
+    /// Remove the rule at a place
+    Remove { place: usize },
+    /// Move a rule to another place
+    Move { from: usize, to: usize },
 }
 
 #[derive(Debug, Clone, Copy, Subcommand)]
@@ -86,4 +144,15 @@ pub(crate) enum ServiceOrder {
         #[arg(long)]
         owner: u32,
     },
+}
+
+fn network(text: &str) -> Result<IpNet, String> {
+    let found = text
+        .parse::<IpNet>()
+        .or_else(|_| text.parse::<IpAddr>().map(IpNet::from));
+    let network = found.map_err(|_| "not an address or a network".to_owned())?;
+    if network.trunc() != network {
+        return Err(format!("the network is {}", network.trunc()));
+    }
+    Ok(network)
 }

@@ -60,6 +60,7 @@ impl Service {
                 state: None,
                 problem: None,
                 looked: None,
+                since: None,
                 tickets: BTreeMap::new(),
             });
         }

@@ -1,10 +1,11 @@
 //! Making the network of this machine fit what is switched on.
 
 use super::{
-    Active, Arrangement, DNS_PORT, DNS4, DNS6, Device, Dns, Endpoint, Id, Instant, IpAddr, Journal,
-    Kind, Name, Offer, Questions, Resolver, Service, SocketAddr, State, System, Table, Way, all4,
-    firewall, journal_path, plan, platform, threads,
+    Active, Arrangement, DNS_PORT, DNS4, DNS6, Device, Dns, Endpoint, Guard, Id, Instant, IpAddr,
+    Journal, Kind, Name, Offer, Questions, Resolver, Service, SocketAddr, State, System, Table,
+    Way, all4, firewall, journal_path, plan, platform, threads,
 };
+use tunnelrow_system::device::wait_until_gone;
 
 impl Service {
     /// The offer of a VPN or of the last VPN of a chain, and the node that carries it.
@@ -24,19 +25,27 @@ impl Service {
     }
 
     pub(super) fn table(&self) -> Table {
-        let active: Vec<Active<'_>> = self
-            .store
-            .on()
-            .iter()
-            .filter_map(|name| {
-                Some(Active {
-                    name,
-                    offer: self.last(name)?.1,
-                    lost: self.lost(name),
-                })
+        let settings = self.store.settings();
+        let one = |name, on| {
+            let offer = self.last(name)?.1;
+            Some(Active {
+                name,
+                offer,
+                lost: self.lost(name),
+                on,
             })
+        };
+        let on = self.store.on();
+        let off = settings
+            .guards
+            .iter()
+            .filter(|(name, guard)| **guard == Guard::Always && !on.contains(name));
+        let active: Vec<Active<'_>> = on
+            .iter()
+            .filter_map(|name| one(name, true))
+            .chain(off.filter_map(|(name, _)| one(name, false)))
             .collect();
-        plan(self.store.settings(), &active, &self.link.networks)
+        plan(settings, &active, &self.link.networks)
     }
 
     pub(super) fn id(&self, name: &Name) -> Option<Id> {
@@ -207,10 +216,13 @@ impl Service {
     pub(super) fn leave(&mut self) -> Result<(), String> {
         self.applied = None;
         self.guarded = false;
-        self.device = None;
+        let name = self.device.take().map(|device| device.name().to_owned());
         if let Some(reader) = self.reader.take() {
             // The interface is only gone when the thread has let go of it.
             let _ = reader.join();
+        }
+        if let Some(name) = name {
+            wait_until_gone(&name);
         }
         self.problem = None;
         self.failed = None;

@@ -228,13 +228,14 @@ impl Store {
         }
         let mut kept = self.kept.clone();
         kept.profiles.remove(at);
+        kept.settings.guards.remove(name);
         self.save(kept)?;
         let mut keys = self.keys.clone();
         keys.remove(name);
         self.save_keys(keys)
     }
 
-    pub(crate) fn arrange(&mut self, settings: Settings) -> Result<(), StoreError> {
+    pub(crate) fn arrange(&mut self, mut settings: Settings) -> Result<(), StoreError> {
         let names: Vec<&Name> = self
             .kept
             .profiles
@@ -242,9 +243,10 @@ impl Store {
             .map(|profile| &profile.name)
             .collect();
         settings.check(&names)?;
+        settings.tidy(&names);
         for chain in &self.kept.settings.chains {
-            let same = settings.chains.iter().any(|other| other == chain);
-            if !same && self.kept.on.contains(&chain.name) {
+            let stays = settings.chains.iter().any(|other| other.name == chain.name);
+            if !stays && self.kept.on.contains(&chain.name) {
                 return Err(StoreError::On(chain.name.clone()));
             }
         }

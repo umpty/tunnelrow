@@ -98,6 +98,23 @@ fn a_folder_without_files_is_not_a_success() {
     );
 }
 
+#[test]
+fn a_network_is_written_the_right_way() {
+    let output = run(&["rule", "add", "10.9.1.1/16", "--to", "work"], "");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        said(&output).contains("the network is 10.9.0.0/16"),
+        "{}",
+        said(&output)
+    );
+    assert_eq!(
+        run(&["rule", "add", "example.com", "--to", "work"], "")
+            .status
+            .code(),
+        Some(2)
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn what_needs_root_says_so() {

@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Looks before and after a restart of a virtual Mac whether the guard and the VPN are there again by themselves.
+# First: live/macos-restart before <tunnelrow> <internet>. After the restart: live/macos-restart after
+set -uo pipefail
+
+failed=0
+is() {
+  if [ "$2" = "$3" ]; then
+    echo "ok    $1"
+  else
+    echo "WRONG $1: expected \"$2\", got \"$3\""
+    failed=1
+  fi
+}
+
+condition() { /Library/PrivilegedHelperTools/tunnelrow --json status | plutil -extract lines.0.condition raw -; }
+enabled() { sudo pfctl -s info 2> /dev/null | awk '/^Status/ { print $2 }'; }
+rules() { sudo pfctl -a com.apple/tunnelrow -s rules 2> /dev/null | grep -c '^block'; }
+
+case $1 in
+  before)
+    sudo "$2" service install
+    file=$(mktemp -d)/gone.conf
+    printf '[Interface]\nPrivateKey = %s\nAddress = 10.2.0.2/32\nDNS = 10.2.0.1\n[Peer]\nPublicKey = %s\nEndpoint = 203.0.113.1:51820\nAllowedIPs = 0.0.0.0/0\n' \
+      "$("$3" key private 101)" "$("$3" key public 1)" > "$file"
+    "$2" import "$file"
+    "$2" on gone --no-wait
+    is "the guard is there" Enabled "$(enabled)"
+    is "with rules" yes "$([ "$(rules)" -gt 0 ] && echo yes)"
+    ;;
+  after)
+    echo "up since $(sysctl -n kern.boottime)"
+    head -5 /Library/Logs/tunnelrow.log
+    ps -axo lstart,command | grep '[t]unnelrow service run'
+    is "the guard is there again" Enabled "$(enabled)"
+    is "with rules" yes "$([ "$(rules)" -gt 0 ] && echo yes)"
+    is "the VPN is on again" yes "$([ "$(condition)" != off ] && echo yes)"
+    is "nothing goes out" nothing "$(curl --silent --max-time 5 --output /dev/null http://1.1.1.1/ && echo something || echo nothing)"
+    /Library/PrivilegedHelperTools/tunnelrow off --all
+    is "the network is back" something "$(curl --silent --max-time 10 --output /dev/null http://1.1.1.1/ && echo something || echo nothing)"
+    sudo /Library/PrivilegedHelperTools/tunnelrow service uninstall --forget
+    ;;
+esac
+exit "$failed"
