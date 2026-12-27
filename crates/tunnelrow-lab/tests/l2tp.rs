@@ -98,6 +98,7 @@ mod l2tp {
                 texts,
                 GATEWAY.parse().unwrap(),
                 local.parse().unwrap(),
+                if via.is_some() { 1420 } else { 1500 },
             );
             let id = self
                 .engine

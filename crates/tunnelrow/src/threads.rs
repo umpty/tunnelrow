@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use tunnelrow_core::apart;
 use tunnelrow_core::control::{LONGEST_LINE, Reply, Request};
 use tunnelrow_core::dns;
 use tunnelrow_core::engine::Id;
@@ -47,6 +48,21 @@ pub(crate) enum Event {
     News {
         turn: u64,
         news: News,
+    },
+    /// What the process of an adapter says.
+    Did {
+        turn: u64,
+        reply: apart::Reply,
+    },
+    /// A message of a server over TCP.
+    Came {
+        turn: u64,
+        from: SocketAddr,
+        data: Vec<u8>,
+    },
+    /// The connection over TCP is gone.
+    Broken {
+        turn: u64,
     },
     /// A driver wants to talk to a server, or only wants to know what the network is.
     Open {
@@ -107,7 +123,7 @@ pub(crate) fn only_one(path: &Path) -> anyhow::Result<File> {
     Ok(file)
 }
 
-fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> io::Result<()> {
+pub(crate) fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> io::Result<()> {
     thread::Builder::new()
         .name(name.to_owned())
         .spawn(work)

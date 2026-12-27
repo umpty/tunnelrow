@@ -1,6 +1,6 @@
 //! Handing files to the service. One bad file does not hold the others back.
 
-use crate::files::{Files, Found};
+use crate::files::{Files, Form, Found};
 use crate::service;
 use anyhow::Context;
 use serde::Serialize;
@@ -27,6 +27,8 @@ pub struct LeftOut {
     pub key: String,
     pub value: String,
     pub script: bool,
+    /// Nobody here knows what it means.
+    pub unknown: bool,
 }
 
 /// How the VPNs are named and what happens to one that has the same name.
@@ -44,7 +46,11 @@ fn one(found: &Found, wish: &Wish<'_>) -> anyhow::Result<(Profile, Vec<LeftOut>)
             .parse()
             .with_context(|| format!("\"{}\" cannot be a name", shown(stem)))?,
     };
-    let read = import::wireguard(name, wish.group.cloned(), &found.bytes)?;
+    let group = wish.group.cloned();
+    let read = match found.form {
+        Form::WireGuard => import::wireguard(name, group, &found.bytes)?,
+        Form::OpenVpn => tunnelrow_openvpn::import::read(name, group, &found.bytes)?,
+    };
     let profile = Box::new(read.profile.clone());
     service::order(&Request::Add {
         profile,
@@ -56,6 +62,7 @@ fn one(found: &Found, wish: &Wish<'_>) -> anyhow::Result<(Profile, Vec<LeftOut>)
         key: left.key,
         value: left.value,
         script: left.why == Why::Script,
+        unknown: left.why == Why::Unknown,
     });
     Ok((read.profile, left_out.collect()))
 }

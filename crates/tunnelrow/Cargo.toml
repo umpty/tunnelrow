@@ -25,6 +25,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tunnelrow-client.workspace = true
 tunnelrow-core.workspace = true
+tunnelrow-openvpn.workspace = true
 tunnelrow-lab = { workspace = true, optional = true }
 zeroize.workspace = true
 

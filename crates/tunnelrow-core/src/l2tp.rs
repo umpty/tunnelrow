@@ -30,7 +30,7 @@ pub struct L2tp {
 }
 
 impl L2tp {
-    pub(crate) fn check(&self) -> Result<(), BadProfile> {
+    pub(crate) fn check(&self, offer: &Offer) -> Result<(), BadProfile> {
         let port = match &self.server {
             Endpoint::Address(address) => address.port(),
             Endpoint::Name(_, port) => *port,
@@ -43,6 +43,9 @@ impl L2tp {
         }
         if !fits(&self.user) || !self.local_name.as_deref().is_none_or(fits) {
             return Err(BadProfile::User);
+        }
+        if offer.networks.is_empty() {
+            return Err(BadProfile::NoNetwork);
         }
         Ok(())
     }
@@ -71,21 +74,24 @@ pub struct Device {
 
 impl Device {
     /// `promised` is what the user says that is behind it. `local` is the address that this machine has towards the
-    /// server.
+    /// server, and `outer` the largest packet on the way there.
     pub fn new(
         settings: L2tp,
         promised: Offer,
         texts: BTreeMap<Purpose, SecretText>,
         server: IpAddr,
         local: IpAddr,
+        outer: u16,
     ) -> Self {
+        let headers = if server.is_ipv6() { 48 } else { 28 };
+        let added = headers + Client::overhead(settings.old_ciphers);
         Self {
             settings,
             promised,
             texts,
             server,
             local,
-            mtu: 1280,
+            mtu: outer.saturating_sub(added).max(576),
             client: None,
             told: None,
             asked: None,
@@ -220,10 +226,6 @@ impl Adapter for Device {
 
     fn step(&self) -> u16 {
         1
-    }
-
-    fn fit(&mut self, mtu: u16) {
-        self.mtu = mtu;
     }
 
     fn health(&self, now: Instant) -> Health {

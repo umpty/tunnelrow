@@ -12,9 +12,17 @@ use zeroize::Zeroizing;
 const LARGEST_ZIP: usize = 64 << 20;
 const MOST_ENTRIES: usize = 10_000;
 
+/// What a file is written for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    WireGuard,
+    OpenVpn,
+}
+
 /// One file, with the name it is known by.
 pub struct Found {
     pub name: String,
+    pub form: Form,
     pub bytes: Zeroizing<Vec<u8>>,
 }
 
@@ -44,9 +52,27 @@ fn limited(from: impl Read, most: usize, what: &str) -> anyhow::Result<Zeroizing
 }
 
 fn wanted(name: &str) -> bool {
-    name.to_ascii_lowercase().ends_with(".conf")
+    let end = name.to_ascii_lowercase();
+    [".conf", ".ovpn"].iter().any(|known| end.ends_with(known))
         && !stem(name).is_empty()
         && !name.contains("__MACOSX/")
+}
+
+impl Form {
+    /// Files of both have the ending `.conf`, so the first line that says something decides.
+    pub fn of(bytes: &[u8]) -> Self {
+        let text = String::from_utf8_lossy(bytes);
+        let first = text
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.starts_with(['#', ';']));
+        if first.is_some_and(|line| line.starts_with('[')) {
+            Self::WireGuard
+        } else {
+            Self::OpenVpn
+        }
+    }
 }
 
 fn from_folder(path: &Path) -> anyhow::Result<Files> {
@@ -65,6 +91,7 @@ fn from_folder(path: &Path) -> anyhow::Result<Files> {
         let bytes = limited(fs::File::open(entry.path())?, LARGEST_FILE, &name)?;
         files.found.push(Found {
             name: stem(&name),
+            form: Form::of(&bytes),
             bytes,
         });
     }
@@ -97,6 +124,7 @@ fn from_zip(bytes: &[u8]) -> anyhow::Result<Files> {
         let bytes = limited(entry, LARGEST_FILE, &name)?;
         files.found.push(Found {
             name: stem(&name),
+            form: Form::of(&bytes),
             bytes,
         });
     }
@@ -110,6 +138,7 @@ pub fn read(path: &str) -> anyhow::Result<Files> {
         return Ok(Files {
             found: vec![Found {
                 name: String::new(),
+                form: Form::of(&bytes),
                 bytes,
             }],
             others: Vec::new(),
@@ -134,6 +163,7 @@ pub fn read(path: &str) -> anyhow::Result<Files> {
     Ok(Files {
         found: vec![Found {
             name: stem(path),
+            form: Form::of(&bytes),
             bytes,
         }],
         others: Vec::new(),

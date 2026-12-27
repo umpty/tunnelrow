@@ -1,10 +1,13 @@
 //! The part that runs as root: one loop that owns the router, the store and what the system was changed into.
 
+mod apart;
 mod drivers;
 mod exit;
 mod network;
 mod nodes;
 mod report;
+
+pub(crate) use apart::speak;
 
 use crate::store::{Store, StoreError};
 use crate::threads::{self, Event, Far, Lookup, Way as Out};
@@ -18,6 +21,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 use tunnelrow_client::places;
 use tunnelrow_core::adapter::State;
+use tunnelrow_core::apart::Order;
 use tunnelrow_core::control::{Answer, Condition, Line, Reply, Request, Status};
 use tunnelrow_core::dns;
 use tunnelrow_core::engine::{DNS4, DNS6, Engine, Id, Output, Resolver};
@@ -60,6 +64,9 @@ struct Node {
     tickets: BTreeMap<u16, (usize, u16)>,
     /// For a kind with a driver: what runs, and which start of all it was.
     running: Option<Box<dyn Running>>,
+    /// For an adapter in a process of its own, and its connection when that is over TCP.
+    apart: Option<apart::Apart>,
+    stream: Option<apart::Stream>,
     turn: u64,
     /// Servers that the driver asked for, and whether another program holds the socket.
     opened: BTreeMap<Server, bool>,
@@ -77,6 +84,8 @@ impl Node {
     fn let_go(&mut self) {
         self.alive.store(false, Ordering::Relaxed);
         self.running = None;
+        self.apart = None;
+        self.stream = None;
         self.opened.clear();
         self.asked = None;
         self.given.clear();
@@ -161,6 +170,10 @@ impl Service {
                 }
                 Output::Far { tunnel, to, data } => {
                     let node = self.nodes.values().find(|node| node.id == Some(tunnel));
+                    if let Some(stream) = node.and_then(|node| node.stream.as_ref()) {
+                        stream.send(to, data);
+                        continue;
+                    }
                     let socket = node
                         .and_then(|node| node.sockets.iter().find(|(six, _)| *six == to.is_ipv6()));
                     if let Some((_, socket)) = socket {
@@ -171,6 +184,12 @@ impl Service {
                     let node = self.nodes.values_mut().find(|node| node.id == Some(tunnel));
                     if let Some(running) = node.and_then(|node| node.running.as_mut()) {
                         running.packet(&data);
+                    }
+                }
+                Output::Order { tunnel, order } => {
+                    let node = self.nodes.values().find(|node| node.id == Some(tunnel));
+                    if let Some(apart) = node.and_then(|node| node.apart.as_ref()) {
+                        apart.order(order);
                     }
                 }
                 Output::Tell { tunnel, news } => self.told_by(tunnel, news),
@@ -385,6 +404,17 @@ impl Service {
             Event::Moved => self.moved(),
             Event::Found { vpn, peer, found } => self.found(&vpn, peer, found),
             Event::News { turn, news } => self.told(turn, news),
+            Event::Did { turn, reply } => self.did(turn, reply),
+            Event::Came { turn, from, data } => {
+                if let Some((id, _)) = self.apart(turn) {
+                    self.engine.far(id, from, &data, now, &mut output);
+                }
+            }
+            Event::Broken { turn } => {
+                if let Some((_, apart)) = self.apart(turn) {
+                    apart.order(Order::Broken);
+                }
+            }
             Event::Open {
                 turn,
                 server,

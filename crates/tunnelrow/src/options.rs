@@ -32,7 +32,7 @@ pub(crate) enum GuardChoice {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
-    /// Add VPNs from .conf files, a folder or zip of them, or - for standard input
+    /// Add VPNs from .conf and .ovpn files, a folder or zip of them, or - for standard input
     Import {
         #[arg(required = true)]
         files: Vec<String>,
@@ -201,6 +201,9 @@ pub(crate) enum ServiceOrder {
     },
     /// Put the network back after a crash, when the service does not run
     Repair,
+    /// Speaks with the server of one VPN, without rights. The service does this
+    #[command(hide = true)]
+    Speak,
     /// Run it here. The system does this
     Run {
         #[arg(long)]
