@@ -74,7 +74,7 @@ A VPN can be in several chains when it has the same VPN before it in each of the
 
 ### When a VPN drops
 
-What belongs in a VPN that is on does not leave in another way. That holds when its server disappears, when the service crashes, for IPv6 and for the DNS. The traffic waits until the VPN is back, or until you switch it off. Your own local network stays reachable. On Linux a test counts the packets on the wire for each of these. On macOS that test has not passed yet.
+What belongs in a VPN that is on does not leave in another way. That holds when its server disappears, when the service crashes, for IPv6 and for the DNS. The traffic waits until the VPN is back, or until you switch it off. Your own local network stays reachable. On Linux and macOS a test captures the packets on the wire for each of these.
 
 The system starts the service again after a crash.
 

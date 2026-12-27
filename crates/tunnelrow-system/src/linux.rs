@@ -407,6 +407,10 @@ impl System {
         resolved()
     }
 
+    /// The rules and routes name no address of this machine.
+    #[expect(clippy::unused_self, reason = "other systems have something to do")]
+    pub fn renew(&mut self) {}
+
     /// Our routes lead only into our interface, so they stay while that is there.
     #[expect(
         clippy::unused_self,

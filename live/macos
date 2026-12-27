@@ -27,7 +27,8 @@ is() {
 network() {
   netstat -rn | awk '$3 !~ /L/ { print $1, $2, $4 }' | sort -u
   ifconfig -l
-  scutil --dns
+  # Whether a server can be reached is only looked at now and then, and may be about the route from before the test.
+  scutil --dns | grep -v reach
   sudo pfctl -a 'com.apple/tunnelrow' -s rules 2> /dev/null
 }
 
@@ -165,6 +166,7 @@ is "nothing leaked" 0 "$(leaked '> 203.0.113.1 17')"
 tr off one
 same "the network is as before"
 is "goes directly again" 10.77.0.2 "$(get 198.51.100.1)"
+is "names are looked up directly again" 10.77.0.2 "$(get web.example.com)"
 tr on one
 crash
 sudo "$program" service repair
@@ -231,6 +233,7 @@ sudo route -qn delete default > /dev/null || true
 sudo route -qn add default 10.77.0.1 > /dev/null
 wait_for 203.0.114.1
 is "it goes on" 203.0.114.1 "$(get 198.51.100.1)"
+[ "$failed" = 0 ] || { netstat -rnf inet; route -n get -ifscope feth0 203.0.113.1; ifconfig feth0; tr --json status; } 2>&1
 sudo ifconfig feth0 inet 10.77.0.9 delete
 sudo ifconfig feth0 inet 10.77.0.9/24
 sudo route -qn delete default > /dev/null || true
