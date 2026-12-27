@@ -5,6 +5,8 @@ mod channel;
 mod data;
 pub mod import;
 mod keys;
+#[cfg(feature = "lab")]
+pub mod lab;
 mod lzo;
 mod push;
 mod session;
