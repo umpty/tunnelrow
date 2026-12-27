@@ -3,7 +3,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use ipnet::IpNet;
 use std::net::IpAddr;
-use tunnelrow_core::text::Name;
+use tunnelrow_core::text::{Domain, Name};
 
 /// One manager for every VPN
 #[derive(Debug, Parser)]
@@ -46,6 +46,11 @@ pub(crate) enum Command {
         #[arg(long)]
         replace: bool,
     },
+    /// Add a VPN by hand, for a kind that has no files
+    Add {
+        #[command(subcommand)]
+        kind: AddKind,
+    },
     /// Remove a VPN and its keys
     Remove { name: Name },
     /// Switch VPNs or chains on, next to those that are on
@@ -55,6 +60,13 @@ pub(crate) enum Command {
         /// Do not wait until they are connected
         #[arg(long)]
         no_wait: bool,
+    },
+    /// Answer what a VPN asks: a password, a code, or whether a certificate is right
+    Answer {
+        name: Name,
+        /// Keep the password for the next time
+        #[arg(long)]
+        keep: bool,
     },
     /// Switch VPNs or chains off
     Off {
@@ -101,6 +113,37 @@ pub(crate) enum Command {
     },
     /// Write completions for a shell
     Completions { shell: clap_complete::Shell },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum AddKind {
+    #[command(about = "L2TP over IPsec with a shared secret, a user name and a password")]
+    L2tp {
+        name: Name,
+        /// The name or the address of the server
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        user: String,
+        /// A network that is reached through it. 0.0.0.0/0 is everything
+        #[arg(long = "network", required = true, value_parser = network)]
+        networks: Vec<IpNet>,
+        /// A domain that only the DNS server of this VPN knows
+        #[arg(long = "domain")]
+        domains: Vec<Domain>,
+        /// How this machine calls itself, when the server asks for a name or a group
+        #[arg(long)]
+        local_name: Option<String>,
+        /// Allow 3DES and keys of 1024 bits, for a server that knows nothing better
+        #[arg(long)]
+        old_ciphers: bool,
+        /// The service that it belongs to
+        #[arg(long)]
+        group: Option<Name>,
+        /// Replace a VPN that has this name
+        #[arg(long)]
+        replace: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

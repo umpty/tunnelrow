@@ -1,0 +1,400 @@
+//! L2TP over `IPsec` on the router, against the server of the lab. Real servers are in `live/l2tp`.
+
+#[cfg(test)]
+mod l2tp {
+    use proptest::prelude::*;
+    use std::collections::BTreeMap;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::time::{Duration, Instant};
+    use tunnelrow_core::adapter::State;
+    use tunnelrow_core::engine::{Engine, Id, NEAR4, Output};
+    use tunnelrow_core::import;
+    use tunnelrow_core::kind::{Answer, News, Purpose, Question};
+    use tunnelrow_core::l2tp::{Device, L2tp};
+    use tunnelrow_core::packet::{self, Kind};
+    use tunnelrow_core::plan::{Active, plan};
+    use tunnelrow_core::profile::{Offer, SecretText, Secrets};
+    use tunnelrow_core::settings::Settings;
+    use tunnelrow_core::text::Name;
+    use tunnelrow_core::wireguard;
+    use tunnelrow_lab::gateway::{PASSWORD, SECRET, USER};
+    use tunnelrow_lab::world::{Setup, WHO, World, keys};
+
+    const MACHINE: &str = "192.0.2.2";
+    const GATEWAY: &str = "203.0.115.1";
+    const WIREGUARD: &str = "203.0.113.1";
+    const HOST: &str = "198.51.100.1";
+    const PORT: u16 = 40_000;
+
+    struct Lab {
+        world: World,
+        engine: Engine,
+        now: Instant,
+        news: Vec<News>,
+    }
+
+    fn settings() -> L2tp {
+        L2tp {
+            server: format!("{GATEWAY}:500").try_into().unwrap(),
+            user: USER.to_owned(),
+            local_name: None,
+            networks: vec!["0.0.0.0/0".parse().unwrap()],
+            domains: Vec::new(),
+            old_ciphers: false,
+        }
+    }
+
+    fn text(text: &str) -> SecretText {
+        SecretText::new(text.to_owned())
+    }
+
+    fn known(secret: &str, password: &str) -> BTreeMap<Purpose, SecretText> {
+        [
+            (Purpose::SharedSecret, text(secret)),
+            (Purpose::Password, text(password)),
+        ]
+        .into()
+    }
+
+    fn answer(said: &str) -> Answer {
+        Answer::Text {
+            text: text(said),
+            keep: false,
+        }
+    }
+
+    impl Lab {
+        fn new() -> Self {
+            let mut world = World::new(&[MACHINE]);
+            world.server(&Setup {
+                seed: 1,
+                client_seed: 101,
+                addresses: &[WIREGUARD],
+                clients: &["10.2.0.2"],
+            });
+            world.gateway(
+                GATEWAY,
+                Ipv4Addr::new(10, 2, 0, 2),
+                Ipv4Addr::new(10, 2, 0, 1),
+            );
+            Self {
+                world,
+                engine: Engine::default(),
+                now: Instant::now(),
+                news: Vec::new(),
+            }
+        }
+
+        fn add(&mut self, texts: BTreeMap<Purpose, SecretText>, via: Option<Id>) -> Id {
+            let local = if via.is_some() { "10.2.0.2" } else { MACHINE };
+            let device = Device::new(
+                settings(),
+                texts,
+                GATEWAY.parse().unwrap(),
+                local.parse().unwrap(),
+            );
+            let id = self
+                .engine
+                .add(Box::new(device), Offer::default(), via, 1500)
+                .unwrap();
+            self.wait(Duration::from_secs(2));
+            id
+        }
+
+        fn wireguard(&mut self, via: Option<Id>) -> Id {
+            let file = format!(
+                "[Interface]\nPrivateKey={}\nAddress=10.2.0.2\n[Peer]\nPublicKey={}\nEndpoint={WIREGUARD}:51820\nAllowedIPs=0.0.0.0/0\n",
+                keys(101).0,
+                keys(1).1
+            );
+            let read = import::wireguard("wg".parse().unwrap(), None, file.as_bytes()).unwrap();
+            let Secrets::WireGuard {
+                private_key,
+                shared_keys,
+            } = &read.secrets
+            else {
+                panic!("keys")
+            };
+            let device = wireguard::Device::new(
+                read.profile.kind.wireguard().unwrap(),
+                private_key,
+                shared_keys,
+                &[SocketAddr::new(WIREGUARD.parse().unwrap(), 51820)],
+                7,
+            );
+            let id = self
+                .engine
+                .add(Box::new(device), read.profile.offer, via, 1500)
+                .unwrap();
+            self.wait(Duration::from_secs(1));
+            id
+        }
+
+        fn wait(&mut self, time: Duration) {
+            let end = self.now + time;
+            while self.now < end {
+                self.now += Duration::from_millis(200);
+                let mut output = Vec::new();
+                self.engine.tick(self.now, &mut output);
+                self.carry(output);
+            }
+        }
+
+        fn carry(&mut self, output: Vec<Output>) -> Vec<Vec<u8>> {
+            let mut near = Vec::new();
+            let mut queue = std::collections::VecDeque::from(output);
+            while let Some(one) = queue.pop_front() {
+                match one {
+                    Output::Near(packet) => near.push(packet),
+                    Output::Far { tunnel, to, data } => {
+                        let own = SocketAddr::new(
+                            MACHINE.parse().unwrap(),
+                            PORT + u16::try_from(tunnel).unwrap(),
+                        );
+                        assert!(data.len() + 28 <= 1500, "{} bytes on the wire", data.len());
+                        let sent = packet::datagram(own, to, &data).unwrap();
+                        for back in self.world.take(sent) {
+                            let parsed = packet::parse(&back).unwrap();
+                            let Some(Kind::Ports(from, _)) = packet::kind(&back, &parsed) else {
+                                continue;
+                            };
+                            let data = packet::datagram_data(&back, &parsed).unwrap().to_vec();
+                            let from = SocketAddr::new(parsed.source, from);
+                            let mut more = Vec::new();
+                            self.engine.far(tunnel, from, &data, self.now, &mut more);
+                            queue.extend(more);
+                        }
+                    }
+                    Output::Tell { tunnel, news } => {
+                        if let News::Offer(offer) = &news {
+                            offer.check().unwrap();
+                            self.engine.offer(tunnel, offer.clone(), 1500).unwrap();
+                        }
+                        self.news.push(news);
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+            near
+        }
+
+        fn everything_through(&mut self, id: Id) {
+            let name: Name = "it".parse().unwrap();
+            let offer = Offer {
+                addresses: vec!["10.2.0.2".parse().unwrap()],
+                networks: vec!["0.0.0.0/0".parse().unwrap()],
+                ..Offer::default()
+            };
+            let active = Active {
+                name: &name,
+                offer: &offer,
+                lost: false,
+                on: true,
+            };
+            let table = plan(&Settings::default(), &[active], &[]);
+            self.engine
+                .arrange(table, [(name.clone(), id)].into(), Vec::new());
+        }
+
+        fn ask(&mut self, data: &[u8]) -> Option<Vec<u8>> {
+            let near = SocketAddr::new(NEAR4.into(), 4000);
+            let far = SocketAddr::new(HOST.parse().unwrap(), WHO);
+            let packet = packet::datagram(near, far, data).unwrap();
+            let mut output = Vec::new();
+            self.engine.near(packet, self.now, &mut output);
+            let back = self.carry(output).pop()?;
+            let parsed = packet::parse(&back).unwrap();
+            assert!(packet::intact(&back));
+            Some(packet::datagram_data(&back, &parsed)?.to_vec())
+        }
+
+        fn state(&self, id: Id) -> State {
+            self.engine.health(id, self.now).unwrap().state
+        }
+
+        fn answer(&mut self, id: Id, answer: Answer) {
+            let mut output = Vec::new();
+            self.engine.answer(id, answer, self.now, &mut output);
+            self.carry(output);
+            self.wait(Duration::from_secs(2));
+        }
+
+        fn asks(&self) -> Option<Purpose> {
+            match self.news.last()? {
+                News::Ask(Question::Text { purpose, .. }) => Some(*purpose),
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn it_connects_and_says_what_it_was_given() {
+        let mut lab = Lab::new();
+        let id = lab.add(known(SECRET, PASSWORD), None);
+        assert_eq!(lab.state(id), State::Up);
+        let Some(News::Offer(offer)) = lab.news.last().cloned() else {
+            panic!("{:?}", lab.news)
+        };
+        assert_eq!(offer.addresses, ["10.2.0.2".parse::<IpAddr>().unwrap()]);
+        assert_eq!(offer.dns, ["10.2.0.1".parse::<IpAddr>().unwrap()]);
+        assert!(!lab.engine.weak(id));
+        lab.everything_through(id);
+        assert_eq!(lab.ask(b"who").unwrap(), GATEWAY.as_bytes());
+        let most = usize::from(lab.engine.mtu(id).unwrap()) - 28;
+        assert_eq!(lab.ask(&vec![b'x'; most]).unwrap(), GATEWAY.as_bytes());
+        assert!(
+            lab.world
+                .wire
+                .keys()
+                .all(|(_, to, _)| to.to_string() == GATEWAY),
+            "{:?}",
+            lab.world.wire
+        );
+    }
+
+    #[test]
+    fn what_is_not_known_is_asked_one_by_one() {
+        let mut lab = Lab::new();
+        let id = lab.add(BTreeMap::new(), None);
+        assert!(lab.world.wire.is_empty());
+        assert_eq!(lab.asks(), Some(Purpose::SharedSecret));
+        lab.answer(id, answer(SECRET));
+        assert_eq!(lab.asks(), Some(Purpose::Password));
+        assert_eq!(lab.state(id), State::Asks);
+        lab.answer(id, answer(PASSWORD));
+        assert_eq!(lab.state(id), State::Up);
+    }
+
+    #[test]
+    fn a_wrong_password_is_never_tried_again() {
+        let mut lab = Lab::new();
+        let id = lab.add(known(SECRET, "wrong"), None);
+        assert!(lab.news.contains(&News::Refused(Purpose::Password)));
+        assert_eq!(lab.asks(), Some(Purpose::Password));
+        let before = lab.world.wire.clone();
+        lab.wait(Duration::from_mins(5));
+        lab.engine.renew();
+        lab.wait(Duration::from_mins(1));
+        assert_eq!(lab.world.wire, before);
+        lab.answer(id, answer(PASSWORD));
+        assert_eq!(lab.state(id), State::Up);
+    }
+
+    #[test]
+    fn a_wrong_secret_is_asked_again() {
+        let mut lab = Lab::new();
+        let id = lab.add(known("wrong", PASSWORD), None);
+        assert_eq!(lab.state(id), State::Connecting);
+        lab.wait(Duration::from_secs(20));
+        assert_eq!(lab.asks(), Some(Purpose::SharedSecret));
+        lab.answer(id, answer(SECRET));
+        assert_eq!(lab.state(id), State::Up);
+    }
+
+    #[test]
+    fn it_runs_through_another_vpn_and_carries_one() {
+        let mut lab = Lab::new();
+        let outer = lab.wireguard(None);
+        let inner = lab.add(known(SECRET, PASSWORD), Some(outer));
+        assert_eq!(lab.state(inner), State::Up);
+        lab.everything_through(inner);
+        assert_eq!(lab.ask(b"who").unwrap(), GATEWAY.as_bytes());
+        let most = usize::from(lab.engine.mtu(inner).unwrap()) - 28;
+        assert!(lab.ask(&vec![b'x'; most]).is_some());
+        assert!(
+            lab.world
+                .wire
+                .keys()
+                .all(|(_, to, _)| to.to_string() == WIREGUARD)
+        );
+
+        let mut lab = Lab::new();
+        let outer = lab.add(known(SECRET, PASSWORD), None);
+        let inner = lab.wireguard(Some(outer));
+        lab.everything_through(inner);
+        assert_eq!(lab.ask(b"who").unwrap(), WIREGUARD.as_bytes());
+        assert!(
+            lab.world
+                .wire
+                .keys()
+                .all(|(_, to, _)| to.to_string() == GATEWAY)
+        );
+    }
+
+    #[test]
+    fn a_server_that_goes_away_is_noticed_and_found_again() {
+        let mut lab = Lab::new();
+        let id = lab.add(known(SECRET, PASSWORD), None);
+        lab.everything_through(id);
+        lab.world.power(GATEWAY, false);
+        assert_eq!(lab.ask(b"who"), None);
+        lab.wait(Duration::from_mins(2));
+        assert_eq!(lab.state(id), State::Lost);
+        assert_eq!(lab.ask(b"who"), None);
+        lab.world.power(GATEWAY, true);
+        lab.wait(Duration::from_secs(40));
+        assert_eq!(lab.state(id), State::Up);
+        assert_eq!(lab.ask(b"who").unwrap(), GATEWAY.as_bytes());
+        assert!(
+            lab.world
+                .wire
+                .keys()
+                .all(|(_, to, _)| to.to_string() == GATEWAY)
+        );
+    }
+
+    #[test]
+    fn a_profile_says_what_goes_through_it() {
+        for broken in [
+            L2tp {
+                networks: Vec::new(),
+                ..settings()
+            },
+            L2tp {
+                user: String::new(),
+                ..settings()
+            },
+            L2tp {
+                user: "eva\u{7}".to_owned(),
+                ..settings()
+            },
+            L2tp {
+                server: format!("{GATEWAY}:4500").try_into().unwrap(),
+                ..settings()
+            },
+        ] {
+            let kind = tunnelrow_core::profile::Kind::L2tp(broken);
+            let name = "it".parse().unwrap();
+            assert!(
+                tunnelrow_core::profile::Profile::new(name, None, Offer::default(), kind).is_err()
+            );
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn nothing_that_a_stranger_sends_breaks_it(
+            noise in proptest::collection::vec(any::<u8>(), 0..300),
+            shared in any::<bool>(),
+            like_ike in any::<bool>(),
+        ) {
+            let mut lab = Lab::new();
+            let id = lab.add(known(SECRET, PASSWORD), None);
+            let mut data = noise;
+            if like_ike && data.len() > 28 {
+                let length = u32::try_from(data.len()).unwrap();
+                data[17] = 0x10;
+                data[24..28].copy_from_slice(&length.to_be_bytes());
+                if shared {
+                    data.splice(..0, [0; 4]);
+                }
+            }
+            let from = SocketAddr::new(GATEWAY.parse().unwrap(), if shared { 4500 } else { 500 });
+            let mut output = Vec::new();
+            lab.engine.far(id, from, &data, lab.now, &mut output);
+            prop_assert!(output.is_empty());
+            lab.everything_through(id);
+            prop_assert_eq!(lab.ask(b"who").unwrap(), GATEWAY.as_bytes());
+        }
+    }
+}

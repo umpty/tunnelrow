@@ -1,5 +1,6 @@
 //! What every kind of VPN is to the router: something that takes packets and gives packets.
 
+use crate::kind::{Answer, News};
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -10,6 +11,11 @@ pub enum Action {
     Send { to: SocketAddr, data: Vec<u8> },
     /// A packet came out of the VPN.
     Receive(Vec<u8>),
+    /// Give this packet to the driver of the VPN, see [`crate::kind`].
+    Hand(Vec<u8>),
+    /// Something that the service has to know, as a driver says it. For a kind that learns its addresses while
+    /// connecting, asks for a password, or can end. The state itself is in [`Adapter::health`].
+    Tell(News),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +24,10 @@ pub enum State {
     Up,
     /// It worked, and does not answer any more.
     Lost,
+    /// It waits for an answer of the user.
+    Asks,
+    /// It stopped, and only the user starts it again.
+    Ended,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,7 +56,19 @@ pub trait Adapter: Send {
     fn overhead(&self) -> u16;
     /// The largest packet that fits is a multiple of this.
     fn step(&self) -> u16;
+    /// Hears the largest packet that fits, before it connects.
+    fn fit(&mut self, _: u16) {}
+    /// True when it is connected with ciphers that can be broken.
+    fn weak(&self) -> bool {
+        false
+    }
     fn health(&self, now: Instant) -> Health;
-    /// The servers it talks to.
+    /// The servers it sends datagrams to. Empty for a kind with a driver.
     fn servers(&self) -> Vec<SocketAddr>;
+    /// Takes over what a driver says about itself. An adapter that knows its own state leaves this out.
+    fn set_state(&mut self, _: State, _: Instant) {}
+    /// Takes the answer to the last question.
+    fn answer(&mut self, _: Answer, _: Instant, _: &mut Vec<Action>) {}
+    /// Says goodbye, for a server that would keep the session otherwise. Nothing is called after this.
+    fn close(&mut self, _: Instant, _: &mut Vec<Action>) {}
 }

@@ -19,7 +19,8 @@ It connects to nothing else.
 | `packet`, `pieces`, `flows` | Reading and rewriting packets, and who may answer | Nothing |
 | `import`, `profile`, `text` | Files of strangers | Nothing |
 | `settings`, `plan` | Rules, and the table that is made of them | `profile` |
-| `adapter`, `wireguard` | What a kind of VPN is, and the first one | `boringtun` |
+| `adapter`, `wireguard` | What the router needs of a VPN, and the first kind | `boringtun` |
+| `kind` | What a kind with a protocol of its own has to do, and what it can ask | `profile` |
 | `engine` | The router between the interface and all VPNs | All of the above |
 | `crates/tunnelrow-system` | The interface, routes, firewall, DNS, sockets around our own routes, and the journal | The core |
 | `crates/tunnelrow-client` | Finding files, and talking to the service | The core |
@@ -55,6 +56,21 @@ The socket is `/run/tunnelrow/control` or `/var/run/tunnelrow/control`. One line
 **A crash.** The interface goes away with the process, and its routes with it. The firewall stays. The system starts the service again, which first takes back what the journal names, except the firewall, and then switches on what was on.
 
 **Another network.** The system says that something changed. The service compares what the network looks like, and when the way out is another one it opens new sockets and agrees on new keys. The table is made again with the networks that the machine is in now.
+
+## Adding a kind of VPN
+
+1. Add its settings to `Kind` in `profile.rs`, with a check for what a hostile file can say, and its servers to `Kind::servers`. Secrets are texts under a `Purpose` and never part of the profile.
+2. Read its files in a module of its own next to `import.rs`. What is not known is left out and named, a script is never run.
+3. Write a `Driver` from `kind.rs`. `start` returns at once with something that is `Running`, and dropping that stops everything. Name it in `speaker` in `drivers.rs` of the service.
+4. Take every connection to a server from `Outside`, or hand a socket of a library to `adopt`. Anything else ends in our own routes, or at the firewall.
+5. Say everything through `Teller`: `Offer` once connected and after each change, `Packet` for what comes out, `Lost` while the server is silent. Packets are whole, with their IP header.
+6. Ask with `Ask` and wait for `answer`. Say `Refused` when the server does not take a text, and never send the same one again: an account can be locked by that.
+7. Say `Ended` when only the user can go on. The service keeps the traffic stopped as its guard says, and never starts it again by itself.
+8. Treat everything of a server as hostile. The service checks each offer, but lengths and texts of the protocol are for the driver.
+9. Leave routes, the DNS and the firewall alone, also when a library wants to set them.
+10. `made_up.rs` in the lab is the smallest one, and `made_up.rs` in its tests shows how to test one without a network.
+
+A protocol that is only datagrams to servers, such as WireGuard, is an `Adapter` and not a driver: the router speaks it itself, it needs no thread or socket, and it also runs through another VPN. It says the same news with `Action::Tell`, gets answers in `answer`, and says goodbye in `close`.
 
 ## Which network wins
 

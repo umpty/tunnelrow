@@ -1,7 +1,7 @@
 //! What the service says about itself.
 
-use super::{Answer, Condition, Instant, IpAddr, Kind, Line, Name, Reply, Service, State, Status};
-use tunnelrow_core::control::Hop;
+use super::{Answer, Condition, Instant, IpAddr, Line, Name, Reply, Service, State, Status};
+use tunnelrow_core::control::{Asked, Hop};
 
 /// More networks than this are only counted.
 const SHOWN: usize = 12;
@@ -26,6 +26,12 @@ impl Service {
         let Some(node) = self.nodes.get(hop) else {
             return Condition::Off;
         };
+        if node.ended {
+            return Condition::Ended;
+        }
+        if node.asked.is_some() {
+            return Condition::Asks;
+        }
         match (node.id, node.state) {
             (None, _) if self.link.interface.is_none() => Condition::Waiting,
             (None, _) if node.servers.iter().any(Option::is_none) => Condition::LookingUp,
@@ -43,8 +49,8 @@ impl Service {
             hops.clone()
         };
         let worst = |conditions: Vec<Condition>| {
-            use Condition::{Connecting, LookingUp, Lost, On, Waiting};
-            [Waiting, Lost, LookingUp, Connecting, On]
+            use Condition::{Asks, Connecting, Ended, LookingUp, Lost, On, Waiting};
+            [Ended, Asks, Waiting, Lost, LookingUp, Connecting, On]
                 .into_iter()
                 .find(|condition| conditions.contains(condition))
         };
@@ -61,11 +67,11 @@ impl Service {
         let traffic = id.and_then(|id| self.engine.traffic(id));
         let profile = self.store.profile(name);
         let servers = profile.map(|profile| {
-            let Kind::WireGuard(wireguard) = &profile.kind;
-            wireguard
-                .peers
+            profile
+                .kind
+                .servers()
                 .iter()
-                .map(|peer| peer.endpoint.to_string())
+                .map(|(endpoint, _)| endpoint.to_string())
                 .collect()
         });
         let offer = self.last(name).map(|(_, offer)| offer);
@@ -73,12 +79,9 @@ impl Service {
         Line {
             name: name.clone(),
             group: profile.and_then(|profile| profile.group.clone()),
-            kind: if hops.is_empty() {
-                "wireguard"
-            } else {
-                "chain"
-            }
-            .to_owned(),
+            kind: profile
+                .map_or("chain", |profile| profile.kind.name())
+                .to_owned(),
             hops: hops
                 .into_iter()
                 .map(|name| Hop {
@@ -104,6 +107,18 @@ impl Service {
                 .map(|agreed| agreed.as_secs()),
             received: traffic.map_or(0, |traffic| traffic.received),
             sent: traffic.map_or(0, |traffic| traffic.sent),
+            asked: way.iter().filter(|_| on).find_map(|hop| {
+                let (number, question) = self.nodes.get(hop)?.asked.clone()?;
+                Some(Asked {
+                    name: hop.clone(),
+                    number,
+                    question,
+                })
+            }),
+            weak: way
+                .iter()
+                .filter_map(|hop| self.nodes.get(hop)?.id)
+                .any(|id| on && self.engine.weak(id)),
             problem: way
                 .iter()
                 .filter(|_| on)

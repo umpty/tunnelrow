@@ -1,0 +1,485 @@
+//! The VPNs whose protocol runs outside the router: which driver each has, and what passes between them.
+
+use super::{
+    Arc, AtomicBool, Event, Id, Instant, IpAddr, Kind, Name, Ordering, Out as Way, Secrets,
+    Service, SocketAddr, State, SyncSender, WireGuard, socket, threads, wireguard_index,
+};
+use std::collections::BTreeMap;
+use std::io;
+use std::net::{TcpStream, UdpSocket};
+use std::os::fd::BorrowedFd;
+use std::sync::mpsc::{RecvTimeoutError, TrySendError, sync_channel};
+use std::time::Duration;
+use tunnelrow_core::adapter::Adapter;
+use tunnelrow_core::kind::{
+    Answer, Driver, News, Outside, Protocol, Question, Remote, Server, Start, Teller,
+};
+use tunnelrow_core::l2tp::Device as L2tp;
+use tunnelrow_core::profile::{Offer, Profile};
+use tunnelrow_core::text::Domain;
+
+const FULL: Duration = Duration::from_millis(1);
+const PATIENCE: Duration = Duration::from_millis(100);
+/// More servers than this in one connection are no VPN any more, but a hostile server.
+const MOST_SERVERS: usize = 32;
+
+/// Who speaks the protocol of a VPN.
+pub(super) enum Speaker {
+    /// The router itself. For protocols that are only datagrams to servers, which also run through another VPN.
+    Adapter(Box<dyn Adapter>),
+    #[cfg_attr(
+        not(feature = "made-up"),
+        expect(dead_code, reason = "no kind has a driver so far")
+    )]
+    Driver(Box<dyn Driver>),
+}
+
+/// The hands of one start of a driver. They let go when `alive` is false, so the loop never waits for a driver
+/// that waits for the loop.
+struct Hands {
+    turn: u64,
+    alive: Arc<AtomicBool>,
+    events: SyncSender<Event>,
+}
+
+impl Hands {
+    fn send(&self, mut event: Event) -> bool {
+        while self.alive.load(Ordering::Relaxed) {
+            match self.events.try_send(event) {
+                Ok(()) => return true,
+                Err(TrySendError::Full(back)) => event = back,
+                Err(TrySendError::Disconnected(_)) => return false,
+            }
+            std::thread::sleep(FULL);
+        }
+        false
+    }
+
+    fn way(&self, server: Option<Server>, adopted: bool) -> io::Result<Way> {
+        let gone = || io::Error::from(io::ErrorKind::ConnectionAborted);
+        let (reply, answer) = sync_channel(1);
+        let sent = self.send(Event::Open {
+            turn: self.turn,
+            server,
+            adopted,
+            reply,
+        });
+        while sent && self.alive.load(Ordering::Relaxed) {
+            match answer.recv_timeout(PATIENCE) {
+                Ok(way) if way.interface.is_empty() => {
+                    return Err(io::ErrorKind::NetworkUnreachable.into());
+                }
+                Ok(way) => return Ok(way),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+            }
+        }
+        Err(gone())
+    }
+}
+
+impl Outside for Hands {
+    fn udp(&self, server: SocketAddr) -> io::Result<UdpSocket> {
+        let protocol = Protocol::Udp;
+        let address = server;
+        let way = self.way(Some(Server { address, protocol }), false)?;
+        let socket = socket::outside(server, &way.interface)?;
+        socket.connect(server)?;
+        Ok(socket)
+    }
+
+    fn tcp(&self, server: SocketAddr, patience: Duration) -> io::Result<TcpStream> {
+        let protocol = Protocol::Tcp;
+        let address = server;
+        let way = self.way(Some(Server { address, protocol }), false)?;
+        socket::connect(server, &way.interface, patience)
+    }
+
+    fn adopt(&self, socket: BorrowedFd<'_>, server: Server) -> io::Result<()> {
+        let way = self.way(Some(server), true)?;
+        socket::adopt(socket, &way.interface, server.address.is_ipv6())
+    }
+
+    fn look_up(&self, name: &Domain) -> io::Result<Vec<IpAddr>> {
+        let way = self.way(None, false)?;
+        threads::ask_outside(name, &way).map_err(io::Error::other)
+    }
+}
+
+impl Service {
+    /// The one place that names who speaks which kind. `local` is the address that the servers see, or the one that
+    /// a router on the way changes.
+    pub(super) fn speaker(
+        &mut self,
+        name: &Name,
+        kind: &Kind,
+        servers: &[SocketAddr],
+        local: Option<IpAddr>,
+    ) -> Result<Speaker, String> {
+        let secrets = self.secrets(name);
+        match (kind, secrets) {
+            (
+                Kind::WireGuard(wireguard),
+                Some(Secrets::WireGuard {
+                    private_key,
+                    shared_keys,
+                }),
+            ) => {
+                let index = wireguard_index(&mut self.index);
+                Ok(Speaker::Adapter(Box::new(WireGuard::new(
+                    wireguard,
+                    &private_key,
+                    &shared_keys,
+                    servers,
+                    index,
+                ))))
+            }
+            (Kind::WireGuard(_), _) => Err("its keys are gone. Import it again".to_owned()),
+            (Kind::L2tp(l2tp), secrets) => {
+                let texts = match secrets {
+                    Some(Secrets::Texts(texts)) => texts,
+                    _ => BTreeMap::new(),
+                };
+                let (Some(server), Some(local)) = (servers.first(), local) else {
+                    return Err("no way to the server".to_owned());
+                };
+                let device = L2tp::new(l2tp.clone(), texts, server.ip(), local);
+                Ok(Speaker::Adapter(Box::new(device)))
+            }
+            #[cfg(feature = "made-up")]
+            (Kind::MadeUp(_), _) => Ok(Speaker::Driver(Box::new(tunnelrow_lab::made_up::MadeUp))),
+            #[allow(
+                unreachable_patterns,
+                clippy::allow_attributes,
+                reason = "a build of all crates knows a kind for tests that this program does not have"
+            )]
+            _ => Err("this version cannot connect to this kind of VPN".to_owned()),
+        }
+    }
+
+    /// What was kept, and the texts that worked since it was switched on.
+    fn secrets(&self, name: &Name) -> Option<Secrets> {
+        let mut secrets = self.store.secrets(name).cloned();
+        if let (Some(Secrets::Texts(texts)), Some(node)) = (&mut secrets, self.nodes.get(name)) {
+            texts.extend(node.session.clone());
+        }
+        secrets
+    }
+
+    /// The address that a VPN sends from to its server.
+    pub(super) fn local(&self, server: SocketAddr, via: Option<&Name>) -> Option<IpAddr> {
+        if let Some(via) = via {
+            return self.store.offer(via)?.address(server.is_ipv6());
+        }
+        let socket = socket::outside(server, self.link.interface.as_ref()?).ok()?;
+        // This sends nothing. It only makes the system choose.
+        socket.connect(server).ok()?;
+        Some(socket.local_addr().ok()?.ip())
+    }
+
+    pub(super) fn close(&mut self, name: &Name) {
+        let mut output = Vec::new();
+        if let Some(id) = self.nodes.get(name).and_then(|node| node.id) {
+            self.engine.close(id, Instant::now(), &mut output);
+        }
+        self.send(output);
+    }
+
+    /// Starts a VPN that has a driver.
+    pub(super) fn launch(
+        &mut self,
+        name: &Name,
+        driver: &dyn Driver,
+        profile: Profile,
+        servers: Vec<SocketAddr>,
+    ) -> Result<(), String> {
+        let secrets = self.secrets(name);
+        let Some(node) = self.nodes.get_mut(name) else {
+            return Ok(());
+        };
+        if node.via.is_some() {
+            return Err("this kind of VPN cannot run through another one yet".to_owned());
+        }
+        if self.link.interface.is_none() {
+            return Err("this machine has no network".to_owned());
+        }
+        let offer = self.store.offer(name).cloned().unwrap_or_default();
+        let id = self
+            .engine
+            .add(Box::new(Remote::default()), offer, None, self.link.mtu)
+            .map_err(|error| error.to_string())?;
+        self.turn += 1;
+        node.let_go();
+        node.id = Some(id);
+        node.turn = self.turn;
+        node.problem = None;
+        node.alive = Arc::new(AtomicBool::new(true));
+        let hands = |node: &super::Node| Hands {
+            turn: node.turn,
+            alive: Arc::clone(&node.alive),
+            events: self.events.clone(),
+        };
+        let teller = hands(node);
+        let turn = node.turn;
+        let start = Start {
+            profile,
+            secrets,
+            servers,
+            mtu: self.link.mtu,
+            outside: Arc::new(hands(node)),
+            news: Teller::new(move |news| teller.send(Event::News { turn, news })),
+        };
+        match driver.start(start) {
+            Ok(running) => node.running = Some(running),
+            Err(reason) => self.end(name, &reason),
+        }
+        Ok(())
+    }
+
+    fn turned(&self, turn: u64) -> Option<Name> {
+        self.nodes
+            .iter()
+            .find(|(_, node)| node.running.is_some() && node.turn == turn)
+            .map(|(name, _)| name.clone())
+    }
+
+    /// Lets the firewall and the routes know a server before a driver talks to it.
+    pub(super) fn open(
+        &mut self,
+        turn: u64,
+        server: Option<Server>,
+        adopted: bool,
+        reply: &SyncSender<Way>,
+    ) {
+        let Some(name) = self.turned(turn) else {
+            return;
+        };
+        if let (Some(server), Some(node)) = (server, self.nodes.get_mut(&name)) {
+            let usable = !server.address.ip().is_loopback()
+                && !server.address.ip().is_multicast()
+                && !server.address.ip().is_unspecified();
+            if !usable || node.opened.len() >= MOST_SERVERS && !node.opened.contains_key(&server) {
+                // Without an answer the driver hears that it may not.
+                return;
+            }
+            let before = node.opened.insert(server, adopted);
+            if before != Some(adopted)
+                && let Err(problem) = self.arrange()
+            {
+                self.log(&problem);
+                return;
+            }
+        }
+        let _ = reply.send(self.way());
+    }
+
+    pub(super) fn way(&self) -> Way {
+        Way {
+            interface: self.link.interface.clone().unwrap_or_default(),
+            resolvers: self.link.resolvers.clone(),
+        }
+    }
+
+    fn state(&mut self, name: &Name, state: State) {
+        if let Some(id) = self.nodes.get(name).and_then(|node| node.id) {
+            self.engine.set_state(id, state, Instant::now());
+        }
+        self.look();
+    }
+
+    /// It is over until the user starts it again. Its traffic stays stopped as the guard says.
+    pub(super) fn end(&mut self, name: &Name, reason: &str) {
+        self.close(name);
+        if let Some(node) = self.nodes.get_mut(name) {
+            node.let_go();
+            node.session.clear();
+            node.problem = Some(reason.to_owned());
+            node.ended = true;
+        }
+        if let Err(error) = self.store.end(name, Some(reason.to_owned())) {
+            self.log(&error.to_string());
+        }
+        self.look();
+    }
+
+    /// The user wants it again.
+    pub(super) fn revive(&mut self, name: &Name) -> Result<(), String> {
+        self.store
+            .end(name, None)
+            .map_err(|error| error.to_string())?;
+        if let Some(node) = self.nodes.get_mut(name).filter(|node| node.ended) {
+            node.ended = false;
+            node.problem = None;
+            if let Some(id) = node.id.take() {
+                self.engine.remove(id);
+            }
+            self.sweep();
+        }
+        Ok(())
+    }
+
+    pub(super) fn told(&mut self, turn: u64, news: News) {
+        if let Some(name) = self.turned(turn) {
+            self.heard(&name, news);
+        }
+    }
+
+    pub(super) fn told_by(&mut self, tunnel: Id, news: News) {
+        let found = self.nodes.iter().find(|(_, node)| node.id == Some(tunnel));
+        if let Some(name) = found.map(|(name, _)| name.clone()) {
+            self.heard(&name, news);
+        }
+    }
+
+    fn heard(&mut self, name: &Name, news: News) {
+        match news {
+            News::Packet(packet) => {
+                let mut output = Vec::new();
+                if let Some(id) = self.nodes.get(name).and_then(|node| node.id) {
+                    self.engine.handed(id, packet, Instant::now(), &mut output);
+                }
+                self.send(output);
+            }
+            News::Offer(offer) => {
+                if let Err(problem) = self.offered(name, offer) {
+                    self.end(
+                        name,
+                        &format!("the server hands out what cannot be: {problem}"),
+                    );
+                }
+            }
+            News::Connecting => {
+                if let Some(node) = self.nodes.get_mut(name) {
+                    node.asked = None;
+                }
+                self.state(name, State::Connecting);
+            }
+            News::Lost => self.state(name, State::Lost),
+            News::Ask(question) => match question.checked() {
+                Ok(question) => {
+                    self.turn += 1;
+                    let number = self.turn;
+                    if let Some(node) = self.nodes.get_mut(name) {
+                        node.asked = Some((number, question));
+                    }
+                    self.state(name, State::Asks);
+                }
+                Err(problem) => self.end(name, problem),
+            },
+            News::Refused(purpose) => {
+                if let Some(node) = self.nodes.get_mut(name) {
+                    node.given.remove(&purpose);
+                    node.session.remove(&purpose);
+                }
+                if let Err(error) = self.store.keep(name, purpose, None) {
+                    self.log(&error.to_string());
+                }
+            }
+            News::Ended { reason } => self.end(name, &reason),
+        }
+    }
+
+    fn offered(&mut self, name: &Name, offer: Offer) -> Result<(), String> {
+        offer.check().map_err(|error| error.to_string())?;
+        let same = self.store.offer(name) == Some(&offer);
+        let Some(node) = self.nodes.get_mut(name) else {
+            return Ok(());
+        };
+        node.asked = None;
+        node.problem = None;
+        let (id, given) = (node.id, std::mem::take(&mut node.given));
+        let mut kept = Ok(());
+        for (purpose, (text, keep)) in given {
+            node.session.insert(purpose, text.clone());
+            if keep && kept.is_ok() {
+                kept = self.store.keep(name, purpose, Some(text));
+            }
+        }
+        if let Some(id) = id {
+            self.engine
+                .offer(id, offer.clone(), self.link.mtu)
+                .map_err(|error| error.to_string())?;
+            if !same {
+                // Those inside it talk from an address that is gone.
+                for other in self.nodes.values_mut() {
+                    if other.via.as_ref() == Some(name)
+                        && let Some(id) = other.id.take()
+                    {
+                        self.engine.remove(id);
+                    }
+                }
+                self.sweep();
+            }
+        }
+        if let Err(error) = kept.and_then(|()| self.store.offered(name, offer)) {
+            self.log(&error.to_string());
+        }
+        self.state(name, State::Up);
+        self.report(Self::arrange);
+        self.start_all();
+        Ok(())
+    }
+
+    /// The user answers a question.
+    pub(super) fn answer(
+        &mut self,
+        name: &Name,
+        number: u64,
+        answer: Answer,
+    ) -> Result<(), String> {
+        let gone = || "this is not asked any more".to_owned();
+        let node = self.nodes.get_mut(name).ok_or_else(gone)?;
+        let question = match node.asked.take() {
+            Some((asked, question)) if asked == number => question,
+            other => {
+                node.asked = other;
+                return Err(gone());
+            }
+        };
+        match (&question, &answer) {
+            (_, Answer::Cancel {}) => {
+                self.end(name, "signing in was cancelled");
+                return Ok(());
+            }
+            (Question::Text { purpose, .. }, Answer::Text { text, keep }) => {
+                node.given.insert(*purpose, (text.clone(), *keep));
+            }
+            (Question::Certificate { fingerprint, .. }, Answer::Trust {}) => self
+                .store
+                .trust(name, fingerprint.clone())
+                .map_err(|error| error.to_string())?,
+            (Question::Code { .. }, Answer::Text { .. })
+            | (Question::Browser { .. }, Answer::Opened {}) => {}
+            _ => {
+                node.asked = Some((number, question));
+                return Err("this is no answer to that question".to_owned());
+            }
+        }
+        let mut output = Vec::new();
+        if let Some(node) = self.nodes.get_mut(name) {
+            if let Some(running) = node.running.as_mut() {
+                running.answer(answer);
+            } else if let Some(id) = node.id {
+                self.engine.answer(id, answer, Instant::now(), &mut output);
+            }
+        }
+        self.send(output);
+        self.state(name, State::Connecting);
+        Ok(())
+    }
+
+    /// Tells every driver that its connections may be dead, and which size fits now.
+    pub(super) fn renew(&mut self) {
+        for (name, node) in &mut self.nodes {
+            if let Some(running) = node.running.as_mut() {
+                running.renew();
+                if let (Some(id), Some(offer)) = (node.id, self.store.offer(name)) {
+                    // What does not fit now is told again with the next offer.
+                    let _ = self.engine.offer(id, offer.clone(), self.link.mtu);
+                }
+            }
+        }
+    }
+}

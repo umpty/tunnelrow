@@ -1,6 +1,7 @@
 //! What the system has to look like.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
+use tunnelrow_core::kind::Server;
 use tunnelrow_core::plan::Table;
 use tunnelrow_core::text::Domain;
 
@@ -22,7 +23,9 @@ pub struct Dns {
 pub struct Arrangement {
     pub table: Table,
     /// Servers that we talk to over the network ourselves.
-    pub servers: Vec<SocketAddr>,
+    pub servers: Vec<Server>,
+    /// Those of `servers` that a program without our rights talks to, over a socket that it handed to us.
+    pub adopted: Vec<Server>,
     pub mtu: u16,
     pub dns: Option<Dns>,
 }

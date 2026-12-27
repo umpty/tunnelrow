@@ -52,10 +52,10 @@ const ALIVE: [u8; 16] = [
 ];
 
 const FIRST_WAIT: Duration = Duration::from_secs(1);
-const TRIES: u32 = 5;
+const TRIES: u32 = 4;
 const IKE_LIFE: Duration = Duration::from_hours(8);
 const ESP_LIFE: Duration = Duration::from_hours(1);
-const LEAST_LIFE: Duration = Duration::from_mins(1);
+const LEAST_LIFE: Duration = Duration::from_secs(10);
 /// How long old keys still open what was on its way.
 const OVERLAP: Duration = Duration::from_secs(30);
 const AGAIN: Duration = Duration::from_secs(20);
@@ -892,6 +892,10 @@ impl Session {
             self.agree(&header, body, now, out);
             return;
         }
+        if header.exchange == MAIN && header.theirs == [0; 8] {
+            self.invited(now, out);
+            return;
+        }
         let ours = self.agreement.as_ref().is_some_and(|agreement| {
             (agreement.header.ours, agreement.header.theirs) == (header.ours, header.theirs)
         });
@@ -904,6 +908,19 @@ impl Session {
             INFORMATION => self.informed(&header, body, now, out),
             _ => None,
         };
+    }
+
+    /// The server wants to agree on everything again. We start that ourselves, which it takes as well. Anybody can send
+    /// this, so it does not count more than once in a while.
+    fn invited(&mut self, now: Instant, out: &mut Vec<Output>) {
+        let young = |agreement: &Agreement| now.duration_since(agreement.made) < AGAIN;
+        if self.first.is_none()
+            && self.current().is_some()
+            && !self.agreement.as_ref().is_some_and(young)
+            && self.retry.is_none_or(|retry| now >= retry)
+        {
+            self.first = Some(First::new(&self.config, now, out));
+        }
     }
 
     fn open(&mut self, data: &[u8], now: Instant, out: &mut Vec<Output>) {
@@ -955,9 +972,8 @@ impl Session {
             // Keys that were asked for under the old agreement will not come any more.
             self.quick = None;
             self.asked.clear();
-            if self.current().is_none_or(|at| self.old(at, now)) {
-                self.ask(now, out);
-            }
+            // Some servers forget the keys for ESP together with the agreement that they were made under.
+            self.ask(now, out);
         }
     }
 

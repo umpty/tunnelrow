@@ -19,11 +19,11 @@ crypto-bigint = { version = "0.7", default-features = false, features = ["alloc"
 des = { version = "0.9", features = ["zeroize"] }
 getrandom = "0.4"
 hmac = "0.13"
-md-5 = "0.11"
-md4 = "0.11"
 ipnet = { version = "2.11", features = ["serde"] }
 libc = "0.2"
-nix = { version = "0.31", features = ["fs", "net", "poll", "socket", "user"] }
+md-5 = "0.11"
+md4 = "0.11"
+nix = { version = "0.31", features = ["fs", "net", "poll", "socket", "term", "user"] }
 proptest = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -39,6 +39,7 @@ tunnelrow-client = { path = "crates/tunnelrow-client" }
 tunnelrow-core = { path = "crates/tunnelrow-core" }
 tunnelrow-ipsec = { path = "crates/tunnelrow-ipsec" }
 tunnelrow-l2tp = { path = "crates/tunnelrow-l2tp" }
+tunnelrow-lab = { path = "crates/tunnelrow-lab" }
 tunnelrow-system = { path = "crates/tunnelrow-system" }
 zeroize = { version = "1.8", features = ["serde"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }

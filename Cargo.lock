@@ -1305,6 +1305,7 @@ dependencies = [
  "thiserror",
  "tunnelrow-client",
  "tunnelrow-core",
+ "tunnelrow-lab",
  "tunnelrow-system",
  "zeroize",
 ]
@@ -1334,6 +1335,8 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "tunnelrow-ipsec",
+ "tunnelrow-l2tp",
  "zeroize",
 ]
 
@@ -1374,8 +1377,10 @@ dependencies = [
  "base64",
  "defguard_boringtun",
  "libc",
+ "proptest",
  "smoltcp",
  "tunnelrow-core",
+ "tunnelrow-ipsec",
 ]
 
 [[package]]

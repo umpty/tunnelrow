@@ -1,5 +1,6 @@
 //! What the command line and the window say to the service, and what it answers. One line of JSON each.
 
+use crate::kind::{self, Question};
 use crate::plan::{Reason, Way};
 use crate::profile::{Profile, Secrets};
 use crate::settings::{Guard, Settings};
@@ -44,6 +45,12 @@ pub enum Request {
     Exit {
         name: Name,
     },
+    /// Answers what a VPN asks. `number` is that of the question, so that an answer never goes to the next one.
+    Answer {
+        name: Name,
+        number: u64,
+        answer: kind::Answer,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -69,6 +76,18 @@ pub enum Condition {
     On,
     /// It does not answer any more.
     Lost,
+    /// It waits for an answer of the user.
+    Asks,
+    /// It stopped, and only the user starts it again.
+    Ended,
+}
+
+/// A question, and which VPN asks it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Asked {
+    pub name: Name,
+    pub number: u64,
+    pub question: Question,
 }
 
 /// One VPN of a chain.
@@ -103,6 +122,12 @@ pub struct Line {
     pub agreed: Option<u64>,
     pub received: u64,
     pub sent: u64,
+    /// What it, or a VPN of the chain, wants to know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<Asked>,
+    /// It is connected with ciphers that can be broken, because its server knows nothing better.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub weak: bool,
     /// Why it does not work, when that is known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,

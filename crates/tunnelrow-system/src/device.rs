@@ -116,6 +116,7 @@ fn open() -> io::Result<(OwnedFd, String)> {
 impl Device {
     /// Makes the interface. It goes away with both halves, also when the program is killed.
     pub fn open() -> io::Result<(Self, Reader)> {
+        let _alone = crate::command::alone();
         let (descriptor, name) = open()?;
         let file: File = descriptor.into();
         let (ended, alive) = nix::unistd::pipe()?;
