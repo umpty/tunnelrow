@@ -1,9 +1,10 @@
 //! The VPNs that run: starting them, stopping them, and finding their servers.
 
+use super::apart::Beginning;
 use super::drivers::Speaker;
 use super::{
     Arc, AtomicBool, BTreeMap, DNS_PORT, Endpoint, Id, Instant, IpAddr, LOOKUP_LIFE, Lookup, Name,
-    Node, Ordering, Service, SocketAddr, Store, dns, socket, threads,
+    Node, Service, SocketAddr, Store, dns, socket, threads,
 };
 use tunnelrow_core::adapter::Adapter;
 
@@ -70,6 +71,8 @@ impl Service {
                 since: None,
                 tickets: BTreeMap::new(),
                 running: None,
+                apart: None,
+                stream: None,
                 turn: 0,
                 opened: BTreeMap::new(),
                 asked: None,
@@ -97,6 +100,8 @@ impl Service {
         for node in self.nodes.values_mut() {
             if node.id.is_none_or(|id| engine.mtu(id).is_none()) {
                 node.id = None;
+                node.apart = None;
+                node.stream = None;
                 node.state = None;
                 node.sockets.clear();
             }
@@ -153,12 +158,20 @@ impl Service {
             },
             None => None,
         };
-        let local = servers
-            .first()
-            .and_then(|server| self.local(*server, via.as_ref()));
-        let started = match self.speaker(name, &profile.kind, &servers, local) {
-            Ok(Speaker::Adapter(adapter)) => self.connect(name, &servers, outer, adapter),
+        let started = match self.speaker(name, &profile.kind, &servers) {
+            Ok(Speaker::Adapter(adapter)) => self.connect(name, &servers, outer, adapter, false),
             Ok(Speaker::Driver(driver)) => self.launch(name, driver.as_ref(), profile, servers),
+            Ok(Speaker::Apart { secrets, over_tcp }) => {
+                let beginning = Beginning {
+                    local: servers
+                        .first()
+                        .and_then(|server| self.local(*server, via.as_ref())),
+                    profile,
+                    secrets,
+                    servers,
+                };
+                self.part(name, &beginning, over_tcp, outer)
+            }
             Err(problem) => Err(problem),
         };
         match started {
@@ -183,6 +196,7 @@ impl Service {
         servers: &[SocketAddr],
         via: Option<Id>,
         adapter: Box<dyn Adapter>,
+        over_tcp: bool,
     ) -> Result<(), String> {
         let interface = match (&via, &self.link.interface) {
             (None, None) => return Err("this machine has no network".to_owned()),
@@ -196,12 +210,12 @@ impl Service {
         let Some(node) = self.nodes.get_mut(name) else {
             return Ok(());
         };
+        node.let_go();
         node.id = Some(id);
         node.problem = None;
-        node.alive.store(false, Ordering::Relaxed);
         node.alive = Arc::new(AtomicBool::new(true));
         node.sockets.clear();
-        if via.is_none() {
+        if via.is_none() && !over_tcp {
             for six in [false, true] {
                 let Some(server) = servers.iter().find(|server| server.is_ipv6() == six) else {
                     continue;

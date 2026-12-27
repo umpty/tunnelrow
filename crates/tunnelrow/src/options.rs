@@ -165,6 +165,9 @@ pub(crate) enum ServiceOrder {
     },
     /// Put the network back after a crash, when the service does not run
     Repair,
+    /// Speaks with the server of one VPN, without rights. The service does this
+    #[command(hide = true)]
+    Speak,
     /// Run it here. The system does this
     Run {
         #[arg(long)]

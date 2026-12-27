@@ -136,7 +136,7 @@ impl Question {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Answer {
     /// For a text or a code. It is only kept when the user wants that, and only after it worked.
@@ -152,7 +152,7 @@ pub enum Answer {
 }
 
 /// What a driver tells the service. In any order and as often as needed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum News {
     /// A packet came out of the VPN.
     Packet(Vec<u8>),

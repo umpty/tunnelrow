@@ -4,6 +4,7 @@
 //! hand out the same address do not meet. A VPN that runs through another one is a datagram inside it.
 
 use crate::adapter::{Action, Adapter, Health, State};
+use crate::apart::{About, Order};
 use crate::flows::{Flow, Flows, FragmentKey, Key};
 use crate::kind::{Answer, News, Remote};
 use crate::packet::{self, End, Fragment, Kind, Parsed, Refusal, UDP};
@@ -46,6 +47,8 @@ pub enum Output {
     Hand { tunnel: Id, data: Vec<u8> },
     /// What an adapter says about its VPN.
     Tell { tunnel: Id, news: News },
+    /// For the process that an adapter runs in.
+    Order { tunnel: Id, order: Order },
     /// The answer to a question of our own.
     Answer { ticket: u16, data: Vec<u8> },
 }
@@ -535,13 +538,34 @@ impl Engine {
         taken
     }
 
+    fn allows(&self, id: Id, server: SocketAddr) -> bool {
+        self.tunnels
+            .get(&id)
+            .is_some_and(|tunnel| tunnel.adapter.allows(server))
+    }
+
+    /// Does what an adapter in another process wants.
+    pub fn perform(&mut self, id: Id, action: Action, now: Instant, output: &mut Vec<Output>) {
+        self.act(id, vec![action], now, output);
+    }
+
+    pub fn learn(&mut self, id: Id, about: About, now: Instant) {
+        if let Some(tunnel) = self.tunnels.get_mut(&id) {
+            tunnel.adapter.learn(about, now);
+        }
+    }
+
     fn act(&mut self, id: Id, actions: Vec<Action>, now: Instant, output: &mut Vec<Output>) {
         for action in actions {
             match action {
-                Action::Send { to, data } => self.wrap(id, to, data, now, output),
+                Action::Send { to, data } if self.allows(id, to) => {
+                    self.wrap(id, to, data, now, output);
+                }
+                Action::Send { .. } => {}
                 Action::Receive(bytes) => self.arrived(id, bytes, now, output),
                 Action::Hand(data) => output.push(Output::Hand { tunnel: id, data }),
                 Action::Tell(news) => output.push(Output::Tell { tunnel: id, news }),
+                Action::Order(order) => output.push(Output::Order { tunnel: id, order }),
             }
         }
     }

@@ -1,5 +1,6 @@
 //! The VPNs whose protocol runs outside the router: which driver each has, and what passes between them.
 
+use super::apart::{Apart as Process, Beginning, Stream};
 use super::{
     Arc, AtomicBool, Event, Id, Instant, IpAddr, Kind, Name, Ordering, Out as Way, Secrets,
     Service, SocketAddr, State, SyncSender, WireGuard, socket, threads, wireguard_index,
@@ -9,13 +10,13 @@ use std::net::{TcpStream, UdpSocket};
 use std::os::fd::BorrowedFd;
 use std::sync::mpsc::{RecvTimeoutError, TrySendError, sync_channel};
 use std::time::Duration;
-use tunnelrow_core::adapter::Adapter;
+use tunnelrow_core::adapter::{Action, Adapter};
+use tunnelrow_core::apart::{Apart, Order, Reply};
 use tunnelrow_core::kind::{
     Answer, Driver, News, Outside, Protocol, Question, Remote, Server, Start, Teller,
 };
 use tunnelrow_core::profile::{Offer, Profile};
 use tunnelrow_core::text::Domain;
-use tunnelrow_openvpn::Session;
 
 const FULL: Duration = Duration::from_millis(1);
 const PATIENCE: Duration = Duration::from_millis(100);
@@ -26,19 +27,29 @@ const MOST_SERVERS: usize = 32;
 pub(super) enum Speaker {
     /// The router itself. For protocols that are only datagrams to servers, which also run through another VPN.
     Adapter(Box<dyn Adapter>),
+    #[cfg_attr(
+        not(feature = "made-up"),
+        expect(dead_code, reason = "no kind has a driver so far")
+    )]
     Driver(Box<dyn Driver>),
+    /// An adapter like the first, in a process without rights. For everything that is not `WireGuard`.
+    Apart { secrets: Secrets, over_tcp: bool },
 }
 
 /// The hands of one start of a driver. They let go when `alive` is false, so the loop never waits for a driver
 /// that waits for the loop.
-struct Hands {
-    turn: u64,
+pub(super) struct Hands {
+    pub(super) turn: u64,
     alive: Arc<AtomicBool>,
     events: SyncSender<Event>,
 }
 
 impl Hands {
-    fn send(&self, mut event: Event) -> bool {
+    pub(super) fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn send(&self, mut event: Event) -> bool {
         while self.alive.load(Ordering::Relaxed) {
             match self.events.try_send(event) {
                 Ok(()) => return true,
@@ -104,14 +115,12 @@ impl Outside for Hands {
 }
 
 impl Service {
-    /// The one place that names who speaks which kind. `local` is the address that the servers see, or the one that
-    /// a router on the way changes.
+    /// The one place that names who speaks which kind.
     pub(super) fn speaker(
         &mut self,
         name: &Name,
         kind: &Kind,
         servers: &[SocketAddr],
-        _local: Option<IpAddr>,
     ) -> Result<Speaker, String> {
         let secrets = self.secrets(name);
         match (kind, secrets) {
@@ -131,17 +140,10 @@ impl Service {
                     index,
                 ))))
             }
-            (Kind::OpenVpn(openvpn), _) if openvpn.protocol == Protocol::Tcp => {
-                Ok(Speaker::Driver(Box::new(tunnelrow_openvpn::Tcp)))
-            }
-            (Kind::OpenVpn(openvpn), Some(Secrets::Texts(texts))) => {
-                let start = tunnelrow_openvpn::Start {
-                    profile: openvpn,
-                    texts: &texts,
-                    servers: servers.to_vec(),
-                };
-                Ok(Speaker::Adapter(Box::new(Session::new(start)?)))
-            }
+            (Kind::OpenVpn(openvpn), Some(secrets @ Secrets::Texts(_))) => Ok(Speaker::Apart {
+                secrets,
+                over_tcp: openvpn.protocol == Protocol::Tcp,
+            }),
             (Kind::WireGuard(_) | Kind::OpenVpn(_), _) => {
                 Err("its keys are gone. Import it again".to_owned())
             }
@@ -177,11 +179,89 @@ impl Service {
     }
 
     pub(super) fn close(&mut self, name: &Name) {
+        let (mut output, now) = (Vec::new(), Instant::now());
+        let Some((node, id)) = self.nodes.get(name).and_then(|node| Some((node, node.id?))) else {
+            return;
+        };
+        if let Some(apart) = &node.apart {
+            node.alive.store(false, Ordering::Relaxed);
+            for (to, data) in apart.close() {
+                self.engine
+                    .perform(id, Action::Send { to, data }, now, &mut output);
+            }
+        }
+        self.engine.close(id, now, &mut output);
+        self.send(output);
+    }
+
+    /// Starts the process of an adapter.
+    pub(super) fn part(
+        &mut self,
+        name: &Name,
+        beginning: &Beginning,
+        over_tcp: bool,
+        via: Option<Id>,
+    ) -> Result<(), String> {
+        if over_tcp && via.is_some() {
+            return Err("a VPN over TCP cannot run through another one yet".to_owned());
+        }
+        let failed = |error: io::Error| {
+            format!("the part that speaks with the server does not start: {error}")
+        };
+        let adapter = Apart::new(beginning.servers.clone(), Instant::now());
+        self.connect(name, &beginning.servers, via, Box::new(adapter), over_tcp)?;
+        self.turn += 1;
+        let Some(node) = self.nodes.get_mut(name) else {
+            return Ok(());
+        };
+        node.turn = self.turn;
+        let hands = || Hands {
+            turn: node.turn,
+            alive: Arc::clone(&node.alive),
+            events: self.events.clone(),
+        };
+        let stream = over_tcp
+            .then(|| Stream::start(hands()))
+            .transpose()
+            .map_err(failed)?;
+        let apart = Process::start(beginning, hands()).map_err(failed)?;
+        (node.stream, node.apart) = (stream, Some(apart));
+        Ok(())
+    }
+
+    /// Takes what the process of an adapter says.
+    pub(super) fn did(&mut self, turn: u64, reply: Reply) {
+        let now = Instant::now();
+        let found = self
+            .nodes
+            .iter()
+            .find(|(_, node)| node.apart.is_some() && node.turn == turn);
+        let Some((name, id)) = found.and_then(|(name, node)| Some((name.clone(), node.id?))) else {
+            return;
+        };
         let mut output = Vec::new();
-        if let Some(id) = self.nodes.get(name).and_then(|node| node.id) {
-            self.engine.close(id, Instant::now(), &mut output);
+        match reply {
+            Reply::Send { to, data } => {
+                self.engine
+                    .perform(id, Action::Send { to, data }, now, &mut output);
+            }
+            Reply::Receive(packet) => self.engine.handed(id, packet, now, &mut output),
+            Reply::Tell(News::Packet(_)) | Reply::Bye => {}
+            Reply::Tell(news) => self.heard(&name, news),
+            Reply::About(about) => {
+                self.engine.learn(id, about, now);
+                self.look();
+            }
         }
         self.send(output);
+    }
+
+    pub(super) fn apart(&self, turn: u64) -> Option<(Id, &Process)> {
+        let node = self
+            .nodes
+            .values()
+            .find(|node| node.turn == turn && node.apart.is_some())?;
+        Some((node.id?, node.apart.as_ref()?))
     }
 
     /// Starts a VPN that has a driver.
@@ -238,7 +318,7 @@ impl Service {
     fn turned(&self, turn: u64) -> Option<Name> {
         self.nodes
             .iter()
-            .find(|(_, node)| node.running.is_some() && node.turn == turn)
+            .find(|(_, node)| node.turn == turn && (node.running.is_some() || node.apart.is_some()))
             .map(|(name, _)| name.clone())
     }
 
@@ -470,6 +550,9 @@ impl Service {
     /// Tells every driver that its connections may be dead, and which size fits now.
     pub(super) fn renew(&mut self) {
         for (name, node) in &mut self.nodes {
+            if let Some(apart) = &node.apart {
+                apart.order(Order::Renew);
+            }
             if let Some(running) = node.running.as_mut() {
                 running.renew();
                 if let (Some(id), Some(offer)) = (node.id, self.store.offer(name)) {

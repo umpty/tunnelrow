@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tunnelrow_core::adapter::{Action, Adapter, Health, State};
 use tunnelrow_core::kind::{Answer, News, Protocol, Purpose, Question};
-use tunnelrow_core::profile::{Offer, OpenVpn, SecretText};
+use tunnelrow_core::profile::{OpenVpn, SecretText};
 use zeroize::Zeroizing;
 
 const PING: [u8; 16] = [
@@ -99,7 +99,6 @@ pub struct Session {
     asked: Option<Asked>,
     stage: Stage,
     worked: bool,
-    offer: Option<Offer>,
     cipher: Option<Cipher>,
 }
 
@@ -148,21 +147,9 @@ impl Session {
             asked: None,
             stage: Stage::Pauses(Instant::now()),
             worked: false,
-            offer: None,
             cipher: None,
             profile: start.profile.clone(),
         })
-    }
-
-    /// The connection that everything went over is gone.
-    pub(crate) fn broken(&mut self, now: Instant, actions: &mut Vec<Action>) {
-        if matches!(self.stage, Stage::Tries(_)) {
-            self.again(now, actions);
-        }
-    }
-
-    pub(crate) fn offer(&self) -> Option<&Offer> {
-        self.offer.as_ref()
     }
 
     /// What has to be known before connecting, if anything is missing.
@@ -584,7 +571,6 @@ impl Session {
         // A code works once.
         self.code = None;
         self.challenge = None;
-        self.offer = Some(offer.clone());
         actions.push(Action::Tell(News::Offer(offer)));
         Ok(())
     }
@@ -871,6 +857,12 @@ impl Adapter for Session {
             self.begin(now, actions);
         }
         self.flush(now, actions);
+    }
+
+    fn broken(&mut self, now: Instant, actions: &mut Vec<Action>) {
+        if matches!(self.stage, Stage::Tries(_)) {
+            self.again(now, actions);
+        }
     }
 
     fn close(&mut self, now: Instant, actions: &mut Vec<Action>) {
