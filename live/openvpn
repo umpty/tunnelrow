@@ -113,6 +113,9 @@ is "goes directly at first" 192.0.2.2 "$(get 198.51.100.7)"
 try 1 || true
 reaches "everything goes through it" 1
 is "a large file comes through" 20000000 "$(home curl --silent --max-time 30 --output /dev/null --write-out '%{size_download}' http://198.51.100.7/20000000)"
+is "what the server says is read without rights" 1 "$(pgrep -c -u nobody -f 'service speak')"
+reader=$(pgrep -u nobody -f 'service speak')
+is "that process has no new rights and no memory for others" "1 0" "$(awk '/^NoNewPrivs/ { print $2 }' "/proc/$reader/status") $(stat -c %u "/proc/$reader/mem")"
 is "the script did not run and is named" 1 "$(grep -c 'a script, never run: up' import1.log)"
 is "its DNS server is known" 10.8.1.1 "$(tr --json status | jq -r '.lines[0].dns[0]')"
 far pkill -9 -f "dev tun1 "
@@ -124,6 +127,16 @@ for _ in {1..40}; do [ "$(get 198.51.100.7 1)" != 10.8.1.2 ] || break; done
 reaches "it comes back by itself" 1
 tr off --all
 is "goes directly again" 192.0.2.2 "$(get 198.51.100.7)"
+
+is "its process is gone" 0 "$(pgrep -c -f 'service speak' || true)"
+tr on vpn1
+kill -9 "$(pgrep -f 'service speak')"
+sleep 1
+is "it ends when that process dies" ended "$(tr --json status | jq -r '.lines[0].condition')"
+is "and nothing leaks" nothing "$(get 198.51.100.7 2)"
+tr on vpn1
+reaches "until somebody starts it again" 1
+tr off --all
 
 echo "== a key of its own, a curve, and new keys all the time"
 server 2 --tls-crypt-v2 own-server.key --push "route 198.51.100.0 255.255.255.0" --reneg-sec 4 --tls-version-min 1.3

@@ -114,7 +114,9 @@ fn write(out: &mut impl Write, kind: u8, parts: &[&[u8]]) -> io::Result<()> {
     let mut message = Zeroizing::new(Vec::with_capacity(length as usize + 4));
     message.extend(length.to_be_bytes());
     message.push(kind);
-    parts.iter().for_each(|part| message.extend(*part));
+    for part in parts {
+        message.extend(*part);
+    }
     out.write_all(&message)
 }
 
@@ -357,9 +359,9 @@ mod tests {
             Order::Close,
         ];
         let mut wire = Vec::new();
-        orders
-            .iter()
-            .for_each(|order| order.write(&mut wire).unwrap());
+        for order in &orders {
+            order.write(&mut wire).unwrap();
+        }
         let mut wire = wire.as_slice();
         for order in &orders {
             assert_eq!(
@@ -384,9 +386,9 @@ mod tests {
             Reply::Bye,
         ];
         let mut wire = Vec::new();
-        replies
-            .iter()
-            .for_each(|reply| reply.write(&mut wire).unwrap());
+        for reply in &replies {
+            reply.write(&mut wire).unwrap();
+        }
         let mut wire = wire.as_slice();
         for reply in replies {
             assert_eq!(Reply::read(&mut wire).unwrap(), reply);

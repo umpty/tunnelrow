@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use tunnelrow_core::apart::Reply;
+use tunnelrow_core::apart;
 use tunnelrow_core::control::{LONGEST_LINE, Reply, Request};
 use tunnelrow_core::dns;
 use tunnelrow_core::engine::Id;
@@ -52,7 +52,7 @@ pub(crate) enum Event {
     /// What the process of an adapter says.
     Did {
         turn: u64,
-        reply: Reply,
+        reply: apart::Reply,
     },
     /// A message of a server over TCP.
     Came {
