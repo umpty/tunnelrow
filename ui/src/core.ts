@@ -1,11 +1,50 @@
 import { invoke } from '@tauri-apps/api/core';
 import { z } from './shape.ts';
 
-const condition = z.enum(['off', 'waiting', 'looking-up', 'connecting', 'on', 'lost']);
+const condition = z.enum([
+  'off',
+  'waiting',
+  'looking-up',
+  'connecting',
+  'on',
+  'lost',
+  'asks',
+  'ended',
+]);
 export type Condition = z.infer<typeof condition>;
 
 const guard = z.enum(['while-on', 'always', 'never']);
 export type Guard = z.infer<typeof guard>;
+
+const question = z.union([
+  z.object({
+    text: z.object({
+      purpose: z.enum(['password', 'shared-secret', 'passphrase']),
+      user: z.string().nullable(),
+    }),
+  }),
+  z.object({ code: z.object({ text: z.string() }) }),
+  z.object({
+    certificate: z.object({
+      fingerprint: z.string(),
+      subject: z.string(),
+      issuer: z.string(),
+      problem: z.string(),
+    }),
+  }),
+  z.object({ browser: z.object({ address: z.string() }) }),
+]);
+export type Question = z.infer<typeof question>;
+
+const asked = z.object({ name: z.string(), number: z.number(), question });
+export type Asked = z.infer<typeof asked>;
+
+/** What the service hears about a question. */
+export type Reply =
+  | { readonly text: { readonly text: string; readonly keep: boolean } }
+  | { readonly trust: object }
+  | { readonly opened: object }
+  | { readonly cancel: object };
 
 const line = z.object({
   name: z.string(),
@@ -20,6 +59,7 @@ const line = z.object({
   since: z.number().optional(),
   received: z.number(),
   sent: z.number(),
+  asked: asked.optional(),
   problem: z.string().optional(),
 });
 export type Line = z.infer<typeof line>;
@@ -89,7 +129,7 @@ const outcome = z.object({
 export type Outcome = z.infer<typeof outcome>;
 
 /** What went wrong, in the words of the service. */
-export class Trouble extends Error {}
+class Trouble extends Error {}
 
 async function call<T>(shape: z.ZodType<T>, name: string, input: object = {}): Promise<T> {
   let result: unknown;
@@ -109,6 +149,10 @@ export const core = {
   arrange: (input: Kept) => call(nothing, 'arrange', input),
   turnOn: (name: string) => call(nothing, 'on', { names: [name] }),
   turnOff: (name: string) => call(nothing, 'off', { names: [name] }),
+  answer: (input: { name: string; number: number; answer: Reply }) =>
+    call(nothing, 'answer', input),
+  /** Opens the address of a question in the browser. The program looks it up itself. */
+  browse: (name: string, number: number) => call(nothing, 'browse', { name, number }),
   remove: (name: string) => call(nothing, 'remove', { name }),
   which: (address: string) => call(answer, 'which', { address }),
   exit: (name: string) => call(z.object({ address: z.string() }), 'exit', { name }),

@@ -9,6 +9,7 @@ use tunnelrow_client::files::{self, Files, Found};
 use tunnelrow_client::service;
 use tunnelrow_core::control::{Reply, Request};
 use tunnelrow_core::import::LARGEST_FILE;
+use tunnelrow_core::kind::Question;
 use tunnelrow_core::text::{Name, shown};
 use zeroize::Zeroizing;
 
@@ -44,6 +45,22 @@ fn act(name: &str, input: &Value) -> anyhow::Result<Value> {
         "remove" => done(&Request::Remove {
             name: text("name").parse()?,
         }),
+        "answer" => done(&Request::Answer {
+            name: text("name").parse()?,
+            number: serde_json::from_value(field("number"))?,
+            answer: serde_json::from_value(field("answer"))?,
+        }),
+        "browse" => {
+            let (name, number) = (text("name"), field("number"));
+            let asked = service::status()?.lines.into_iter().find_map(|line| {
+                line.asked
+                    .filter(|asked| asked.name.as_str() == name && json!(asked.number) == number)
+            });
+            match asked.map(|asked| asked.question.checked()) {
+                Some(Ok(Question::Browser { address })) => browse(&address).map(|()| Value::Null),
+                _ => bail!("this is not asked any more"),
+            }
+        }
         "which" => {
             let address = text("address")
                 .parse()
@@ -148,6 +165,23 @@ pub(crate) async fn choose(window: &WebviewWindow) -> Result<Vec<PathBuf>, Strin
             .collect()),
         _ => Err("the dialog did not open".to_owned()),
     }
+}
+
+/// Opens an address that was checked to be one of the web.
+fn browse(address: &str) -> anyhow::Result<()> {
+    let tool = if cfg!(target_os = "macos") {
+        "/usr/bin/open"
+    } else if cfg!(windows) {
+        "explorer.exe"
+    } else {
+        "xdg-open"
+    };
+    let status = std::process::Command::new(tool).arg(address).status();
+    // The one of Windows says that it failed also when it did not.
+    if !cfg!(windows) && !status.context(tool)?.success() {
+        bail!("no browser could be opened");
+    }
+    Ok(())
 }
 
 /// The program for the command line, which is next to this one in every package.

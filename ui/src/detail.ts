@@ -9,6 +9,7 @@ import {
   condition,
   guard,
   guards,
+  isBroken,
   moved,
   speed,
   withChain,
@@ -16,6 +17,7 @@ import {
   withHops,
   withoutChain,
 } from './model.ts';
+import { waiting } from './questions.ts';
 import { addRule } from './rules.ts';
 
 const mostHops = 4;
@@ -116,7 +118,7 @@ function path(desk: Desk, line: Line): HTMLElement {
     .map((other) => other.name);
   const steps = names.map((name, at) => {
     const now = isChain ? line.hops[at]?.condition : line.condition;
-    const kind = now === 'on' ? 'on' : now === 'lost' ? 'lost' : '';
+    const kind = now === 'on' ? 'on' : now !== undefined && isBroken(now) ? 'lost' : '';
     if (!isChain) {
       return el('li', { class: `step ${kind}` }, el('span', { class: 'node' }, name));
     }
@@ -225,7 +227,7 @@ export function detail(desk: Desk, line: Line): Detail {
       const rate = before ? speed(before.line[key], next[key], seconds) : '';
       return rate === '' ? amount(next[key]) : `${amount(next[key])}, ${rate}`;
     };
-    const kind = next.condition === 'on' || next.condition === 'lost' ? next.condition : '';
+    const kind = next.condition === 'on' ? 'on' : isBroken(next.condition) ? 'lost' : '';
     now.className = `state ${kind}`;
     if (now.textContent !== condition(next)) {
       fill(now, condition(next));
@@ -268,6 +270,7 @@ export function detail(desk: Desk, line: Line): Detail {
     { class: 'detail' },
     head(desk, line, now),
     line.problem === undefined ? undefined : el('p', { class: 'trouble' }, line.problem),
+    waiting(desk, line),
     path(desk, line),
     el(
       'dl',

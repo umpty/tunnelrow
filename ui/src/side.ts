@@ -1,6 +1,6 @@
 import { type Desk, isSame, named, type Page } from './desk.ts';
 import { button, el } from './dom.ts';
-import { groups, state } from './model.ts';
+import { groups, isBroken, state } from './model.ts';
 
 function item(
   desk: Desk,
@@ -52,7 +52,7 @@ export function side(desk: Desk, now: Page): HTMLElement {
           ...group.lines.map((line) => {
             const { condition, name } = line;
             const note = condition === 'off' ? '' : state(condition);
-            const kind = condition === 'on' || condition === 'lost' ? condition : '';
+            const kind = condition === 'on' ? 'on' : isBroken(condition) ? 'lost' : '';
             return item(desk, { name }, now, name, note, kind);
           }),
         ),

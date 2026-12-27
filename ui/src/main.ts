@@ -5,6 +5,7 @@ import { ask, tell } from './dialog.ts';
 import { button, el, fill } from './dom.ts';
 import { choice, field, text } from './fields.ts';
 import { type Note, notes, report } from './model.ts';
+import { answer } from './questions.ts';
 import { rules } from './rules.ts';
 import { side } from './side.ts';
 
@@ -17,6 +18,7 @@ let kept: Kept | undefined;
 let trouble: string | undefined;
 let shown = '';
 let open: Detail | undefined;
+let put: number | undefined;
 
 const left = el('nav', { class: 'left', with: { 'aria-label': 'VPNs and rules' } });
 const top = el('div', { class: 'notes', with: { role: 'status' } });
@@ -152,6 +154,15 @@ function draw(isAsked: boolean): void {
   }
 }
 
+/** Puts a new question before the user once. After that the page of the VPN has a button for it. */
+function question(): void {
+  const asked = news?.status?.lines.map((line) => line.asked).find((one) => one !== undefined);
+  if (asked && asked.number !== put && !document.querySelector('dialog, .menu')) {
+    put = asked.number;
+    void answer(desk, asked);
+  }
+}
+
 async function refresh(isAsked = false): Promise<void> {
   try {
     news = await core.news();
@@ -166,6 +177,7 @@ async function refresh(isAsked = false): Promise<void> {
     trouble = String(error);
   }
   draw(isAsked);
+  question();
 }
 
 async function paste(content: string): Promise<void> {

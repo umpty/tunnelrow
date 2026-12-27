@@ -93,7 +93,13 @@ impl Shown {
 
     fn look(&self) -> Look {
         let has = |wanted| self.items.iter().any(|item| item.condition == wanted);
-        if has(Condition::Lost) || has(Condition::Waiting) {
+        let broken = [
+            Condition::Lost,
+            Condition::Waiting,
+            Condition::Asks,
+            Condition::Ended,
+        ];
+        if broken.into_iter().any(has) {
             Look::Lost
         } else if has(Condition::On) {
             Look::On
@@ -117,6 +123,8 @@ fn state(condition: Condition) -> &'static str {
         Condition::Waiting => " (no network)",
         Condition::LookingUp | Condition::Connecting => " (connecting)",
         Condition::Lost => " (no answer)",
+        Condition::Asks => " (waits for you)",
+        Condition::Ended => " (ended)",
     }
 }
 
@@ -170,8 +178,13 @@ pub(crate) fn choose(app: &AppHandle, item: &str) {
                 return;
             };
             let names = vec![name];
-            let is_on = Shown::now().on().any(|item| item.name == names[0].as_str());
-            if is_on {
+            let now = Shown::now();
+            let item = now.on().find(|item| item.name == names[0].as_str());
+            if item.is_some_and(|item| item.condition == Condition::Asks) {
+                // The window is where the question can be answered.
+                return crate::report(crate::show(app));
+            }
+            if item.is_some() {
                 Request::Off { names }
             } else {
                 Request::On { names }

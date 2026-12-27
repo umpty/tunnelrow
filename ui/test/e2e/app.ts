@@ -2,7 +2,7 @@ import { AxeBuilder } from '@axe-core/playwright';
 import { test as base, expect, type Page } from '@playwright/test';
 
 /** Stands where the program puts its door. It keeps state the way the service does, and notes what it was asked. */
-function door(kind: string): void {
+function door({ kind, question }: { kind: string; question: unknown }): void {
   const vpn = (name: string, more = {}) => ({
     name,
     hops: [],
@@ -34,6 +34,14 @@ function door(kind: string): void {
             condition: 'lost',
             problem: 'no answer from the DNS server',
           }),
+          ...(question === undefined
+            ? []
+            : [
+                vpn('office', {
+                  condition: 'asks',
+                  asked: { name: 'office', number: 7, question },
+                }),
+              ]),
         ];
   const state = {
     missing: kind === 'missing',
@@ -83,6 +91,11 @@ function door(kind: string): void {
       case 'off':
         for (const line of lines.filter((other) => names.includes(other.name))) {
           line.condition = name;
+        }
+        return null;
+      case 'answer':
+        for (const line of lines.filter((other) => 'asked' in other)) {
+          Object.assign(line, { asked: undefined, condition: 'connecting' });
         }
         return null;
       case 'which':
@@ -136,8 +149,8 @@ export const test = base.extend({
   },
 });
 
-export async function open(page: Page, kind = 'full'): Promise<void> {
-  await page.addInitScript(door, kind);
+export async function open(page: Page, kind = 'full', question?: object): Promise<void> {
+  await page.addInitScript(door, { kind, question });
   await page.goto('http://tunnelrow.test/');
   await expect(page.getByRole('navigation')).toBeVisible();
 }

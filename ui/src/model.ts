@@ -30,10 +30,17 @@ const states: Readonly<Record<Condition, string>> = {
   connecting: 'Connecting',
   on: 'On',
   lost: 'No answer',
+  asks: 'Waits for you',
+  ended: 'Ended',
 };
 
 export function state(condition: Condition): string {
   return states[condition];
+}
+
+/** It is switched on and does not work, and will not without somebody. */
+export function isBroken(now: Condition): boolean {
+  return now === 'lost' || now === 'ended' || now === 'asks';
 }
 
 export type Option = readonly [string, string];
