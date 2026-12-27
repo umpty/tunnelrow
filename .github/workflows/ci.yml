@@ -37,6 +37,10 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --release --locked --package tunnelrow
+      - run: sudo live/systemd target/release/tunnelrow
+      - run: |
+          sudo cp --remove-destination /run/systemd/resolve/resolv.conf /etc/resolv.conf
+          sudo systemctl stop systemd-resolved
       - run: sudo live/linux target/release/tunnelrow
   gate:
     if: ${{ always() }}

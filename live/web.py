@@ -3,9 +3,10 @@
 import http.server
 import socket
 import struct
+import sys
 import threading
 
-NAMES = {"one.example.com": "203.0.113.1", "two.example.com": "203.0.114.1", "web.example.com": "198.51.100.1"}
+NAMES = {"one.example.com": "203.0.113.1", "two.example.com": "203.0.114.1", "web.example.com": "198.51.100.1", "db.corp.example": "10.9.0.7"}
 
 
 class Web(http.server.BaseHTTPRequestHandler):
@@ -53,6 +54,6 @@ def dns(address):
         listener.sendto(answer(question, asker[0]), asker)
 
 
-for place in ("198.51.100.53", "208.67.222.222"):
+for place in sys.argv[1:]:
     threading.Thread(target=dns, args=(place,), daemon=True).start()
 Server(("::", 80), Web).serve_forever()

@@ -5,6 +5,10 @@ set -euo pipefail
 
 program=$(realpath "${1:?usage: live/linux <tunnelrow>}")
 here=$(cd "$(dirname "$0")" && pwd)
+if [ -L /etc/resolv.conf ] || [ -e /run/systemd/resolve/stub-resolv.conf ]; then
+  echo "systemd-resolved belongs to the whole machine and not to a namespace. Stop it, and make /etc/resolv.conf a file" >&2
+  exit 2
+fi
 work=$(mktemp -d)
 failed=0
 service=
@@ -115,7 +119,7 @@ home sysctl -qw net.ipv4.conf.all.rp_filter=1 net.ipv4.conf.eth0.rp_filter=1 net
 for host in 2 3 4 53; do ip -n tr-web address add "198.51.100.$host/24" dev eth0; done
 ip -n tr-web address add 208.67.222.222/32 dev lo
 ip -n tr-net route add 208.67.222.222 via 198.51.100.1
-ip netns exec tr-web python3 "$here/web.py" &
+ip netns exec tr-web python3 "$here/web.py" 198.51.100.53 208.67.222.222 &
 mkdir -p /etc/netns/tr-home
 printf 'nameserver 198.51.100.53\nsearch home.example\n' > /etc/netns/tr-home/resolv.conf
 
