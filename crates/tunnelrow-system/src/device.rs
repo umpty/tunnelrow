@@ -168,11 +168,11 @@ impl Reader {
         }
         buffer.resize(HEAD + LARGEST, 0);
         let length = self.file.read(buffer)?;
-        if length == 0 {
+        if length.saturating_sub(HEAD) == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         buffer.truncate(length);
-        buffer.drain(..HEAD.min(length));
+        buffer.drain(..HEAD);
         Ok(())
     }
 }

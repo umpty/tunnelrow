@@ -1,8 +1,10 @@
 //! Asking the service.
 
+#[cfg(unix)]
 use crate::places;
 use anyhow::{Context, bail};
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(unix)]
 use std::time::Duration;
 use tunnelrow_core::control::{LONGEST_LINE, Reply, Request, Status};
 use tunnelrow_core::settings::Settings;
@@ -17,13 +19,13 @@ pub fn missing(error: &anyhow::Error) -> bool {
     error.is::<NotThere>()
 }
 
+#[cfg(unix)]
 const PATIENCE: Duration = Duration::from_secs(60);
 
 #[cfg(unix)]
-pub fn ask(request: &Request) -> anyhow::Result<Reply> {
+fn connect() -> anyhow::Result<std::os::unix::net::UnixStream> {
     use std::io::ErrorKind;
-    use std::os::unix::net::UnixStream;
-    let mut stream = match UnixStream::connect(places::socket()) {
+    let stream = match std::os::unix::net::UnixStream::connect(places::socket()) {
         Ok(stream) => stream,
         Err(error)
             if matches!(
@@ -39,6 +41,16 @@ pub fn ask(request: &Request) -> anyhow::Result<Reply> {
         Err(error) => return Err(error).context("the service of tunnelrow cannot be reached"),
     };
     stream.set_read_timeout(Some(PATIENCE))?;
+    Ok(stream)
+}
+
+#[cfg(not(unix))]
+fn connect() -> anyhow::Result<std::net::TcpStream> {
+    bail!("tunnelrow does not run on this system yet")
+}
+
+pub fn ask(request: &Request) -> anyhow::Result<Reply> {
+    let mut stream = connect()?;
     let mut line = Zeroizing::new(serde_json::to_vec(request)?);
     line.push(b'\n');
     stream.write_all(&line)?;
@@ -51,13 +63,9 @@ pub fn ask(request: &Request) -> anyhow::Result<Reply> {
             "the service of tunnelrow did not answer. It serves the user who installed it, and root"
         );
     }
-    serde_json::from_slice(&answer).context("the service of tunnelrow is of another version. Install it again with: sudo tunnelrow service install")
-}
-
-#[cfg(not(unix))]
-pub fn ask(_: &Request) -> anyhow::Result<Reply> {
-    let _ = (PATIENCE, places::socket());
-    bail!("tunnelrow does not run on this system yet")
+    serde_json::from_slice(&answer).context(
+        "the service of tunnelrow is of another version. Install it again with: sudo tunnelrow service install",
+    )
 }
 
 fn odd<T>(reply: &Reply) -> anyhow::Result<T> {

@@ -6,19 +6,20 @@ use std::path::PathBuf;
 mod system {
     pub(super) const STATE: &str = "/Library/Application Support/tunnelrow";
     pub(super) const RUN: &str = "/var/run/tunnelrow";
-    pub const PROGRAM: &str = "/Library/PrivilegedHelperTools/tunnelrow";
-    pub const SERVICE: &str = "/Library/LaunchDaemons/io.github.umpty.tunnelrow.plist";
+    pub(super) const PROGRAM: &str = "/Library/PrivilegedHelperTools/tunnelrow";
+    pub(super) const SERVICE: &str = "/Library/LaunchDaemons/io.github.umpty.tunnelrow.plist";
 }
 
 #[cfg(not(target_os = "macos"))]
 mod system {
-    pub const STATE: &str = "/var/lib/tunnelrow";
-    pub const RUN: &str = "/run/tunnelrow";
-    pub const PROGRAM: &str = "/usr/local/libexec/tunnelrow";
-    pub const SERVICE: &str = "/etc/systemd/system/tunnelrow.service";
+    pub(super) const STATE: &str = "/var/lib/tunnelrow";
+    pub(super) const RUN: &str = "/run/tunnelrow";
+    pub(super) const PROGRAM: &str = "/usr/local/libexec/tunnelrow";
+    pub(super) const SERVICE: &str = "/etc/systemd/system/tunnelrow.service";
 }
 
-pub use system::{PROGRAM, SERVICE};
+pub const PROGRAM: &str = system::PROGRAM;
+pub const SERVICE: &str = system::SERVICE;
 
 /// Profiles, settings and keys. Only root can look inside.
 pub fn state() -> PathBuf {

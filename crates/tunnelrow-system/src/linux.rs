@@ -8,6 +8,7 @@ use crate::link::{Link, USUAL_MTU};
 use ipnet::IpNet;
 use serde_json::Value;
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::fs;
 use std::net::IpAddr;
 use std::path::Path;
@@ -267,7 +268,7 @@ impl System {
         let wanted = routes(arrangement, &self.interface, six);
         let mut batch = String::new();
         for route in wanted.iter().filter(|route| !self.routes.contains(*route)) {
-            batch.push_str(&format!("route replace {route} table {OURS}\n"));
+            let _ = writeln!(batch, "route replace {route} table {OURS}");
         }
         for route in self.routes.iter().filter(|route| !wanted.contains(*route)) {
             // One that changed between "throw" and ours was replaced already.
@@ -280,7 +281,7 @@ impl System {
                     .to_owned()
             };
             if !wanted.iter().any(|other| network(other) == network(route)) {
-                batch.push_str(&format!("route delete {} table {OURS}\n", network(route)));
+                let _ = writeln!(batch, "route delete {} table {OURS}", network(route));
             }
         }
         if !batch.is_empty() {
@@ -371,13 +372,13 @@ impl System {
         let before = fs::read_to_string(RESOLV).map_err(file)?;
         let mut ours = String::from("# made by tunnelrow, which puts the earlier text back\n");
         for server in &dns.servers {
-            ours.push_str(&format!("nameserver {server}\n"));
+            let _ = writeln!(ours, "nameserver {server}");
         }
         for line in before
             .lines()
             .filter(|line| line.starts_with("search") || line.starts_with("options"))
         {
-            ours.push_str(&format!("{line}\n"));
+            let _ = writeln!(ours, "{line}");
         }
         let change = Resolv {
             before,
