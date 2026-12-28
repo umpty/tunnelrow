@@ -34,6 +34,9 @@ ip netns add tv-home
 ip netns add tv-far
 ip link add home netns tv-home type veth peer name far netns tv-far
 home ip address add 192.0.2.2/24 dev home
+# As at home: the local network can be reached, and somebody there answers names.
+home ip address add 10.99.0.2/24 dev home
+far ip address add 10.99.0.1/24 dev far
 far ip address add 192.0.2.1/24 dev far
 far ip address add 192.0.2.3/24 dev far
 far ip address add 198.51.100.7/32 dev lo
@@ -285,7 +288,7 @@ kill -9 "$bad"
 echo "== what was held stays held"
 file all "remote 192.0.2.1 1200\n$tls\nredirect-gateway def1"
 tr import all.ovpn > /dev/null 2>&1
-far tcpdump -nn -i far --immediate-mode -w first.pcap 'src host 192.0.2.2 and not port 1200 and not arp' 2> /dev/null &
+far tcpdump -nn -i far --immediate-mode -w first.pcap '(src host 192.0.2.2 or src host 10.99.0.2) and not port 1200 and not arp' 2> /dev/null &
 sleep 0.5
 tr on all < /dev/null > on.all.log 2>&1 &
 for _ in {1..50}; do [ "$(condition all)" != connecting ] || break; sleep 0.1; done
@@ -293,7 +296,7 @@ is "a file that names everything holds before its server answers" nothing "$(get
 home python3 -c 'import socket
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 for port in (53, 853, 9):
-    for to in ("198.51.100.7", "192.0.2.1"):
+    for to in ("198.51.100.7", "10.99.0.1"):
         try: port == 9 and to != "198.51.100.7" or s.sendto(b"x", (to, port))
         except OSError: pass'
 is "also questions for names" nothing "$(get 198.51.100.53 1)"
