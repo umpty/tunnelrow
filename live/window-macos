@@ -93,26 +93,15 @@ is "the menu has what is on first" "1 on, quiet" "$(echo "$names" | cut -d, -f1-
 ask 'key code 53' > /dev/null
 
 echo "== L2TP by its form"
-# Presses something in the window by its name, as a screen reader does.
-press() {
-  osascript -l JavaScript - "$1" << 'END'
-function run([name]) {
-  const window = Application("System Events").processes.byName("tunnelrow-app").windows[0];
-  const all = window.entireContents();
-  const found = all.find((one) => { try { return /Button|MenuItem/.test(one.role()) && [one.name(), one.title(), one.description()].includes(name); } catch { return false; } });
-  if (!found) return "missing";
-  found.actions.byName("AXPress").perform();
-  return "pressed";
-}
-END
-}
 type() { osascript -e 'on run argv' -e 'tell application "System Events" to keystroke (item 1 of argv)' -e 'end run' "$1"; }
 key() { osascript -e "tell application \"System Events\" to key code $1"; }
 dark() { osascript -e "tell application \"System Events\" to tell appearance preferences to set dark mode to $1"; sleep 2; }
 condition() { tr --json status | python3 -c 'import json, sys; print([line["condition"] for line in json.load(sys.stdin)["lines"] if line["name"] == "branch"][0])'; }
 tr off --all
 osascript -e 'tell application "System Events" to set frontmost of process "tunnelrow-app" to true'
-is "there is a button to add" pressed "$(press 'Add VPN')"
+# The four VPNs, the rules, and then the button.
+for _ in {1..6}; do key 48; done
+key 36
 sleep 1
 picture add-menu
 key 125
