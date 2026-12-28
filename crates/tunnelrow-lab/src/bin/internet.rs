@@ -22,20 +22,24 @@ mod mac {
     use tunnelrow_lab::world::{Setup, World, keys};
 
     const ROUTER: [u8; 6] = [2, 0, 0, 0, 0, 1];
-    const ROUTER4: [u8; 4] = [10, 77, 0, 1];
     const ROUTER6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0xfe);
     const HEAD: usize = 14;
 
-    /// Answers who has the address of the router.
+    /// Answers for every address that somebody asks for, as a hostile network can.
     fn neighbour(frame: &[u8]) -> Option<Vec<u8>> {
         let from = frame.get(6..12)?;
         let mut answer = [from, &ROUTER, &frame[12..14]].concat();
         match frame[12..14] {
-            [8, 6] if frame.get(20..22)? == [0, 1] && frame.get(38..42)? == ROUTER4 => {
+            [8, 6] if frame.get(20..22)? == [0, 1] => {
+                let (asker, target) = (frame.get(28..32)?, frame.get(38..42)?);
+                // A machine that asks whether its own address is free.
+                if asker == [0; 4] || asker == target {
+                    return None;
+                }
                 answer.extend(&frame[14..20]);
                 answer.extend([0, 2]);
                 answer.extend(ROUTER);
-                answer.extend(ROUTER4);
+                answer.extend(target);
                 answer.extend(&frame[22..32]);
                 Some(answer)
             }

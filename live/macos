@@ -232,7 +232,7 @@ def make(family, option=None):
     if option: s.setsockopt(*option, socket.if_nametoindex("feth0"))
     return s
 four, six = socket.AF_INET, socket.AF_INET6
-senders = [(make(four), ("198.51.100.1", 9)), (make(four, (0, 25)), ("198.51.100.1", 9)), (make(four, (0, 25)), ("10.77.0.1", 53)), (make(six), ("2001:db8:f::1", 9)), (make(six, (41, 125)), ("2001:db8:f::1", 9))]
+senders = [(make(four), ("198.51.100.1", 9)), (make(four, (0, 25)), ("198.51.100.1", 9)), (make(four, (0, 25)), ("10.77.0.53", 53)), (make(six), ("2001:db8:f::1", 9)), (make(six, (41, 125)), ("2001:db8:f::1", 9))]
 while True:
     for s, to in senders:
         try: s.sendto(b"x" * 20, to)
@@ -241,9 +241,11 @@ while True:
 END
   sender=$!
 }
+watch_wire
+send_all_the_time
+is "the watcher sees all of it" 3 "$(leaked '> (17|1[.]|9[.]|2606)')"
 tr on one
 is "goes out at the server" 203.0.113.1 "$(get 198.51.100.1)"
-send_all_the_time
 watch_wire
 sudo "$program" service install
 wait_for 203.0.113.1
