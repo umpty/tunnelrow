@@ -36,10 +36,6 @@ pub(super) enum Speaker {
     )]
     Driver(Box<dyn Driver>),
     /// An adapter like the first, in a process without rights. For everything that is not `WireGuard`.
-    #[cfg_attr(
-        not(feature = "made-up"),
-        expect(dead_code, reason = "no kind has such an adapter so far")
-    )]
     Apart { secrets: Secrets, over_tcp: bool },
 }
 
