@@ -57,14 +57,18 @@ rm -rf "$state"
 start
 python3 - "$run/control" << 'END'
 import json, socket, sys
-names = {"work": "eva"} | {f"h-{what}": f"hostile {what}" for what in "probe numbers offers news packets garbage deaf memory shared threads end".split()}
-for name, user in names.items():
+def order(profile, texts):
     s = socket.socket(socket.AF_UNIX)
     s.connect(sys.argv[1])
+    s.sendall(json.dumps({"add": {"profile": profile, "secrets": {"texts": texts}, "replace": False}}).encode() + b"\n")
+    assert "done" in s.makefile().readline(), profile["name"]
+order({"name": "office", "offer": {"addresses": [], "networks": ["10.68.0.0/16"]}, "kind": {"l2tp": {"server": "192.0.2.1:500", "user": "eva"}}},
+      {"shared-secret": "one", "password": "two"})
+names = {"work": "eva"} | {f"h-{what}": f"hostile {what}" for what in "probe numbers offers news packets garbage deaf memory shared threads end".split()}
+for name, user in names.items():
     profile = {"name": name, "offer": {"addresses": [], "networks": []}, "kind": {"made-up": {"user": user}}}
     texts = {"password": "right"} if name == "work" else {}
-    s.sendall(json.dumps({"add": {"profile": profile, "secrets": {"texts": texts}, "replace": False}}).encode() + b"\n")
-    assert "done" in s.makefile().readline(), name
+    order(profile, texts)
 END
 tr on work > /dev/null 2>&1
 is "a VPN that means well is on" hello "$(back 10.66.200.1)"
@@ -130,11 +134,11 @@ sleep 1
 is "nothing of them is left" "" "$(readers)"
 
 echo "== one process and another"
-tr on h-deaf h-news --no-wait > /dev/null 2>&1
+tr on h-deaf h-news office --no-wait > /dev/null 2>&1
 sleep 1
 pids=$(readers | xargs)
 users=$(ps -axo uid= | awk '$1 >= 1952000000 && $1 < 1952000064' | sort -u | wc -l | awk '{ print $1 }')
-is "each has a user of its own" 2 "$users"
+is "each has a user of its own, L2TP too" 3 "$users"
 cat > "$work/other.py" << 'END'
 import ctypes, os, sys
 os.setgid(1952000060)

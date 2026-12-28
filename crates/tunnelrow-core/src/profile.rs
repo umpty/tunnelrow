@@ -1,6 +1,7 @@
 //! What is known about a VPN, apart from its keys.
 
 use crate::kind::{Fingerprint, Protocol, Purpose};
+use crate::l2tp::L2tp;
 use crate::text::Name;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
@@ -188,6 +189,7 @@ pub struct WireGuard {
 pub enum Kind {
     #[serde(rename = "wireguard")]
     WireGuard(WireGuard),
+    L2tp(L2tp),
     /// Only for tests: it connects to nothing, asks for a password, and answers by itself.
     #[cfg(feature = "made-up")]
     MadeUp(MadeUp),
@@ -204,18 +206,16 @@ impl Kind {
     pub fn name(&self) -> &'static str {
         match self {
             Self::WireGuard(_) => "wireguard",
+            Self::L2tp(_) => "l2tp",
             #[cfg(feature = "made-up")]
             Self::MadeUp(_) => "made-up",
         }
     }
 
-    #[cfg_attr(
-        not(feature = "made-up"),
-        expect(clippy::unnecessary_wraps, reason = "there is one kind so far")
-    )]
     pub fn wireguard(&self) -> Option<&WireGuard> {
         match self {
             Self::WireGuard(wireguard) => Some(wireguard),
+            Self::L2tp(_) => None,
             #[cfg(feature = "made-up")]
             Self::MadeUp(_) => None,
         }
@@ -229,6 +229,10 @@ impl Kind {
                 .iter()
                 .map(|peer| (peer.endpoint.clone(), Protocol::Udp))
                 .collect(),
+            Self::L2tp(l2tp) => l2tp
+                .servers()
+                .map(|server| (server, Protocol::Udp))
+                .to_vec(),
             #[cfg(feature = "made-up")]
             Self::MadeUp(_) => Vec::new(),
         }
@@ -263,6 +267,11 @@ impl Offer {
         if self.addresses.is_empty() {
             return Err(BadProfile::NoAddress);
         }
+        self.check_promise()
+    }
+
+    /// The same for what is known before a VPN has an address. Its networks are guarded from the first moment.
+    fn check_promise(&self) -> Result<(), BadProfile> {
         if [self.addresses.len(), self.dns.len(), self.domains.len()]
             .iter()
             .any(|count| *count > MOST_ADDRESSES)
@@ -292,6 +301,16 @@ impl Offer {
             return Err(BadProfile::Mtu);
         }
         Ok(())
+    }
+
+    /// A server that names no DNS server any more cannot send the questions into the open: they still go to the ones
+    /// from before. True when that is so.
+    pub fn hold_dns(&mut self, before: &Self) -> bool {
+        let held = self.dns.is_empty() && !before.dns.is_empty();
+        if held {
+            self.dns.clone_from(&before.dns);
+        }
+        held
     }
 
     pub fn address(&self, six: bool) -> Option<IpAddr> {
@@ -382,6 +401,10 @@ pub enum BadProfile {
     Excluded,
     #[error("the largest packet has to be between 576 and 9000 bytes, and at least 1280 with IPv6")]
     Mtu,
+    #[error("the user name or its own name is empty, too long or has hidden characters")]
+    User,
+    #[error("it names no network that goes through it")]
+    NoNetwork,
     #[error("its keys do not belong to it")]
     Keys,
 }
@@ -407,11 +430,16 @@ impl Profile {
         offer: Offer,
         kind: Kind,
     ) -> Result<Self, BadProfile> {
-        if kind.knows_offer() || offer != Offer::default() {
+        if kind.knows_offer() {
             offer.check()?;
+        } else {
+            offer.check_promise()?;
         }
-        if let Some(wireguard) = kind.wireguard() {
-            wireguard.check()?;
+        match &kind {
+            Kind::WireGuard(wireguard) => wireguard.check()?,
+            Kind::L2tp(l2tp) => l2tp.check(&offer)?,
+            #[cfg(feature = "made-up")]
+            Kind::MadeUp(_) => {}
         }
         Ok(Self {
             name,
@@ -427,7 +455,11 @@ impl Profile {
             (Kind::WireGuard(wireguard), Secrets::WireGuard { shared_keys, .. }) => {
                 shared_keys.len() == wireguard.peers.len()
             }
-            (Kind::WireGuard(_), Secrets::Texts(_)) => false,
+            (Kind::L2tp(_), Secrets::Texts(texts)) => texts
+                .keys()
+                .all(|purpose| matches!(purpose, Purpose::SharedSecret | Purpose::Password)),
+            (Kind::WireGuard(_), Secrets::Texts(_))
+            | (Kind::L2tp(_), Secrets::WireGuard { .. }) => false,
             #[cfg(feature = "made-up")]
             (Kind::MadeUp(_), secrets) => matches!(secrets, Secrets::Texts(_)),
         };

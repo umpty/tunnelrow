@@ -21,8 +21,11 @@ It connects to nothing else.
 | `settings`, `plan` | Rules, and the table that is made of them | `profile` |
 | `adapter`, `wireguard` | What the router needs of a VPN, and the first kind | `boringtun` |
 | `kind` | What a kind with a protocol of its own has to do, and what it can ask | `profile` |
+| `l2tp` | L2TP over IPsec as an adapter | `tunnelrow-l2tp` |
 | `engine` | The router between the interface and all VPNs | All of the above |
 | `apart` | What the service and the process of an adapter say to each other | `adapter`, `kind` |
+| `crates/tunnelrow-ipsec` | IKE and ESP for one server. No sockets and no clock. For every kind that uses IPsec | RustCrypto |
+| `crates/tunnelrow-l2tp` | L2TP and PPP inside it, and connecting again | `tunnelrow-ipsec` |
 | `crates/tunnelrow-system` | The interface, routes, firewall, DNS, sockets around our own routes, and the journal | The core |
 | `crates/tunnelrow-client` | Finding files, and talking to the service | The core |
 | `crates/tunnelrow` | The command line and the service in one program | All of the above |
@@ -54,6 +57,10 @@ The process is in a cage from `cage.rs` before it gets a secret or a byte of the
 | Threads | 8 by the system | 8, looked at just as often by a thread that goes before all others |
 | Processor | After everything else | The same |
 | Its end | With the service, and everything of its user | The next service, `repair` or `uninstall` ends what is left |
+
+A VPN that is switched off can say goodbye for another 1.5 seconds, for a server that has to answer first. It keeps its process and its sockets that long, talks only to its own servers, and carries nothing.
+
+The system counts the threads of a user over everything that runs on one kernel. Two services on it, such as one on the machine and one in a container, take the same numbers and can stop each other's processes.
 
 The cage is only for readers of our own. A program of others needs more, such as files, and has no cage yet.
 
@@ -128,6 +135,9 @@ A private network that the machine is in does not win from the same network of a
 | The machine, other VPNs | A process that a server took over | Process to root | Memory, numbers and orders without end, looking into another process | The cage and the limits above. `live/hostile` runs such a process |
 | The machine | A VPN server | Server to machine | Connections to services here, answers that nobody asked for, broken packets | Only answers to known flows, of the VPN that was asked. Every length is checked. Limits on flows and pieces |
 | Keys | Files, logs, messages | Root to user | Reading them | One file for root. The types hide themselves. Values of keys are never in a message |
+| Passwords | A server that only pretends | Server to machine | Asking for the password in the open | Only inside IPsec, after both sides proved the shared secret. The server has to prove with MS-CHAPv2 that it knows the password too, unless the user allows less with `--plain-password`. Once it did, it has to do that at every start: the service keeps this with the profile until the VPN is added again. Not covered: whoever has the shared secret and poses as the server can search for a weak password with the answer that it gets. A refused password is marked in the store, and not sent again until the user answers or switches the VPN on again |
+| Traffic | An L2TP server, or somebody on the way to it | Network to machine | Making it use old ciphers | Never without `--old-ciphers`. With it they are offered only after the server refused the others or did not answer to them. For ESP a refusal has to come from the server itself, and silence only counts when the first agreement is old already. Nobody on the way can take the others out of an offer, because the proof of the secret covers it. Somebody who blocks or refuses the first offer in the name of the server can still make it send the second, which then depends on what the server prefers. `status` says when they are used |
+| Traffic | An L2TP server | Server to machine | Taking the traffic or the questions of another VPN, or letting its own out | Networks and domains come only from the user. The address and the DNS server count only inside this VPN. A server that names no DNS server any more does not change where questions go, also not after a restart of the service |
 | The program | Its own file | User to root | Replacing what root runs | `service install` copies it to a place that only root can write |
 
 Out of scope: somebody who is root already, a VPN service that looks at its own traffic, and hiding that a VPN is used.

@@ -384,18 +384,16 @@ impl System {
         for route in wanted.iter().filter(|route| !self.routes.contains(*route)) {
             let _ = writeln!(batch, "route replace {route} table {OURS} proto {KEEP}");
         }
+        // One that changed between "throw" and ours was replaced already.
+        let network = |route: &str| -> String {
+            let words = route.trim_start_matches("throw ").split(' ');
+            words.take(1).collect()
+        };
+        let stay: BTreeSet<String> = wanted.iter().map(|route| network(route)).collect();
         for route in self.routes.iter().filter(|route| !wanted.contains(*route)) {
-            // One that changed between "throw" and ours was replaced already.
-            let network = |route: &str| {
-                route
-                    .trim_start_matches("throw ")
-                    .split(' ')
-                    .next()
-                    .unwrap_or("")
-                    .to_owned()
-            };
-            if !wanted.iter().any(|other| network(other) == network(route)) {
-                let _ = writeln!(batch, "route delete {} table {OURS}", network(route));
+            let network = network(route);
+            if !stay.contains(&network) {
+                let _ = writeln!(batch, "route delete {network} table {OURS}");
             }
         }
         if !batch.is_empty() {

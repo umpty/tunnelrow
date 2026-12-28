@@ -1,12 +1,14 @@
 //! Takes the packets that a machine sends to the internet, and gives the ones that come back.
 
+use crate::gateway::{Gateway, Said};
 use crate::web::Web;
 use boringtun::noise::rate_limiter::RateLimiter;
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use std::collections::{BTreeMap, HashMap};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Instant;
 use tunnelrow_core::packet::{self, End, Kind, UDP};
 
 pub const WHO: u16 = 7;
@@ -25,14 +27,45 @@ pub fn keys(seed: u8) -> (String, String) {
     )
 }
 
+enum Tunnel {
+    WireGuard(Box<Tunn>),
+    L2tp(Box<Gateway>),
+}
+
+impl Tunnel {
+    fn listens(&self, port: u16) -> bool {
+        match self {
+            Self::WireGuard(_) => port == PORT,
+            Self::L2tp(_) => matches!(port, 500 | 4500),
+        }
+    }
+}
+
 struct Server {
-    tunnel: Tunn,
+    tunnel: Tunnel,
     /// Addresses of this server on the internet.
     addresses: Vec<IpAddr>,
     /// Addresses that it gave to the client.
     clients: Vec<IpAddr>,
     peer: Option<(IpAddr, SocketAddr)>,
     awake: bool,
+}
+
+/// The answer to a ping of IPv4.
+fn echo(bytes: &[u8]) -> Option<Vec<u8>> {
+    let start = usize::from(bytes.first()? & 15) * 4;
+    if bytes[0] >> 4 != 4 || bytes[9] != packet::ICMP || *bytes.get(start)? != 8 {
+        return None;
+    }
+    let mut answer = bytes.to_vec();
+    answer[12..20].rotate_left(4);
+    answer[start] = 0;
+    // The first byte of the sum was 8 more, so the check of all has to be that much less.
+    let sum = u16::from_be_bytes([bytes[start + 2], bytes[start + 3]]);
+    let (sum, over) = sum.overflowing_add(0x0800);
+    let sum = sum + u16::from(over);
+    answer[start + 2..start + 4].copy_from_slice(&sum.to_be_bytes());
+    Some(answer)
 }
 
 /// What a server is made of.
@@ -84,12 +117,37 @@ impl World {
             Some(Arc::new(limiter)),
         );
         self.servers.push(Server {
-            tunnel,
+            tunnel: Tunnel::WireGuard(Box::new(tunnel)),
             addresses: addresses(setup.addresses),
             clients: addresses(setup.clients),
             peer: None,
             awake: true,
         });
+    }
+
+    /// A server for L2TP over `IPsec`, and the address that it gives to its client.
+    pub fn gateway(&mut self, address: &str, client: Ipv4Addr, dns: Ipv4Addr) {
+        self.servers.push(Server {
+            tunnel: Tunnel::L2tp(Box::new(Gateway::new(client, dns))),
+            addresses: addresses(&[address]),
+            clients: vec![client.into()],
+            peer: None,
+            awake: true,
+        });
+    }
+
+    /// Lets a server for L2TP do something by itself. Gives what the machine gets of that.
+    pub fn with_gateway(&mut self, act: impl FnOnce(&mut Gateway) -> Said) -> Vec<Vec<u8>> {
+        let mut back = Vec::new();
+        for at in 0..self.servers.len() {
+            if let Tunnel::L2tp(gateway) = &mut self.servers[at].tunnel {
+                for (port, data) in act(gateway).datagrams {
+                    self.answer(at, port, &data, &mut back);
+                }
+                break;
+            }
+        }
+        back
     }
 
     pub fn name(&mut self, name: &str, address: &str) {
@@ -164,9 +222,22 @@ impl World {
             return;
         }
         match packet::kind(&bytes, &parsed) {
-            Some(Kind::Ports(from, PORT)) if parsed.protocol == UDP => {
+            Some(Kind::Ports(from, port))
+                if parsed.protocol == UDP && self.servers[at].tunnel.listens(port) =>
+            {
                 if let Some(data) = packet::datagram_data(&bytes, &parsed) {
                     let peer = SocketAddr::new(parsed.source, from);
+                    if let Tunnel::L2tp(gateway) = &mut self.servers[at].tunnel {
+                        let said = gateway.take(port, data, Instant::now());
+                        self.servers[at].peer = Some((parsed.destination, peer));
+                        for (port, data) in said.datagrams {
+                            self.answer(at, port, &data, back);
+                        }
+                        for inner in said.packets {
+                            self.leave_server(at, inner, back);
+                        }
+                        return;
+                    }
                     self.leave_tunnel(at, (parsed.destination, peer), data.to_vec(), back);
                 }
             }
@@ -186,17 +257,21 @@ impl World {
 
     fn enter_tunnel(&mut self, at: usize, bytes: &[u8], back: &mut Vec<Vec<u8>>) {
         let mut buffer = [0; MOST];
-        if let TunnResult::WriteToNetwork(data) =
-            self.servers[at].tunnel.encapsulate(bytes, &mut buffer)
-        {
-            let data = data.to_vec();
-            self.answer(at, &data, back);
+        let datagrams = match &mut self.servers[at].tunnel {
+            Tunnel::WireGuard(tunnel) => match tunnel.encapsulate(bytes, &mut buffer) {
+                TunnResult::WriteToNetwork(data) => vec![(PORT, data.to_vec())],
+                _ => Vec::new(),
+            },
+            Tunnel::L2tp(gateway) => gateway.enter(bytes).datagrams,
+        };
+        for (port, data) in datagrams {
+            self.answer(at, port, &data, back);
         }
     }
 
-    fn answer(&mut self, at: usize, data: &[u8], back: &mut Vec<Vec<u8>>) {
+    fn answer(&mut self, at: usize, port: u16, data: &[u8], back: &mut Vec<Vec<u8>>) {
         if let Some((own, peer)) = self.servers[at].peer
-            && let Some(bytes) = packet::datagram(SocketAddr::new(own, PORT), peer, data)
+            && let Some(bytes) = packet::datagram(SocketAddr::new(own, port), peer, data)
         {
             self.travel(bytes, back);
         }
@@ -211,37 +286,39 @@ impl World {
     ) {
         let mut buffer = [0; MOST];
         loop {
-            match self.servers[at]
-                .tunnel
-                .decapsulate(None, &data, &mut buffer)
-            {
+            let Tunnel::WireGuard(tunnel) = &mut self.servers[at].tunnel else {
+                return;
+            };
+            match tunnel.decapsulate(None, &data, &mut buffer) {
                 TunnResult::WriteToNetwork(answer) => {
                     let answer = answer.to_vec();
                     self.servers[at].peer = Some(peer);
-                    self.answer(at, &answer, back);
+                    self.answer(at, PORT, &answer, back);
                     data.clear();
                 }
                 TunnResult::WriteToTunnelV4(inner, _) | TunnResult::WriteToTunnelV6(inner, _) => {
-                    let mut inner = inner.to_vec();
+                    let inner = inner.to_vec();
                     self.servers[at].peer = Some(peer);
-                    let Some(parsed) = packet::parse(&inner) else {
-                        return;
-                    };
-                    if !self.servers[at].clients.contains(&parsed.source) {
-                        return;
-                    }
-                    let own = self.servers[at].addresses.iter().copied();
-                    let Some(own) = own
-                        .into_iter()
-                        .find(|own| own.is_ipv6() == parsed.source.is_ipv6())
-                    else {
-                        return;
-                    };
-                    packet::readdress(&mut inner, &parsed, End::Source, own);
-                    return self.travel(inner, back);
+                    return self.leave_server(at, inner, back);
                 }
                 _ => return,
             }
+        }
+    }
+
+    /// A packet of a client comes out at a server and goes on with the address of that.
+    fn leave_server(&mut self, at: usize, mut inner: Vec<u8>, back: &mut Vec<Vec<u8>>) {
+        let Some(parsed) = packet::parse(&inner) else {
+            return;
+        };
+        if !self.servers[at].clients.contains(&parsed.source) {
+            return;
+        }
+        let own = self.servers[at].addresses.iter().copied();
+        let same = |own: &IpAddr| own.is_ipv6() == parsed.source.is_ipv6();
+        if let Some(own) = own.into_iter().find(same) {
+            packet::readdress(&mut inner, &parsed, End::Source, own);
+            self.travel(inner, back);
         }
     }
 
@@ -249,7 +326,7 @@ impl World {
     fn serve(&mut self, bytes: &[u8]) -> Option<Vec<u8>> {
         let parsed = packet::parse(bytes)?;
         let Kind::Ports(from, to) = packet::kind(bytes, &parsed)? else {
-            return None;
+            return echo(bytes);
         };
         let data = packet::datagram_data(bytes, &parsed)?;
         let (near, far) = (

@@ -3,8 +3,8 @@
 use super::apart::Beginning;
 use super::drivers::Speaker;
 use super::{
-    Arc, AtomicBool, BTreeMap, BTreeSet, DNS_PORT, Endpoint, Id, Instant, IpAddr, LOOKUP_LIFE,
-    Lookup, Name, Node, Service, SocketAddr, Store, dns, socket, threads,
+    Arc, AtomicBool, DNS_PORT, Endpoint, Id, Instant, IpAddr, LOOKUP_LIFE, Lookup, Name, Node,
+    Service, SocketAddr, Store, dns, socket, threads,
 };
 use tunnelrow_core::adapter::Adapter;
 
@@ -58,30 +58,9 @@ impl Service {
         }
         for (name, via) in wanted {
             let ended = self.store.ended(&name).cloned();
-            self.nodes.entry(name).or_insert_with(|| Node {
-                via,
-                id: None,
-                servers: Vec::new(),
-                sockets: Vec::new(),
-                alive: Arc::new(AtomicBool::new(true)),
-                state: None,
-                ended: ended.is_some(),
-                problem: ended,
-                looked: None,
-                since: None,
-                tickets: BTreeMap::new(),
-                running: None,
-                apart: None,
-                stream: None,
-                asking: false,
-                turn: 0,
-                opened: BTreeSet::new(),
-                waiting: None,
-                calm: Instant::now(),
-                asked: None,
-                given: BTreeMap::new(),
-                session: BTreeMap::new(),
-            });
+            self.nodes
+                .entry(name)
+                .or_insert_with(|| Node::new(via, ended));
         }
         self.arrange()?;
         self.start_all();
@@ -160,6 +139,8 @@ impl Service {
             Ok(Speaker::Driver(driver)) => self.launch(name, driver.as_ref(), profile, servers),
             Ok(Speaker::Apart { secrets, over_tcp }) => {
                 let beginning = Beginning {
+                    known: self.store.known(name),
+                    outer: self.engine.outer(outer, self.link.mtu),
                     local: servers
                         .first()
                         .and_then(|server| self.local(*server, via.as_ref())),
@@ -266,6 +247,10 @@ impl Service {
             let Endpoint::Name(domain, _) = endpoint else {
                 continue;
             };
+            let same = |(other, _): &(Endpoint, _)| matches!(other, Endpoint::Name(other, _) if other == domain);
+            if endpoints[..at].iter().any(same) {
+                continue;
+            }
             let Some(via) = &via else {
                 let way = self.way();
                 threads::look_up(
@@ -353,13 +338,14 @@ impl Service {
     }
 
     pub(super) fn found(&mut self, name: &Name, at: usize, found: Result<Vec<IpAddr>, String>) {
-        let port = self.store.profile(name).and_then(|profile| {
-            match profile.kind.servers().into_iter().nth(at)?.0 {
-                Endpoint::Name(domain, port) => Some((domain, port)),
-                Endpoint::Address(_) => None,
-            }
-        });
-        let (Some((domain, port)), Some(node)) = (port, self.nodes.get_mut(name)) else {
+        let endpoints = self
+            .store
+            .profile(name)
+            .map(|profile| profile.kind.servers());
+        let endpoints = endpoints.unwrap_or_default();
+        let (Some((Endpoint::Name(domain, _), _)), Some(node)) =
+            (endpoints.get(at), self.nodes.get_mut(name))
+        else {
             return;
         };
         let usable = |address: &IpAddr| {
@@ -375,11 +361,21 @@ impl Service {
         let Some(address) = address.filter(|_| node.running.is_none()) else {
             return;
         };
-        let server = SocketAddr::new(address, port);
-        if let Some(place) = node.servers.get_mut(at)
-            && *place != Some(server)
-        {
-            *place = Some(server);
+        // Every port of one name is on one address, also when the name has several.
+        let mut changed = false;
+        for (place, (endpoint, _)) in node.servers.iter_mut().zip(&endpoints) {
+            if let Endpoint::Name(other, port) = endpoint
+                && other == domain
+            {
+                let server = Some(SocketAddr::new(address, *port));
+                if *place != server {
+                    changed = true;
+                    *place = server;
+                }
+            }
+        }
+        if changed {
+            node.problem = None;
             if let Some(id) = node.id.take() {
                 self.engine.remove(id);
             }

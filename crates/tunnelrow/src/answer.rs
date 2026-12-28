@@ -59,7 +59,14 @@ fn text(prompt: &str, shown: bool) -> anyhow::Result<Option<SecretText>> {
 pub(crate) fn answer(asked: Asked, keep: bool) -> anyhow::Result<()> {
     let name = &asked.name;
     let answer = match &asked.question {
-        Question::Text { purpose, user } => {
+        Question::Text {
+            purpose,
+            user,
+            reason,
+        } => {
+            if let Some(reason) = reason {
+                ask(&format!("{name}: {}\n", shown(reason)))?;
+            }
             let what = match purpose {
                 Purpose::User => "user name",
                 Purpose::Password => "password",

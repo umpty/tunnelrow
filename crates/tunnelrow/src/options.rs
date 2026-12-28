@@ -3,7 +3,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use ipnet::IpNet;
 use std::net::IpAddr;
-use tunnelrow_core::text::Name;
+use tunnelrow_core::text::{Domain, Name};
 
 /// One manager for every VPN
 #[derive(Debug, Parser)]
@@ -45,6 +45,11 @@ pub(crate) enum Command {
         /// Replace a VPN that has this name
         #[arg(long)]
         replace: bool,
+    },
+    /// Add a VPN by hand, for a kind that has no files
+    Add {
+        #[command(subcommand)]
+        kind: AddKind,
     },
     /// Remove a VPN and its keys
     Remove { name: Name },
@@ -108,6 +113,41 @@ pub(crate) enum Command {
     },
     /// Write completions for a shell
     Completions { shell: clap_complete::Shell },
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum AddKind {
+    #[command(about = "L2TP over IPsec with a shared secret, a user name and a password")]
+    L2tp {
+        name: Name,
+        /// The name or the address of the server
+        #[arg(long)]
+        server: String,
+        #[arg(long)]
+        user: String,
+        /// A network that is reached through it. 0.0.0.0/0 is everything
+        #[arg(long = "network", required = true, value_parser = network)]
+        networks: Vec<IpNet>,
+        /// A domain that only the DNS server of this VPN knows
+        #[arg(long = "domain")]
+        domains: Vec<Domain>,
+        /// How this machine calls itself, when the server asks for a name or a group
+        #[arg(long)]
+        local_name: Option<String>,
+        /// Allow 3DES and keys of 1024 bits, for a server that knows nothing better
+        #[arg(long)]
+        old_ciphers: bool,
+        /// Allow a server that takes the password without proving that it knows it. Everybody who has the shared
+        /// secret can ask for the password then
+        #[arg(long)]
+        plain_password: bool,
+        /// The service that it belongs to
+        #[arg(long)]
+        group: Option<Name>,
+        /// Replace a VPN that has this name
+        #[arg(long)]
+        replace: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]

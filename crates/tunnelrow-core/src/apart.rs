@@ -32,7 +32,10 @@ pub enum Order {
     Renew,
     /// The connection to the server is gone. Only for protocols over TCP.
     Broken,
+    /// Says everything at once that a goodbye takes.
     Close,
+    /// The same, with time for the answers of the server.
+    Leave,
 }
 
 /// What comes back.
@@ -59,6 +62,12 @@ pub struct About {
     pub agreed: Option<u64>,
     pub overhead: u16,
     pub step: u16,
+    /// Connected with ciphers that can be broken.
+    #[serde(default)]
+    pub weak: bool,
+    /// Connected with a server that did not prove that it knows the password.
+    #[serde(default)]
+    pub unproven: bool,
 }
 
 impl About {
@@ -69,6 +78,8 @@ impl About {
             agreed: health.agreed.map(|agreed| agreed.as_secs()),
             overhead: adapter.overhead(),
             step: adapter.step(),
+            weak: adapter.weak(),
+            unproven: adapter.unproven(),
         }
     }
 
@@ -188,6 +199,7 @@ impl Order {
             Self::Renew => write(out, 4, &[]),
             Self::Broken => write(out, 5, &[]),
             Self::Close => write(out, 6, &[]),
+            Self::Leave => write(out, 7, &[]),
         }
     }
 
@@ -206,6 +218,7 @@ impl Order {
             4 => Self::Renew,
             5 => Self::Broken,
             6 => Self::Close,
+            7 => Self::Leave,
             _ => return Err(ErrorKind::InvalidData.into()),
         })
     }
@@ -223,7 +236,7 @@ impl Order {
             Self::Answer(answer) => adapter.answer(answer, now, actions),
             Self::Renew => adapter.renew(),
             Self::Broken => adapter.broken(now, actions),
-            Self::Close => {
+            Self::Close | Self::Leave => {
                 adapter.close(now, actions);
                 return false;
             }
@@ -311,6 +324,8 @@ impl Apart {
                 agreed: None,
                 overhead: 0,
                 step: 1,
+                weak: false,
+                unproven: false,
             },
             since: now,
         }
@@ -358,6 +373,14 @@ impl Adapter for Apart {
             state: self.about.state,
             agreed,
         }
+    }
+
+    fn weak(&self) -> bool {
+        self.about.weak
+    }
+
+    fn unproven(&self) -> bool {
+        self.about.unproven
     }
 
     fn servers(&self) -> Vec<SocketAddr> {
@@ -420,6 +443,8 @@ mod tests {
             agreed: Some(3),
             overhead: 41,
             step: 1,
+            weak: true,
+            unproven: true,
         };
         let replies = [
             Reply::Ready,
@@ -563,6 +588,8 @@ mod tests {
             agreed,
             overhead,
             step: 1,
+            weak: false,
+            unproven: false,
         };
         let before = about(Some(10), 0);
         for (now, is_news) in [
@@ -588,6 +615,8 @@ mod tests {
                     agreed,
                     overhead,
                     step,
+                    weak: false,
+                    unproven: false,
                 },
                 now,
             );

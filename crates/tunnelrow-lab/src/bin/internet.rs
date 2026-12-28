@@ -15,7 +15,7 @@ fn main() {
 mod mac {
     use std::collections::BTreeSet;
     use std::io::{self, BufRead, Write};
-    use std::net::Ipv6Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
     use std::sync::mpsc::{Receiver, channel};
     use tunnelrow_core::packet::{self, Kind, Parsed};
     use tunnelrow_lab::card::Card;
@@ -118,9 +118,12 @@ mod mac {
                 clients: &["10.2.0.2"],
             });
         }
+        let given = Ipv4Addr::new(10, 2, 0, 2);
+        world.gateway("203.0.116.1", given, Ipv4Addr::new(10, 2, 0, 1));
         for (name, address) in [
             ("one", "203.0.113.1"),
             ("two", "203.0.114.1"),
+            ("three", "203.0.116.1"),
             ("web", "198.51.100.1"),
         ] {
             world.name(&format!("{name}.example.com"), address);

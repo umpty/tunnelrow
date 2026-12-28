@@ -4,7 +4,7 @@
 
 Runs several VPNs at the same time, each for its own part of the traffic, also one through another.
 
-**Not ready for use.** It is not released, and the protection against leaks still has [known gaps](https://github.com/umpty/tunnelrow/issues). See the [roadmap](docs/roadmap.md). Today it runs WireGuard files from the command line, on Linux and macOS. A window comes next.
+**Not ready for use.** It is not released, and the protection against leaks still has [known gaps](https://github.com/umpty/tunnelrow/issues). See the [roadmap](docs/roadmap.md). Today it runs WireGuard files and L2TP over IPsec from the command line, on Linux and macOS. A window comes next.
 
 ## Install and update
 
@@ -39,6 +39,27 @@ tunnelrow off nl-1
 | `remove <name>` | Removes a VPN and its keys |
 
 `--json` writes one document. Exit codes: 0 done, 1 not done, 2 wrong usage, 3 switched on and not connected yet.
+
+### L2TP over IPsec
+
+The kind that many routers offer, with a shared secret, a user name and a password:
+
+```sh
+tunnelrow add l2tp office --server vpn.example.com --user eva --network 10.20.0.0/16
+tunnelrow on office
+```
+
+It asks for the secret and the password when it is switched on. `--network` can be given several times, `0.0.0.0/0` is everything, and `--domain office.example` sends the names of that domain to the DNS server of the VPN. Rules, chains and the protection below work as for every VPN.
+
+A server that only knows 3DES or keys of 1024 bits is refused. `--old-ciphers` allows them for one VPN, and `status` calls it weak while they are used. The server has to support IPsec in UDP (NAT traversal), as nearly all do. Certificates and IPv6 inside the VPN are not supported.
+
+A password that the server refuses is never sent again by itself, also not in another network or after a restart. Some servers allow one connection for each user and refuse the right password while they still hold the last one, for example after a crash. tunnelrow says so when the password worked before. Then switch it off, and on again after a minute.
+
+Everybody who has the shared secret can pretend to be the server. So the server has to prove that it knows the password too, with MS-CHAPv2, and once it did it has to do that every time. A server that only takes the password as it is, or does not ask for one, is refused. `--plain-password` allows that for one VPN: then everybody who has the shared secret can ask for the password and gets it. Adding a VPN again with `--replace` forgets what its server proved.
+
+MS-CHAPv2 does not hide everything. Somebody who has the shared secret and pretends to be the server gets an answer that was made from the password, and can try passwords on it for as long as they like. Take a long random password, and a shared secret that is not public.
+
+`status` shows how the server calls itself. That is not checked, because everybody with the secret can choose it.
 
 ### Rules
 

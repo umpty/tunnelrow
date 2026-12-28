@@ -21,6 +21,8 @@ ipnet.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tunnelrow-ipsec.workspace = true
+tunnelrow-l2tp.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

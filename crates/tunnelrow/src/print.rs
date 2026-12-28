@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::io::{self, ErrorKind, Write};
 use std::net::IpAddr;
 use tunnelrow_client::bring::Outcome;
-use tunnelrow_core::control::{Answer, Condition, Line, Status};
+use tunnelrow_core::control::{Answer, Condition, Line, Status, Warning};
 use tunnelrow_core::plan::{Reason, Way};
 use tunnelrow_core::settings::{Guard, Settings, Target, What};
 use tunnelrow_core::text::shown;
@@ -121,6 +121,23 @@ fn row(text: &mut String, line: &Line, width: usize) {
             "\n{:width$}  goes directly until it is known what this one carries",
             ""
         );
+    }
+    if let Some(name) = &line.proved {
+        let _ = write!(
+            text,
+            "\n{:width$}  its server calls itself {}",
+            "",
+            shown(name)
+        );
+    }
+    for warning in &line.warnings {
+        let words = match warning {
+            Warning::Weak => "weak: it uses ciphers that can be broken",
+            Warning::Unproven => {
+                "its server did not prove that it knows the password, so whoever has the shared secret can pretend to be it"
+            }
+        };
+        let _ = write!(text, "\n{:width$}  {words}", "");
     }
     if let Some(asked) = &line.asked {
         let _ = write!(

@@ -20,6 +20,8 @@ The parts that talk to the system need root and a network of their own, so `make
 
 `sudo live/linux target/release/tunnelrow` makes namespaces with a router, two WireGuard servers of the kernel and a web server, and watches the wire of a client. It needs `wireguard-tools`, `nftables`, `tcpdump`, `jq`, `curl` and Python. Run it in a container or on a worker, CI does so for each change. A container needs `NET_ADMIN`, `SYS_ADMIN`, `/dev/net/tun` and a `/proc/sys` that can be written. It does not run next to systemd-resolved.
 
+`live/l2tp target/release/examples/probe strongswan` connects to strongSwan, with `libreswan` to Libreswan, both with xl2tpd, and with `accel` to accel-ppp, with a NAT on each side. `live/l2tp-install` installs these servers in a container of Debian. `cargo build --release --package tunnelrow-l2tp --example probe` makes the client. With the path of `tunnelrow` as a third argument it also tests the service. It overwrites the settings of these servers in `/etc`, so run it in a container, as `ci.yml` does.
+
 `sudo live/kinds target/debug/tunnelrow` tests the service with a kind of VPN that has a driver. Build that program with `--features made-up`.
 
 `sudo live/systemd target/release/tunnelrow` installs the service on the machine itself, and tests it with systemd and systemd-resolved. Only for a worker.

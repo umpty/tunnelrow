@@ -63,6 +63,7 @@ fn sign_in(mut answer: Option<Answer>, user: &str, heard: &Receiver<Order>, news
         news.tell(News::Ask(Question::Text {
             purpose: Purpose::Password,
             user: Some(user.to_owned()),
+            reason: None,
         }));
         answer = loop {
             match heard.recv() {
