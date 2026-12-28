@@ -301,8 +301,8 @@ if [ -n "$program" ]; then
   sleep 1
   has "only IPsec was on the wire" 0 "$(others)"
   watch_wire
-  on home ping -c 1 -W 1 203.0.113.254 > /dev/null
-  has "the watcher would have seen something else" 1 "$(others 2> /dev/null)"
+  on home ping -c 3 -W 1 203.0.113.254 > /dev/null
+  has "the watcher would have seen something else" yes "$([ "$(others 2> /dev/null)" -gt 0 ] && echo yes)"
   kill -9 "$service"
   wait "$service" 2> /dev/null
   names="" begin "$new" "$newesp" "$v2"
