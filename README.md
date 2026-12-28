@@ -59,6 +59,8 @@ Everybody who has the shared secret can pretend to be the server. So the server 
 
 MS-CHAPv2 does not hide everything. Somebody who has the shared secret and pretends to be the server gets an answer that was made from the password, and can try passwords on it for as long as they like. Take a long random password, and a shared secret that is not public.
 
+A connection of another program to the same server, such as the VPN of the system, is left alone. But many servers allow one connection for each user, and then one of the two is ended or refused. `status` says when another program uses IPsec.
+
 `status` shows how the server calls itself. That is not checked, because everybody with the secret can choose it.
 
 ### Rules

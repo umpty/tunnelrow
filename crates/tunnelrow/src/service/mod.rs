@@ -61,6 +61,8 @@ struct Node {
     problem: Option<String>,
     /// How its server called itself.
     proved: Option<String>,
+    /// Another program spoke `IPsec` here when it started.
+    beside: bool,
     looked: Option<Instant>,
     since: Option<Instant>,
     /// Questions inside the VPN before it: the ticket, and which server they are about.
@@ -100,6 +102,7 @@ impl Node {
             ended: ended.is_some(),
             problem: ended,
             proved: None,
+            beside: false,
             looked: None,
             since: None,
             tickets: BTreeMap::new(),

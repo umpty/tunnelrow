@@ -170,6 +170,14 @@ pub struct Gateway {
     pub sleeps: u32,
     /// Answers the first message with this refusal.
     pub refuses: Option<u16>,
+    /// The client said that everything from before is over.
+    pub first_contacts: usize,
+    /// Every port inside that the client had.
+    pub ports: std::collections::BTreeSet<u16>,
+    /// So many control messages of L2TP do not arrive.
+    pub loses: u32,
+    /// What it was told, in order: the kinds of L2TP, and 0 for the end of PPP.
+    pub told: Vec<u8>,
     /// How the client calls itself.
     pub identity: Vec<u8>,
     /// How often the client asked whether anybody is there.
@@ -236,6 +244,10 @@ impl Gateway {
             offers_of_old: 0,
             sleeps: 0,
             refuses: None,
+            first_contacts: 0,
+            ports: std::collections::BTreeSet::new(),
+            loses: 0,
+            told: Vec::new(),
             identity: Vec::new(),
             questions: 0,
             agreed: None,
@@ -500,6 +512,7 @@ impl Gateway {
             && let Some((head, inner)) = inner.split_first_chunk::<8>()
         {
             self.port = u16::from_be_bytes([head[0], head[1]]);
+            self.ports.insert(self.port);
             let _ = self.tunnel(inner, &mut said);
         }
         said
@@ -617,6 +630,7 @@ impl Gateway {
                 }
                 let payloads = wire::chain(header.next, &plain)?;
                 let (identity, proof) = (body(&payloads, 5)?, body(&payloads, 8)?);
+                self.first_contacts += usize::from(body(&payloads, 11).is_some());
                 let [theirs, ours] = &self.keys.halves;
                 let check = |halves: [&[u8]; 2], cookies: [&[u8]; 2], identity: &[u8]| {
                     let [a, b] = halves;
@@ -682,6 +696,10 @@ impl Gateway {
             return None;
         }
         let payloads = wire::chain(8, &plain)?;
+        self.ports.extend(
+            body(&payloads, 5)
+                .and_then(|named| Some(u16::from_be_bytes([*named.get(2)?, *named.get(3)?]))),
+        );
         if self.strict && body(&payloads, 5)?[2..4] != 1701_u16.to_be_bytes() {
             let refused = [&DOMAIN[..], &[3, 0, 0, 18]].concat();
             return Some(self.inform(&[(11, refused)])[4..].to_vec());
@@ -821,6 +839,11 @@ impl Gateway {
             values = &values[usize::from(*length)..];
         }
         let kind = *found.get(&0)?.get(1)?;
+        if self.loses > 0 {
+            self.loses -= 1;
+            return None;
+        }
+        self.told.push(kind);
         if kind == 1 && self.closed != Some(self.port) {
             self.call = Call::default();
             self.call.theirs[..2].copy_from_slice(found.get(&9)?);
@@ -914,6 +937,10 @@ impl Gateway {
                 self.agreed_link(1, said);
             }
             (0xc021, 2) => self.agreed_link(2, said),
+            (0xc021, 5) => {
+                self.told.push(0);
+                self.message(0xc021, 6, *id, &[], said);
+            }
             (0xc021, 3) if self.asks == Asks::Both => self.begin_link(Asks::Microsoft, said),
             // As pppd does.
             (0xc021, 3) => self.message(0xc021, 5, 9, &[], said),
@@ -966,6 +993,14 @@ impl Gateway {
             _ => {}
         }
         Some(())
+    }
+
+    /// Ends the call or the tunnel, for this reason.
+    pub fn hangs_up(&mut self, call: bool, reason: &[u8]) -> Said {
+        let mut said = Said::default();
+        let kind: &[u8] = if call { &[0, 14] } else { &[0, 4] };
+        self.control(&[(0, kind), (1, reason)], call, &mut said);
+        said
     }
 
     /// Says anything at all inside PPP.

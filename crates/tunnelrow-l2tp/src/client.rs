@@ -11,16 +11,19 @@ use tunnelrow_ipsec::{self as ipsec, SHARED, START};
 
 const UDP: u8 = 17;
 const PORT: u16 = 1701;
-/// A server can hold an old tunnel for half a minute after its end, and that one gets everything from the port that it
-/// had. After this time without an answer another port is tried.
-const MOVE: Duration = Duration::from_secs(2);
-/// How long the server gets to take that port.
+/// How long the server gets to answer on the port that we took. Most take any. The usual one is only for those that do
+/// not, because another program here, or the old connection that the server still holds, can have that.
 const MOVED: Duration = Duration::from_secs(4);
+/// The same on the usual port, before another one is tried again.
+const MOVE: Duration = Duration::from_secs(2);
 /// The headers of UDP, L2TP with numbers, and PPP.
 const INSIDE: usize = 8 + 10 + 4;
 const PATIENCE: Duration = Duration::from_secs(45);
 /// How long the server gets to confirm that it heard the goodbye.
-const GOODBYE: Duration = Duration::from_millis(700);
+const GOODBYE: Duration = Duration::from_millis(1000);
+/// How much of that is for the end of PPP, and when the rest is said again.
+const FIRST_WORD: Duration = Duration::from_millis(250);
+const AGAIN: Duration = Duration::from_millis(600);
 /// After so many times of silence the secret may be another one now.
 const MOST_SECRETS: u32 = 4;
 /// A server that connects more often than this in a minute gets a long pause.
@@ -56,6 +59,9 @@ pub struct Config {
     /// be the reason too.
     pub proven: bool,
     pub proof: Proof,
+    /// No other program on this machine speaks `IPsec`. Only then may we use the usual port inside: a server that gets
+    /// two connections from there sends the answers for one of them to the other.
+    pub alone: bool,
     /// The largest packet inside, see [`Client::overhead`].
     pub mtu: u16,
 }
@@ -102,6 +108,12 @@ struct Attempt {
     /// When the tunnel was started, or the keys for another port were asked for.
     started: Instant,
     moved: bool,
+    /// Both sides proved who they are.
+    agreed: bool,
+    /// How long the server may think about keys for our port.
+    patience: Duration,
+    /// The usual port may be tried.
+    alone: bool,
 }
 
 pub struct Client {
@@ -112,11 +124,21 @@ pub struct Client {
     pause: Duration,
     check: bool,
     weak: bool,
-    leaving: Option<Instant>,
+    leaving: Option<Leaving>,
+    /// The server takes nothing but the usual port.
+    strict: bool,
     /// How often the server fell silent after our proof since it worked.
     secrets: u32,
     /// How often it came up since then.
     ups: (Instant, u32),
+}
+
+/// How far a goodbye is.
+struct Leaving {
+    since: Instant,
+    /// The tunnel is told, and told again.
+    told: bool,
+    again: bool,
 }
 
 /// What a layer has to say to the one above or below it.
@@ -151,15 +173,22 @@ fn content(port: u16, data: &[u8]) -> Option<&[u8]> {
         .filter(|_| ours == port && theirs == PORT)
 }
 
+/// Those above 49151 belong to nobody.
+fn any_port() -> u16 {
+    u16::from_be_bytes(*random::<2>()) | 0xc000
+}
+
 impl Attempt {
-    fn new(config: &Config, now: Instant, steps: &mut Vec<Step>) -> Self {
+    fn new(config: &Config, strict: bool, now: Instant, steps: &mut Vec<Step>) -> Self {
         let mut said = Vec::new();
+        let (alone, weak) = (config.alone, config.weak);
+        let port = if alone && strict { PORT } else { any_port() };
         let config = ikev1::Config {
             server: config.server,
             local: config.local,
             secret: config.secret.clone(),
             name: config.name.clone(),
-            protect: protect(PORT),
+            protect: protect(port),
             weak: config.weak,
         };
         let ipsec = Session::new(config, now, &mut said);
@@ -169,22 +198,31 @@ impl Attempt {
             ipsec,
             tunnel: None,
             ppp: None,
-            port: PORT,
+            port,
             started: now,
             moved: false,
+            agreed: false,
+            // Finding out by silence that a server only has old ciphers for ESP takes a while.
+            patience: if weak { MOVED * 5 } else { MOVED },
+            alone,
         }
     }
 
-    /// Goes to another port when the server does not answer on this one, and back when it does not take that.
+    /// Goes to the usual port when the server does not take ours, or to another one when it does not answer there.
     fn shift(&mut self, now: Instant, steps: &mut Vec<Step>) {
+        if self.ipsec.server().is_some() && !self.agreed {
+            (self.agreed, self.started) = (true, now);
+        }
         let waited = now.duration_since(self.started);
         let up = self.ipsec.state() == ipsec::State::Up;
+        let is_usual = self.port == PORT;
         let port = match &self.tunnel {
-            Some(tunnel) if !self.moved && tunnel.unanswered() && waited >= MOVE => {
-                // Those above 49151 belong to nobody.
-                u16::from_be_bytes(*random::<2>()) | 0xc000
+            Some(tunnel) if self.moved || !tunnel.unanswered() => return,
+            Some(_) if is_usual && waited >= MOVE => any_port(),
+            Some(_) if !is_usual && self.alone && waited >= MOVED => PORT,
+            None if !is_usual && self.alone && self.agreed && !up && waited >= self.patience => {
+                PORT
             }
-            None if self.moved && self.port != PORT && !up && waited >= MOVED => PORT,
             _ => return,
         };
         self.moved = true;
@@ -235,6 +273,7 @@ impl Client {
             check: false,
             weak: false,
             leaving: None,
+            strict: false,
             secrets: 0,
             ups: (now, 0),
         }
@@ -311,7 +350,7 @@ impl Client {
                 attempt.shift(now, &mut steps);
             }
             None if !refused && now >= self.again => {
-                self.attempt = Some(Attempt::new(&self.config, now, &mut steps));
+                self.attempt = Some(Attempt::new(&self.config, self.strict, now, &mut steps));
             }
             None => {}
         }
@@ -398,6 +437,7 @@ impl Client {
                         return self.broken(Fault::Restless, now, out);
                     }
                     self.config.proven = true;
+                    self.strict = attempt.port == PORT;
                     self.secrets = 0;
                     self.weak = attempt.ipsec.weak();
                     self.pause = FIRST_PAUSE;
@@ -423,9 +463,13 @@ impl Client {
                 }
                 Some(Step::Ppp(ppp::Event::Down(fault))) => return self.broken(fault, now, out),
                 None => match attempt.ipsec.state() {
-                    // Not every server takes another port, which says nothing about the secret or the ciphers.
-                    ipsec::State::Down(_) if attempt.port != PORT && attempt.tunnel.is_none() => {
-                        return self.broken(Fault::Silent, now, out);
+                    // Not every server takes our port, which says nothing about the secret or the ciphers.
+                    ipsec::State::Down(_)
+                        if attempt.port != PORT
+                            && attempt.tunnel.is_none()
+                            && attempt.ipsec.server().is_some() =>
+                    {
+                        return self.not_ours(now, out);
                     }
                     ipsec::State::Down(fault) => return self.broken(fault.into(), now, out),
                     ipsec::State::Up if attempt.tunnel.is_none() => {
@@ -440,8 +484,21 @@ impl Client {
         }
     }
 
-    /// Ends PPP and L2TP. The keys are still needed for the answer.
-    fn hang_up(attempt: &mut Attempt, now: Instant, out: &mut Vec<Output>) {
+    /// The server does not take our port: goes on with the usual one at once, when nobody else here can have that.
+    fn not_ours(&mut self, now: Instant, out: &mut Vec<Output>) {
+        if !self.config.alone {
+            self.broken(Fault::Taken, now, out);
+        } else if self.strict {
+            self.broken(Fault::Silent, now, out);
+        } else {
+            self.strict = true;
+            self.goodbye(now, out);
+            self.again = now;
+        }
+    }
+
+    /// Ends PPP.
+    fn end_link(attempt: &mut Attempt, now: Instant, out: &mut Vec<Output>) {
         let mut said = Vec::new();
         if let Some(ppp) = &mut attempt.ppp {
             ppp.close(&mut said);
@@ -453,9 +510,17 @@ impl Client {
                 attempt.protect(&data, now, out);
             }
         }
+    }
+
+    /// Ends the call and the tunnel, or says that again. The keys are still needed for the answer.
+    fn end_tunnel(attempt: &mut Attempt, again: bool, now: Instant, out: &mut Vec<Output>) {
         let mut said = Vec::new();
         if let Some(tunnel) = &mut attempt.tunnel {
-            tunnel.close(now, &mut said);
+            if again {
+                tunnel.insist(&mut said);
+            } else {
+                tunnel.close(now, &mut said);
+            }
         }
         for one in said {
             if let tunnel::Event::Send(data) = one {
@@ -481,7 +546,8 @@ impl Client {
 
     fn goodbye(&mut self, now: Instant, out: &mut Vec<Output>) {
         if let Some(mut attempt) = self.attempt.take() {
-            Self::hang_up(&mut attempt, now, out);
+            Self::end_link(&mut attempt, now, out);
+            Self::end_tunnel(&mut attempt, false, now, out);
             Self::forget(&mut attempt, now, out);
         }
     }
@@ -510,20 +576,37 @@ impl Client {
     /// Starts to say goodbye, so the server does not keep a place for nobody. It goes on in [`Client::leave`].
     pub fn close(&mut self, now: Instant, out: &mut Vec<Output>) {
         if let Some(attempt) = &mut self.attempt {
-            Self::hang_up(attempt, now, out);
+            Self::end_link(attempt, now, out);
         }
-        self.state = State::Refused(Fault::Ended);
-        self.leaving = Some(now + GOODBYE);
+        self.state = State::Refused(ipsec::Fault::Closed.into());
+        self.leaving = Some(Leaving {
+            since: now,
+            told: false,
+            again: false,
+        });
     }
 
-    /// The end of a goodbye: the keys go once the server confirmed the rest, because its answer needs them. True when
-    /// there is nothing left to do. What arrives meanwhile has to go to [`Client::receive`].
+    /// The end of a goodbye, one layer after the other, so that the server frees the place at once: PPP, then the call and
+    /// the tunnel, and the keys once the server confirmed the rest, because its answer needs them. True when there is
+    /// nothing left to do. What arrives meanwhile has to go to [`Client::receive`].
     pub fn leave(&mut self, now: Instant, out: &mut Vec<Output>) -> bool {
-        let Some(attempt) = &mut self.attempt else {
+        let (Some(attempt), Some(leaving)) = (&mut self.attempt, &mut self.leaving) else {
             return true;
         };
+        let waited = now.duration_since(leaving.since);
+        if !leaving.told {
+            if waited < FIRST_WORD && attempt.ppp.as_ref().is_some_and(|ppp| !ppp.is_gone()) {
+                return false;
+            }
+            leaving.told = true;
+            Self::end_tunnel(attempt, false, now, out);
+        }
         let heard = attempt.tunnel.as_ref().is_none_or(Tunnel::heard_all);
-        if !heard && self.leaving.is_some_and(|end| now < end) {
+        if !heard && waited < GOODBYE {
+            if waited >= AGAIN && !leaving.again {
+                leaving.again = true;
+                Self::end_tunnel(attempt, true, now, out);
+            }
             return false;
         }
         Self::forget(attempt, now, out);

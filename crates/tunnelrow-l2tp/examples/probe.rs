@@ -80,6 +80,7 @@ fn main() -> std::io::Result<()> {
             user: words[1].clone(),
             password: secret("PASSWORD"),
             weak,
+            alone: !words.iter().any(|word| word == "beside"),
             proven: false,
             proof: if words.iter().any(|word| word == "plain") {
                 Proof::Any

@@ -1,6 +1,6 @@
 //! L2TP version 2, RFC 2661: one tunnel with one call in it.
 
-use crate::Fault;
+use crate::{Fault, clean};
 use std::time::{Duration, Instant};
 use tunnelrow_ipsec::suite::random;
 
@@ -284,12 +284,14 @@ impl Tunnel {
                 self.say(IN_CALL, theirs, &body, now, events);
                 events.push(Event::Open);
             }
-            (Some(STOP | HANG_UP), stage) => {
-                let fault = match (stage, number(RESULT)) {
-                    (Stage::Open, _) | (_, None) => Fault::Ended,
-                    (_, Some(code)) => Fault::Refused(code),
-                };
-                events.push(Event::Down(fault));
+            (Some(STOP | HANG_UP), _) => {
+                let reason = get(values, RESULT).unwrap_or_default();
+                events.push(Event::Down(Fault::HungUp {
+                    call: kind == Some(HANG_UP),
+                    result: half(reason, 0).unwrap_or(0),
+                    error: half(reason, 2).unwrap_or(0),
+                    text: clean(reason.get(4..).unwrap_or_default()),
+                }));
             }
             _ => {}
         }
@@ -338,6 +340,12 @@ impl Tunnel {
         self.say(STOP, 0, &body, now, events);
     }
 
+    /// Says again what nobody confirmed.
+    pub(crate) fn insist(&self, events: &mut Vec<Event>) {
+        let again = self.waiting.iter().map(|one| Event::Send(one.data.clone()));
+        events.extend(again);
+    }
+
     /// True when the server has not said anything so far.
     pub(crate) fn unanswered(&self) -> bool {
         self.stage == Stage::Starting
@@ -352,6 +360,15 @@ impl Tunnel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hung(call: bool, result: u16, error: u16, text: &str) -> Fault {
+        Fault::HungUp {
+            call,
+            result,
+            error,
+            text: text.to_owned(),
+        }
+    }
 
     /// A control message of a server.
     fn say(tunnel: u16, number: u16, heard: u16, values: &[(u16, &[u8])]) -> Vec<u8> {
@@ -393,8 +410,12 @@ mod tests {
     fn a_server_may_refuse_the_tunnel_or_the_call() {
         let now = Instant::now();
         for (values, wanted) in [
-            (vec![(0, &[0, 4][..]), (1, &[0, 5])], Fault::Refused(5)),
-            (vec![(0, &[0, 4][..])], Fault::Ended),
+            (vec![(0, &[0, 4][..]), (1, &[0, 5])], hung(false, 5, 0, "")),
+            (
+                vec![(0, &[0, 14][..]), (1, b"\0\x02\0\x04full")],
+                hung(true, 2, 4, "full"),
+            ),
+            (vec![(0, &[0, 4][..])], hung(false, 0, 0, "")),
             (
                 vec![(0, &[0, 2][..]), (9, &[0, 7]), (11, &[1, 2, 3])],
                 Fault::TunnelPassword,
@@ -409,7 +430,7 @@ mod tests {
         let mut tunnel = open(now);
         let data = say(tunnel.ours.0, 2, 4, &[(0, &[0, 14]), (1, &[0, 3])]);
         let (_, events) = take(&mut tunnel, &data, now);
-        assert!(matches!(events[..], [Event::Down(Fault::Ended)]));
+        assert!(matches!(events[..], [Event::Down(Fault::HungUp { .. })]));
     }
 
     #[test]
@@ -467,7 +488,7 @@ mod tests {
         let mut other = Tunnel::new(now, &mut Vec::new());
         assert_eq!(take(&mut other, &hidden, now).1.len(), 0);
         let (_, events) = take(&mut tunnel, &say(ours, 2, 4, stop), now);
-        assert!(matches!(events[..], [Event::Down(Fault::Ended)]));
+        assert!(matches!(events[..], [Event::Down(Fault::HungUp { .. })]));
     }
 
     #[test]

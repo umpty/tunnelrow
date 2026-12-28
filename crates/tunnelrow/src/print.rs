@@ -91,6 +91,18 @@ fn guard(guard: Option<Guard>) -> &'static str {
     }
 }
 
+fn words(warning: Warning) -> &'static str {
+    match warning {
+        Warning::Weak => "weak: it uses ciphers that can be broken",
+        Warning::Unproven => {
+            "its server did not prove that it knows the password, so whoever has the shared secret can pretend to be it"
+        }
+        Warning::Beside => {
+            "another program on this machine uses IPsec too, such as the VPN of the system. Many servers allow one connection for each user: if it goes to the same server, one of the two can be ended or refused"
+        }
+    }
+}
+
 fn row(text: &mut String, line: &Line, width: usize) {
     let detail = if line.hops.is_empty() {
         line.servers.join(", ")
@@ -131,12 +143,7 @@ fn row(text: &mut String, line: &Line, width: usize) {
         );
     }
     for warning in &line.warnings {
-        let words = match warning {
-            Warning::Weak => "weak: it uses ciphers that can be broken",
-            Warning::Unproven => {
-                "its server did not prove that it knows the password, so whoever has the shared secret can pretend to be it"
-            }
-        };
+        let words = words(*warning);
         let _ = write!(text, "\n{:width$}  {words}", "");
     }
     if let Some(asked) = &line.asked {
@@ -211,6 +218,11 @@ impl Printer {
         }
         if status.disturbed {
             complain("another program took the guard away in the meantime. It was put back");
+        }
+        for line in &status.lines {
+            if line.warnings.contains(&Warning::Beside) {
+                complain(&format!("{}: {}", line.name, words(Warning::Beside)));
+            }
         }
         for line in status.lines.iter().filter(|line| line.unasked) {
             complain(&format!(

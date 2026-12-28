@@ -138,7 +138,13 @@ impl Service {
             Ok(Speaker::Adapter(adapter)) => self.connect(name, &servers, outer, adapter, false),
             Ok(Speaker::Driver(driver)) => self.launch(name, driver.as_ref(), profile, servers),
             Ok(Speaker::Apart { secrets, over_tcp }) => {
+                let beside =
+                    matches!(profile.kind, super::Kind::L2tp(_)) && socket::is_ipsec_taken();
+                if let Some(node) = self.nodes.get_mut(name) {
+                    node.beside = beside;
+                }
                 let beginning = Beginning {
+                    alone: !beside,
                     known: self.store.known(name),
                     outer: self.engine.outer(outer, self.link.mtu),
                     local: servers

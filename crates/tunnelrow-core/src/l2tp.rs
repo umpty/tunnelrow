@@ -81,6 +81,8 @@ pub struct Device {
     /// The texts that worked before. A server that refuses one of them may mean something else.
     proven: BTreeSet<Purpose>,
     known: Known,
+    /// No other program on this machine speaks `IPsec`.
+    alone: bool,
     /// How the server called itself, as it was told.
     named: Option<String>,
     /// The last thing told, when that was an offer.
@@ -105,6 +107,7 @@ impl Device {
             proven: texts.keys().copied().collect(),
             settings,
             known,
+            alone: true,
             promised,
             texts,
             server,
@@ -118,6 +121,13 @@ impl Device {
             offered: None,
             named: None,
         }
+    }
+
+    /// Another program on this machine speaks `IPsec`.
+    #[must_use]
+    pub fn beside(mut self) -> Self {
+        self.alone = false;
+        self
     }
 
     fn ask(&mut self, purpose: Purpose, reason: Option<String>, actions: &mut Vec<Action>) {
@@ -170,6 +180,7 @@ impl Device {
             user: self.settings.user.clone(),
             password,
             weak: self.settings.old_ciphers,
+            alone: self.alone,
             proven: self.proven.len() == 2,
             proof: match (self.known.mutual, self.settings.plain_password) {
                 (true, _) => Proof::Again,

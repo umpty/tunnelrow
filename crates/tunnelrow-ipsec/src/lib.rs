@@ -47,8 +47,10 @@ pub enum Fault {
     Udp,
     #[error("the server refused it with code {0}")]
     Refused(u16),
-    #[error("the server ended it")]
-    Ended,
+    #[error("the server took back the keys for the packets (IPsec, ESP)")]
+    KeysDeleted,
+    #[error("the server ended the agreement with this machine (IPsec, IKE)")]
+    AgreementDeleted,
     #[error("it was switched off")]
     Closed,
 }
