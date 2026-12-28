@@ -38,7 +38,7 @@ while True:
         pass
     time.sleep(0.001)
 END
-    printf '#!/bin/sh\nuntil ip link show dev wan0 > /dev/null 2>&1; do sleep 0.002; done\nexec tcpdump --immediate-mode -lnq -i wan0 udp port 9\n' > /usr/local/bin/watches
+    printf '#!/bin/sh\n# It gives up when the card is not there, or not up yet.\nwhile :; do tcpdump --immediate-mode -lnq -i wan0 udp port 9; sleep 0.002; done\n' > /usr/local/bin/watches
     chmod 755 /usr/local/bin/sends /usr/local/bin/watches
     for part in sends watches; do
       printf '[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/usr/local/bin/%s\nStandardOutput=append:%s-%s\nStandardError=inherit\n[Install]\nWantedBy=sysinit.target\n' "$part" "$wire" "$part" > "$units/$part.service"
@@ -69,7 +69,7 @@ END
     sleep 1
     is "the network is there" yes "$(grep -q 198.51 <<< "$(ip -4 address show dev wan0)" && echo yes)"
     is "the program that sends is at work" active "$(systemctl is-active sends)"
-    is "and the watcher watches" 1 "$(grep -c 'listening on wan0' "$wire-watches")"
+    is "and the watcher watches" yes "$(grep -q 'listening on wan0' "$wire-watches" && echo yes)"
     is "the guard came first" yes "$([ "$(moment tunnelrow ActiveEnterTimestampMonotonic)" -lt "$(moment systemd-networkd ExecMainStartTimestampMonotonic)" ] && echo yes)"
     is "nothing left before it" 0 "$(grep -c '203.0.113.9' "$wire-watches" || true)"
     tunnelrow=/usr/local/libexec/tunnelrow
