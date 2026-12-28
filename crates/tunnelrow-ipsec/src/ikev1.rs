@@ -32,7 +32,6 @@ const SECONDS: u32 = 1;
 const NO_PROPOSAL: u16 = 14;
 const LAST_ERROR: u16 = 8192;
 const LIFETIME: u16 = 24576;
-const FIRST_CONTACT: u16 = 24578;
 const ARE_YOU_THERE: u16 = 36136;
 const I_AM: u16 = 36137;
 
@@ -380,8 +379,6 @@ struct First {
     hint: Option<Fault>,
     /// Two different halves of the key came. One of them is forged, so silence after that says nothing about the secret.
     meddled: bool,
-    /// There is an agreement already, that this one follows.
-    again: bool,
     old: Old,
 }
 
@@ -694,11 +691,11 @@ impl Agreement {
 }
 
 impl First {
-    fn new(config: &Config, again: bool, now: Instant, out: &mut Vec<Output>) -> Self {
-        Self::with(config, again, Old::No, now, out)
+    fn new(config: &Config, now: Instant, out: &mut Vec<Output>) -> Self {
+        Self::with(config, Old::No, now, out)
     }
 
-    fn with(config: &Config, again: bool, old: Old, now: Instant, out: &mut Vec<Output>) -> Self {
+    fn with(config: &Config, old: Old, now: Instant, out: &mut Vec<Output>) -> Self {
         let header = Header {
             ours: *random::<8>(),
             theirs: [0; 8],
@@ -743,7 +740,6 @@ impl First {
             },
             hint: None,
             meddled: false,
-            again,
             old,
         }
     }
@@ -848,10 +844,9 @@ impl First {
                 let mut fresh = Fresh::new(config, offer, &self.header, &shared, nonces, halves)?;
                 let identity = config.identity();
                 let proof = fresh.proof(offer.hash, &self.header, &self.offer, &identity, true);
-                let mut payloads = vec![(IDENTITY, identity), (HASH, proof.to_vec())];
-                if !self.again {
-                    payloads.push(self.first_contact());
-                }
+                // Nothing about old connections (INITIAL-CONTACT of RFC 2407): that is only right for the first one of
+                // this machine with the server, and another program can have one. The server would end that.
+                let payloads = [(IDENTITY, identity), (HASH, proof.to_vec())];
                 let body = wire::build(&payloads);
                 let header = Header {
                     next: IDENTITY,
@@ -897,17 +892,6 @@ impl First {
         }
     }
 
-    /// Whatever the server still has of this machine is from before, and in the way.
-    fn first_contact(&self) -> (u8, Vec<u8>) {
-        let notice = wire::write_notice(&Notice {
-            protocol: ISAKMP,
-            kind: FIRST_CONTACT,
-            spi: &[self.header.ours, self.header.theirs].concat(),
-            data: &[],
-        });
-        (NOTICE, [&DOMAIN[..], &notice].concat())
-    }
-
     /// True when it is time to offer old ciphers too: the server refused the others, or does not say anything.
     fn wants_less(&self, now: Instant) -> bool {
         self.old == Old::No
@@ -940,7 +924,7 @@ fn number() -> u32 {
 
 impl Session {
     pub fn new(config: Config, now: Instant, out: &mut Vec<Output>) -> Self {
-        let first = First::new(&config, false, now, out);
+        let first = First::new(&config, now, out);
         Self {
             config,
             first: Some(first),
@@ -1094,7 +1078,7 @@ impl Session {
             && !self.agreement.as_ref().is_some_and(young)
             && self.retry.is_none_or(|retry| now >= retry)
         {
-            self.first = Some(First::new(&self.config, true, now, out));
+            self.first = Some(First::new(&self.config, now, out));
         }
     }
 
@@ -1153,7 +1137,7 @@ impl Session {
         } else if first.old == Old::Doubtful {
             // It may have slept through the offer without old ciphers, and prefer them for no reason.
             self.awake = true;
-            self.first = Some(First::new(&self.config, first.again, now, out));
+            self.first = Some(First::new(&self.config, now, out));
         }
     }
 
@@ -1170,7 +1154,7 @@ impl Session {
             } else {
                 Old::Perhaps
             };
-            self.first = Some(First::with(&self.config, first.again, old, now, out));
+            self.first = Some(First::with(&self.config, old, now, out));
         }
         // Under new ciphers a server can say that it has no new ones for ESP, and nobody on the way can say that for it.
         // Only one that is old already may do so by silence.
@@ -1541,7 +1525,7 @@ impl Session {
                 self.pairs
                     .retain(|pair| !spis.chunks(4).any(|spi| spi == pair.theirs().to_be_bytes()));
                 if self.current().is_none() && self.quick.is_none() && self.first.is_none() {
-                    self.fault = Some(Fault::Ended);
+                    self.fault = Some(Fault::KeysDeleted);
                 }
             }
             // The keys for ESP live on without it. When they are old, everything is agreed on again.
@@ -1550,7 +1534,7 @@ impl Session {
                 self.quick = None;
                 self.asked.clear();
                 if self.current().is_none() {
-                    self.fault = Some(Fault::Ended);
+                    self.fault = Some(Fault::AgreementDeleted);
                 }
             }
             _ => {}
@@ -1656,8 +1640,8 @@ impl Session {
                     self.ask(now, out);
                 }
             }
-            Some(_) => self.first = Some(First::new(&self.config, true, now, out)),
-            None if due => self.first = Some(First::new(&self.config, true, now, out)),
+            Some(_) => self.first = Some(First::new(&self.config, now, out)),
+            None if due => self.first = Some(First::new(&self.config, now, out)),
             None => {}
         }
     }

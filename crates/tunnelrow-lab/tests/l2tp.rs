@@ -607,23 +607,135 @@ mod l2tp {
     }
 
     #[test]
-    fn a_server_that_takes_only_one_port_is_tried_again() {
+    fn a_server_that_takes_only_the_usual_port_gets_it_when_that_is_free() {
         let mut lab = Lab::new();
-        let id = lab.add(known(&SECRET, &PASSWORD), None);
-        assert_eq!(lab.state(id), State::Up);
-        let mut output = Vec::new();
-        lab.engine.close(id, lab.now, &mut output);
-        lab.carry(output);
-        lab.engine.remove(id);
         lab.change(|gateway| gateway.strict = true);
         let id = lab.add(known(&SECRET, &PASSWORD), None);
-        lab.wait(Duration::from_secs(20));
-        // Neither the secret nor the ciphers are wrong, and nobody is asked for anything.
-        assert_eq!(lab.state(id), State::Lost);
-        assert_eq!(lab.asks(), None);
-        lab.change(Gateway::lets_go);
-        lab.wait(Duration::from_secs(40));
+        // Neither the secret nor the ciphers are wrong, and nobody is told or asked anything.
         assert_eq!(lab.state(id), State::Up);
+        assert!(
+            !lab.news
+                .iter()
+                .any(|news| matches!(news, News::Lost { .. } | News::Ask(_)))
+        );
+        lab.change(|gateway| assert!(gateway.ports.contains(&1701)));
+        // It is remembered.
+        lab.change(|gateway| gateway.ports.clear());
+        lab.says(id, |gateway| gateway.delete(false));
+        lab.wait(Duration::from_secs(10));
+        assert_eq!(lab.state(id), State::Up);
+        lab.change(|gateway| assert_eq!(gateway.ports, [1701].into()));
+    }
+
+    #[test]
+    fn nothing_that_belongs_to_another_program_is_touched() {
+        for strict in [false, true] {
+            let mut lab = Lab::new();
+            lab.change(|gateway| gateway.strict = strict);
+            let (server, local) = (GATEWAY.parse().unwrap(), MACHINE.parse().unwrap());
+            let texts = known(&SECRET, &PASSWORD);
+            let known = Known::default();
+            let device = Device::new(settings(), everything(), texts, server, local, 1500, known);
+            let id = lab
+                .engine
+                .add(Box::new(device.beside()), everything(), None, 1500)
+                .unwrap();
+            for _ in 0..3 {
+                lab.wait(Duration::from_secs(40));
+                assert_eq!(lab.state(id) == State::Up, !strict);
+                lab.world.power(GATEWAY, false);
+                lab.wait(Duration::from_secs(60));
+                lab.world.power(GATEWAY, true);
+            }
+            assert_eq!(lab.told("another VPN program on this machine"), strict);
+            lab.change(|gateway| {
+                // The usual port is that of the system.
+                assert!(!gateway.ports.is_empty() && !gateway.ports.contains(&1701));
+                assert_eq!(gateway.first_contacts, 0);
+            });
+        }
+        // Nor when nobody else is known.
+        let mut lab = Lab::new();
+        lab.add(known(&SECRET, &PASSWORD), None);
+        lab.change(|gateway| {
+            assert_eq!(gateway.first_contacts, 0);
+            assert!(!gateway.ports.contains(&1701));
+        });
+    }
+
+    #[test]
+    fn a_server_that_ends_it_is_quoted() {
+        type Act = fn(&mut Gateway) -> Said;
+        for (act, words) in [
+            (
+                (|gateway| gateway.hangs_up(false, &[0, 6])) as Act,
+                "ended the tunnel (L2TP, code 6) because it shuts down",
+            ),
+            (
+                |gateway| gateway.hangs_up(true, b"\0\x02\0\x04one \x1b[31m is there"),
+                "ended the call (L2TP, code 2, error 4) because of an error and says \"one is there\"",
+            ),
+            (
+                |gateway| gateway.says(0xc021, 5, 9, b"too many"),
+                "ended the connection (PPP) and says \"too many\"",
+            ),
+            (|gateway| gateway.delete(false), "(IPsec, ESP)"),
+        ] {
+            let mut lab = Lab::new();
+            let id = lab.add(known(&SECRET, &PASSWORD), None);
+            lab.hears(id, act);
+            lab.wait(Duration::from_millis(200));
+            assert!(lab.told(words), "{words}: {:?}", lab.news);
+        }
+        // The keys for the packets go on without the agreement, so both have to go.
+        let mut lab = Lab::new();
+        let id = lab.add(known(&SECRET, &PASSWORD), None);
+        lab.hears(id, |gateway| gateway.delete(true));
+        assert!(!lab.told("IKE"));
+    }
+
+    #[test]
+    fn a_goodbye_goes_through_every_layer_in_its_order() {
+        for loses in [0, 2] {
+            let mut lab = Lab::new();
+            let (server, local) = (GATEWAY.parse().unwrap(), MACHINE.parse().unwrap());
+            let texts = known(&SECRET, &PASSWORD);
+            let known = Known::default();
+            let device = Device::new(settings(), everything(), texts, server, local, 1500, known);
+            let end = Apart::new(device.servers(), lab.now);
+            let id = lab
+                .engine
+                .add(Box::new(end), everything(), None, 1500)
+                .unwrap();
+            lab.apart = Some((id, device));
+            lab.wait(Duration::from_secs(2));
+            assert_eq!(lab.state(id), State::Up);
+            lab.change(|gateway| {
+                gateway.told.clear();
+                gateway.loses = loses;
+            });
+            lab.carry(vec![Output::Order {
+                tunnel: id,
+                order: Order::Leave,
+            }]);
+            let began = lab.now;
+            loop {
+                let (_, device) = lab.apart.as_mut().unwrap();
+                let mut actions = Vec::new();
+                let done = device.leave(lab.now, &mut actions);
+                let output = lab.replies(actions);
+                lab.carry(output);
+                if done {
+                    break;
+                }
+                lab.now += Duration::from_millis(20);
+            }
+            // The call and the tunnel, also when they got lost the first time. PPP needs no second word.
+            lab.change(|gateway| assert_eq!(gateway.told, [0, 14, 4]));
+            let took = lab.now - began;
+            let most = if loses == 0 { 100 } else { 700 };
+            assert!(took <= Duration::from_millis(most), "{took:?}");
+        }
     }
 
     #[test]
@@ -807,12 +919,23 @@ mod l2tp {
                 tunnel: id,
                 order: Order::Leave,
             }]);
-            let (_, mut device) = lab.apart.take().unwrap();
-            let mut actions = Vec::new();
-            assert!(device.leave(lab.now, &mut actions));
-            let sent = |action: &&Action| matches!(action, Action::Send { .. });
-            assert_eq!(actions.iter().filter(sent).count(), 4);
-            assert!(device.leave(lab.now, &mut actions));
+            let mut deletes = 0;
+            for step in 1.. {
+                let (_, device) = lab.apart.as_mut().unwrap();
+                let mut actions = Vec::new();
+                let done = device.leave(lab.now, &mut actions);
+                let sent = |action: &&Action| matches!(action, Action::Send { .. });
+                deletes = actions.iter().filter(sent).count();
+                let output = lab.replies(actions);
+                lab.carry(output);
+                if done {
+                    break;
+                }
+                assert!(step < 5);
+                lab.now += Duration::from_millis(20);
+            }
+            assert_eq!(deletes, 4);
+            lab.apart = None;
             lab.engine.remove(id);
             // The next one comes when the server has let go.
             lab.change(Gateway::lets_go);
@@ -848,7 +971,8 @@ mod l2tp {
         assert!(!device.leave(lab.now, &mut actions));
         assert_eq!(actions, []);
         assert!(device.leave(lab.now + Duration::from_secs(1), &mut actions));
-        assert_eq!(actions.len(), 4);
+        // The call, the tunnel, and the keys twice.
+        assert_eq!(actions.len(), 6);
     }
 
     #[test]
@@ -857,8 +981,8 @@ mod l2tp {
         let id = lab.add(known(&SECRET, &PASSWORD), None);
         let mut output = Vec::new();
         lab.engine.close(id, lab.now, &mut output);
-        // PPP, the call and the tunnel. The keys go when the server confirmed these.
-        assert_eq!(output.len(), 3);
+        // The rest comes with `leave`, one after the other.
+        assert_eq!(output.len(), 1);
         assert_eq!(lab.state(id), State::Ended);
     }
 

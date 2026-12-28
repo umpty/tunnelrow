@@ -221,6 +221,38 @@ others() {
   { grep -aEv "^\$| > $server.4?500: " "$work/wire" || true; } | tee /dev/stderr | wc -l
 }
 
+# Another program on the same machine: strongSwan and xl2tpd as a client, as the VPN of a system would be.
+other() {
+  local at=$work/other
+  mkdir -p "$at/swanctl" "$at/strongswan.d" "$at/run/xl2tpd"
+  cat > "$at/swanctl/swanctl.conf" <<END
+connections { there { version = 1
+  proposals = $new
+  remote_addrs = $server
+  local { auth = psk
+    id = 192.168.1.2 }
+  remote { auth = psk
+    id = 10.9.9.2 }
+  children { there { mode = transport
+    esp_proposals = $newesp
+    local_ts = dynamic[udp/1701]
+    remote_ts = dynamic[udp/1701] } } } }
+secrets { ike-any { secret = "$SECRET" } }
+END
+  printf '[lac there]\nlns = %s\npppoptfile = %s\nautodial = yes\nlength bit = yes\n' "$server" "$at/options" > "$at/xl2tpd.conf"
+  printf '%s\n' "name eva" "password $PASSWORD" noauth nodefaultroute noccp mtu\ 1400 mru\ 1400 "ifname other0" \
+    lcp-echo-interval\ 3 lcp-echo-failure\ 3 > "$at/options"
+  cp -r /etc/strongswan.d/charon "$at/strongswan.d/"
+  # shellcheck disable=SC2016
+  AT=$at on home sh -c 'mount --bind "$AT/run" /run; mount --bind "$AT/swanctl" /etc/swanctl
+    mount --bind "$AT/strongswan.d" /etc/strongswan.d
+    /usr/lib/ipsec/charon & for i in 1 2 3 4 5 6 7 8 9; do sleep 0.5; swanctl --load-all && break; done
+    swanctl --initiate --child there; exec xl2tpd -D -c "$AT/xl2tpd.conf" -p /run/x.pid -C /run/x.control' > "$at.log" 2>&1 &
+  for _ in {1..40}; do [ "$(lives)" != 4 ] || break; sleep 0.5; done
+}
+# How many of four pings the other program gets back.
+lives() { on home ping -I other0 -c 4 -i 0.2 -W 1 10.255.255.0 2> /dev/null | awk '/received/ { print $4 }'; }
+
 if [ "$kind" = strongswan ]; then
   new=aes256-sha256-modp2048 newesp=aes256-sha256
   old=3des-sha1-modp1024 oldesp=3des-sha1
@@ -261,6 +293,10 @@ has "it is not called weak" "weak=false" "$got"
 has "pings of every size come back" yes "$(answered 20 <<< "$got")"
 has "only IPsec was on the wire" 0 "$(others)"
 has "no packet was in pieces" 0 "$(grep -c frag "$work/wire")"
+has "the server let go of the keys at once" none "$(on server ip xfrm state | grep -q ^src || echo none)"
+# RFC 1661 lets it wait for 3 seconds after it agreed to the end.
+for _ in {1..45}; do pgrep -r D,R,S pppd > /dev/null || break; sleep 0.1; done
+has "and of the place within 5 seconds" free "$(pgrep -r D,R,S pppd > /dev/null || echo free)"
 has "a name with a domain" "$up" "$(try 'OFFICE\eva' seconds=6)"
 
 if [ -n "$program" ]; then
@@ -382,6 +418,39 @@ if [ -n "$program" ]; then
   kill "$service"
   wait "$service" 2> /dev/null
   rm -rf /etc/netns/tl-home /run/tunnelrow /var/lib/tunnelrow
+  begin "$new" "$newesp" "$v2"
+fi
+
+if [ "$kind" = strongswan ]; then
+  echo "== another program with a connection to the same server"
+  other
+  has "it is connected" 4 "$(lives)"
+  try eva ping=10.255.255.0 seconds=12 > "$work/beside" &
+  sleep 6
+  has "it goes on while we are connected" 4 "$(lives)"
+  wait $!
+  has "so do we" yes "$(answered 20 < "$work/beside")"
+  has "it goes on after our goodbye" 4 "$(lives)"
+  if [ -n "$program" ]; then
+    run
+    tr add l2tp office --server "$server" --user eva --network 10.20.30.0/24
+    tr on --no-wait office
+    sleep 1
+    echo "$SECRET" | tr answer office --keep 2> /dev/null
+    echo "$PASSWORD" | tr answer office --keep 2> /dev/null
+    has "the service says that there is one" "another program on this machine uses IPsec too" "$(tr status)"
+    has "it is on" "  on  " "$(tr status)"
+    has "and the other goes on" 4 "$(lives)"
+    tr off office
+    sleep 2
+    has "also when that is off" 4 "$(lives)"
+    kill "$service"
+    wait "$service" 2> /dev/null
+    rm -rf /run/tunnelrow /var/lib/tunnelrow
+  fi
+  ip netns pids tl-home | xargs --no-run-if-empty kill -9 2> /dev/null
+  on home ip xfrm state flush
+  on home ip xfrm policy flush
   begin "$new" "$newesp" "$v2"
 fi
 

@@ -104,6 +104,8 @@ pub enum Warning {
     Weak,
     /// Its server did not prove that it knows the password.
     Unproven,
+    /// Another program on this machine speaks `IPsec` as well.
+    Beside,
 }
 
 /// One VPN or one chain.

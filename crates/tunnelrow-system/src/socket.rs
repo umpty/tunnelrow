@@ -9,6 +9,12 @@ use std::time::Duration;
 
 const BUFFER: usize = 4 << 20;
 
+/// Whether another program on this machine speaks `IPsec`, such as the VPN of the system. They all sit on this port.
+pub fn is_ipsec_taken() -> bool {
+    let bound = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 500));
+    bound.is_err_and(|error| error.kind() == io::ErrorKind::AddrInUse)
+}
+
 /// A socket that talks to one server over the network of this machine, whatever the routes say.
 pub fn outside(server: SocketAddr, interface: &str) -> io::Result<UdpSocket> {
     let six = server.is_ipv6();

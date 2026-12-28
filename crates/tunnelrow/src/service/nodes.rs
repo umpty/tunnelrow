@@ -146,12 +146,18 @@ impl Service {
             Ok(Speaker::Adapter(adapter)) => self.connect(name, &servers, outer, adapter),
             Ok(Speaker::Driver(driver)) => self.launch(name, driver.as_ref(), profile, servers),
             Ok(Speaker::Apart { secrets }) => {
+                let beside =
+                    matches!(profile.kind, super::Kind::L2tp(_)) && socket::is_ipsec_taken();
+                if let Some(node) = self.nodes.get_mut(name) {
+                    node.beside = beside;
+                }
                 let protocols = endpoints.iter().map(|(_, protocol)| *protocol);
                 let servers = node_servers.into_iter().zip(protocols);
                 let servers: Vec<(SocketAddr, Protocol)> = servers
                     .filter_map(|(server, protocol)| Some((server?, protocol)))
                     .collect();
                 let beginning = Beginning {
+                    alone: !beside,
                     known: self.store.known(name),
                     outer: self.engine.outer(outer, self.link.mtu),
                     local: servers
