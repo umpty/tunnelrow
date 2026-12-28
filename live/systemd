@@ -143,7 +143,10 @@ is "systemd starts it again after a crash" 10.9.0.7 "$(address db.corp.example)"
 network > "$work/after"
 is "the network is as before" "" "$(diff "$work/before" "$work/after")"
 "$program" on work
+# As by a broken disk.
+echo '[Unit' > /etc/systemd/system/tunnelrow.service
 "$program" service uninstall
+is "it does not start with the machine any more" "" "$(find /etc/systemd/system -name '*tunnelrow*')"
 network > "$work/after"
 is "also after it is removed" "" "$(diff "$work/before" "$work/after")"
 is "nothing of it runs" inactive "$(systemctl is-active tunnelrow || true)"
