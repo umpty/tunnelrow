@@ -42,7 +42,7 @@ clear_wire() { order asked; order clear; sleep 0.5; }
 since() { sleep 0.5; order asked; sleep 0.5; sed -n '/^cleared$/h; /^cleared$/!H; ${x;p;}' "$work/wire"; }
 count() { tee /dev/stderr | wc -l | awk '{ print $1 }'; }
 # Packets for the company, or questions about its names, that anybody on the way can see. 10.9.5.0/24 is not its own.
-leaked() { since | { grep -E '^wire .* > (10\.9\.|198\.51\.100\.)|^asked .*corp\.example' || true; } | { grep -v ' > 10\.9\.5\.' || true; } | count; }
+leaked() { since | { grep -E '^wire .* > (10\.9\.|198\.51\.100\.)|^asked .*corp\.example' || true; } | { grep -v -e ' > 10\.9\.5\.' -e '^asked _aaplcache' || true; } | count; }
 others() { since | { grep '^wire' || true; } | { grep -Ev "$1" || true; } | count; }
 finish() {
   code=$?

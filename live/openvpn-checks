@@ -397,6 +397,12 @@ stop
 routes() { for at in $(seq 1 "$1"); do printf -- '--push\0route 203.0.113.%s 255.255.255.255\0' "$((at * 2))"; done; }
 mapfile -d '' -t many < <(routes 60)
 serve 1200 good --local 192.0.2.3 "${many[@]}" --push "route 10.77.0.0 255.255.0.0" --push "dhcp-option DNS 10.10.0.1"
+for _ in {1..30}; do [ "$(asks office | jq .wants_in_all)" != 60 ] || break; sleep 1; done
+is "networks that it names next to one for everything are asked first" "50 60" "$(asks office | jq -r '"\(.wants | length) \(.wants_in_all)"')"
+is "until then the first one carries them" whole "$(tr --json which 203.0.113.120 | jq -r .way.through)"
+echo y | tr answer office > /dev/null 2>&1 || true
+sleep 1
+is "and after yes this one" office "$(tr --json which 203.0.113.120 | jq -r .way.through)"
 for _ in {1..30}; do [ "$(tr --json status | jq '.lines[] | select(.name == "office").networks_in_all')" -lt 60 ] || break; sleep 1; done
 stop
 serve 1200 good --local 192.0.2.3 --push "route 203.0.113.120 255.255.255.255" --push "route 10.77.0.0 255.255.0.0" \
