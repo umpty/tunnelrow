@@ -19,7 +19,7 @@ use tunnelrow_core::kind::{Answer, News, Protocol, Purpose, Question};
 use tunnelrow_core::profile::{OpenVpn, SecretText};
 use zeroize::Zeroizing;
 
-const PING: [u8; 16] = [
+pub(crate) const PING: [u8; 16] = [
     0x2a, 0x18, 0x7b, 0xf3, 0x64, 0x1e, 0xb4, 0xcb, 0x07, 0xed, 0x2d, 0x0a, 0x98, 0x1f, 0xc7, 0x48,
 ];
 /// Tells the server that this client leaves.

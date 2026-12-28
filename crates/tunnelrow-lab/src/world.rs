@@ -8,9 +8,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use tunnelrow_core::packet::{self, End, Kind, UDP};
+use tunnelrow_openvpn::lab as openvpn;
 
 pub const WHO: u16 = 7;
 pub const PORT: u16 = 51_820;
+pub const OPENVPN: u16 = 1194;
 const DNS: u16 = 53;
 const MOST: usize = 2048;
 
@@ -25,8 +27,22 @@ pub fn keys(seed: u8) -> (String, String) {
     )
 }
 
+enum Tunnel {
+    WireGuard(Box<Tunn>),
+    OpenVpn(Box<openvpn::Server>),
+}
+
+impl Tunnel {
+    fn port(&self) -> u16 {
+        match self {
+            Self::WireGuard(_) => PORT,
+            Self::OpenVpn(_) => OPENVPN,
+        }
+    }
+}
+
 struct Server {
-    tunnel: Tunn,
+    tunnel: Tunnel,
     /// Addresses of this server on the internet.
     addresses: Vec<IpAddr>,
     /// Addresses that it gave to the client.
@@ -84,12 +100,34 @@ impl World {
             Some(Arc::new(limiter)),
         );
         self.servers.push(Server {
-            tunnel,
+            tunnel: Tunnel::WireGuard(Box::new(tunnel)),
             addresses: addresses(setup.addresses),
             clients: addresses(setup.clients),
             peer: None,
             awake: true,
         });
+    }
+
+    /// Adds a server of `OpenVPN`. Gives the file for its client.
+    pub fn openvpn(&mut self, address: &str, client: &str, push: &str) -> String {
+        let papers = openvpn::Papers::new("server.example");
+        let server = openvpn::Server::new(&openvpn::Setup {
+            certificate: &papers.certificate,
+            key: &papers.key,
+            hidden: None,
+            push,
+        });
+        self.servers.push(Server {
+            tunnel: Tunnel::OpenVpn(Box::new(server)),
+            addresses: addresses(&[address]),
+            clients: addresses(&[client]),
+            peer: None,
+            awake: true,
+        });
+        format!(
+            "client\ndev tun\nremote {address} {OPENVPN} udp\nremote-cert-tls server\nup /usr/bin/false\n<ca>\n{}</ca>\n",
+            papers.authority
+        )
     }
 
     pub fn name(&mut self, name: &str, address: &str) {
@@ -164,7 +202,9 @@ impl World {
             return;
         }
         match packet::kind(&bytes, &parsed) {
-            Some(Kind::Ports(from, PORT)) if parsed.protocol == UDP => {
+            Some(Kind::Ports(from, to))
+                if parsed.protocol == UDP && to == self.servers[at].tunnel.port() =>
+            {
                 if let Some(data) = packet::datagram_data(&bytes, &parsed) {
                     let peer = SocketAddr::new(parsed.source, from);
                     self.leave_tunnel(at, (parsed.destination, peer), data.to_vec(), back);
@@ -186,17 +226,25 @@ impl World {
 
     fn enter_tunnel(&mut self, at: usize, bytes: &[u8], back: &mut Vec<Vec<u8>>) {
         let mut buffer = [0; MOST];
-        if let TunnResult::WriteToNetwork(data) =
-            self.servers[at].tunnel.encapsulate(bytes, &mut buffer)
-        {
-            let data = data.to_vec();
+        let data = match &mut self.servers[at].tunnel {
+            Tunnel::WireGuard(tunnel) => match tunnel.encapsulate(bytes, &mut buffer) {
+                TunnResult::WriteToNetwork(data) => Some(data.to_vec()),
+                _ => None,
+            },
+            Tunnel::OpenVpn(server) => server.send(bytes),
+        };
+        if let Some(data) = data {
             self.answer(at, &data, back);
         }
     }
 
     fn answer(&mut self, at: usize, data: &[u8], back: &mut Vec<Vec<u8>>) {
         if let Some((own, peer)) = self.servers[at].peer
-            && let Some(bytes) = packet::datagram(SocketAddr::new(own, PORT), peer, data)
+            && let Some(bytes) = packet::datagram(
+                SocketAddr::new(own, self.servers[at].tunnel.port()),
+                peer,
+                data,
+            )
         {
             self.travel(bytes, back);
         }
@@ -210,11 +258,23 @@ impl World {
         back: &mut Vec<Vec<u8>>,
     ) {
         let mut buffer = [0; MOST];
+        if let Tunnel::OpenVpn(server) = &mut self.servers[at].tunnel {
+            let answers = server.take(&data);
+            let packets = std::mem::take(&mut server.packets);
+            self.servers[at].peer = Some(peer);
+            for answer in answers {
+                self.answer(at, &answer, back);
+            }
+            for packet in packets {
+                self.leave_server(at, packet, back);
+            }
+            return;
+        }
         loop {
-            match self.servers[at]
-                .tunnel
-                .decapsulate(None, &data, &mut buffer)
-            {
+            let Tunnel::WireGuard(tunnel) = &mut self.servers[at].tunnel else {
+                return;
+            };
+            match tunnel.decapsulate(None, &data, &mut buffer) {
                 TunnResult::WriteToNetwork(answer) => {
                     let answer = answer.to_vec();
                     self.servers[at].peer = Some(peer);
@@ -222,26 +282,28 @@ impl World {
                     data.clear();
                 }
                 TunnResult::WriteToTunnelV4(inner, _) | TunnResult::WriteToTunnelV6(inner, _) => {
-                    let mut inner = inner.to_vec();
+                    let inner = inner.to_vec();
                     self.servers[at].peer = Some(peer);
-                    let Some(parsed) = packet::parse(&inner) else {
-                        return;
-                    };
-                    if !self.servers[at].clients.contains(&parsed.source) {
-                        return;
-                    }
-                    let own = self.servers[at].addresses.iter().copied();
-                    let Some(own) = own
-                        .into_iter()
-                        .find(|own| own.is_ipv6() == parsed.source.is_ipv6())
-                    else {
-                        return;
-                    };
-                    packet::readdress(&mut inner, &parsed, End::Source, own);
-                    return self.travel(inner, back);
+                    return self.leave_server(at, inner, back);
                 }
                 _ => return,
             }
+        }
+    }
+
+    /// A packet of a client comes out at a server and goes on with the address of that.
+    fn leave_server(&mut self, at: usize, mut inner: Vec<u8>, back: &mut Vec<Vec<u8>>) {
+        let Some(parsed) = packet::parse(&inner) else {
+            return;
+        };
+        if !self.servers[at].clients.contains(&parsed.source) {
+            return;
+        }
+        let own = self.servers[at].addresses.iter().copied();
+        let same = |own: &IpAddr| own.is_ipv6() == parsed.source.is_ipv6();
+        if let Some(own) = own.into_iter().find(same) {
+            packet::readdress(&mut inner, &parsed, End::Source, own);
+            self.travel(inner, back);
         }
     }
 

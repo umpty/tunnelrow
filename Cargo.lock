@@ -1698,6 +1698,7 @@ dependencies = [
  "libc",
  "smoltcp",
  "tunnelrow-core",
+ "tunnelrow-openvpn",
 ]
 
 [[package]]
