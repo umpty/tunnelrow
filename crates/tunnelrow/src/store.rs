@@ -45,6 +45,10 @@ pub(crate) enum StoreError {
         "{0}. Everything stays stopped until that is repaired, or until: tunnelrow off --all, which begins empty and keeps the old files"
     )]
     Closed(String),
+    #[error(
+        "{0} speaks TCP and cannot run through another VPN yet, so in the chain {1} it has to be the first"
+    )]
+    OnlyFirst(Name, Name),
     #[error("more than {MOST_IN_ALL} networks at once")]
     ManyNetworks,
     #[error("there is already something called {0}")]
@@ -164,8 +168,19 @@ impl Store {
         Ok(())
     }
 
-    /// Refuses what would take too long to put in place.
+    /// Refuses what cannot work, and what would take too long to put in place.
     fn fits(kept: &Kept) -> Result<(), StoreError> {
+        for chain in &kept.settings.chains {
+            let later = chain.hops.iter().skip(1);
+            let behind = |hop: &&Name| {
+                kept.profiles
+                    .iter()
+                    .any(|profile| profile.name == **hop && profile.kind.only_first())
+            };
+            if let Some(hop) = later.into_iter().find(behind) {
+                return Err(StoreError::OnlyFirst(hop.clone(), chain.name.clone()));
+            }
+        }
         let on: BTreeSet<Name> = kept
             .on
             .iter()
@@ -369,14 +384,16 @@ impl Store {
         }
         let mut keys = self.keys.clone();
         keys.insert(profile.name.clone(), secrets);
-        // The keys first: keys without a profile are harmless, a profile without keys is not.
-        self.save_keys(keys)?;
         kept.offers.remove(&profile.name);
         kept.ended.remove(&profile.name);
         match same {
             Some(at) => kept.profiles[at] = profile,
             None => kept.profiles.push(profile),
         }
+        // Before the keys, so that those of the old one stay when the new one is refused.
+        Self::fits(&kept)?;
+        // The keys first: keys without a profile are harmless, a profile without keys is not.
+        self.save_keys(keys)?;
         self.save(kept)
     }
 
@@ -628,6 +645,45 @@ mod tests {
         );
         let (profile, secrets) = vpn("b");
         store.add(profile, secrets, false).unwrap();
+    }
+
+    #[test]
+    fn a_vpn_over_tcp_is_refused_where_the_chain_is_made() {
+        let (_place, mut store) = with(&["a", "b"]);
+        let file = |protocol: &str| {
+            let text = format!(
+                "client\nremote 192.0.2.1 443 {protocol}\npeer-fingerprint {}\n",
+                "ab".repeat(32)
+            );
+            tunnelrow_openvpn::import::read(named("t"), None, text.as_bytes(), &|_| None).unwrap()
+        };
+        let tcp = file("tcp");
+        store.add(tcp.profile, tcp.secrets, false).unwrap();
+        let chain = |hops: [&str; 2]| Settings {
+            chains: vec![Chain {
+                name: named("c"),
+                hops: hops.map(named).to_vec(),
+            }],
+            ..Settings::default()
+        };
+        let refused = store.arrange(chain(["a", "t"])).unwrap_err();
+        assert!(refused.to_string().starts_with("t speaks TCP"), "{refused}");
+        store.arrange(chain(["t", "a"])).unwrap();
+        // Nor can one take the place of another in a chain that is there.
+        let udp = file("udp");
+        store.add(udp.profile, udp.secrets, true).unwrap();
+        store.arrange(chain(["a", "t"])).unwrap();
+        let mut tcp = file("tcp");
+        let Secrets::Texts(texts) = &mut tcp.secrets else {
+            panic!("texts")
+        };
+        texts.insert(Purpose::Password, SecretText::new("other".to_owned()));
+        assert!(matches!(
+            store.add(tcp.profile, tcp.secrets, true),
+            Err(StoreError::OnlyFirst(..))
+        ));
+        let kept = store.secrets(&named("t"));
+        assert!(matches!(kept, Some(Secrets::Texts(texts)) if texts.is_empty()));
     }
 
     #[test]

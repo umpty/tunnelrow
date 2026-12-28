@@ -360,6 +360,11 @@ impl Kind {
         }
     }
 
+    /// True when it cannot run through another VPN, so in a chain it can only be the first.
+    pub fn only_first(&self) -> bool {
+        matches!(self, Self::OpenVpn(openvpn) if openvpn.protocol == Protocol::Tcp)
+    }
+
     /// True when one server is enough, because each of them leads to the same VPN.
     pub fn has_alternatives(&self) -> bool {
         matches!(self, Self::OpenVpn(_))
