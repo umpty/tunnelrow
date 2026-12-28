@@ -196,8 +196,12 @@ fn key(text: &str, passphrase: Option<&str>) -> Result<PrivateKeyDer<'static>, B
     }
     let passphrase = passphrase.ok_or(BadCertificate::Passphrase)?;
     if text.contains("BEGIN ENCRYPTED PRIVATE KEY") {
-        let (_, document) =
-            pkcs8::SecretDocument::from_pem(text).map_err(|_| BadCertificate::Key)?;
+        // Tools write remarks around it, which the reader does not take.
+        let start = text
+            .find("-----BEGIN ENCRYPTED")
+            .ok_or(BadCertificate::Key)?;
+        let (_, document) = pkcs8::SecretDocument::from_pem(text[start..].trim_end())
+            .map_err(|_| BadCertificate::Key)?;
         let locked = pkcs8::EncryptedPrivateKeyInfoRef::try_from(document.as_bytes())
             .map_err(|_| BadCertificate::Locked)?;
         let open = locked.decrypt(passphrase).map_err(|error| match error {

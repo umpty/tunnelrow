@@ -22,13 +22,15 @@ pub struct Papers {
     pub authority: String,
     pub certificate: String,
     pub key: String,
+    /// A list of revoked certificates without this one, and one with it.
+    pub lists: [String; 2],
 }
 
 impl Papers {
     pub fn new(server: &str) -> Self {
         use rcgen::{
             BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose,
-            IsCa, KeyPair,
+            IsCa, KeyPair, KeyUsagePurpose, SerialNumber,
         };
         let named = |name: &str| {
             let mut params = CertificateParams::default();
@@ -36,14 +38,37 @@ impl Papers {
             params
         };
         let mut above = named("Nobody");
+        above.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         above.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         let key = || KeyPair::generate().expect("a key");
         let issuer = CertifiedIssuer::self_signed(above, key()).expect("an authority");
         let mut below = named(server);
+        let serial = SerialNumber::from(vec![1, 2, 3]);
+        below.serial_number = Some(serial.clone());
         below.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         let key = key();
         let certificate = below.signed_by(&key, &issuer).expect("a certificate");
+        let list = |revoked: Vec<rcgen::RevokedCertParams>| {
+            let list = rcgen::CertificateRevocationListParams {
+                this_update: rcgen::date_time_ymd(2020, 1, 1),
+                next_update: rcgen::date_time_ymd(2120, 1, 1),
+                crl_number: SerialNumber::from(vec![1]),
+                issuing_distribution_point: None,
+                revoked_certs: revoked,
+                key_identifier_method: rcgen::KeyIdMethod::Sha256,
+            };
+            list.signed_by(&issuer)
+                .and_then(|list| list.pem())
+                .expect("a list")
+        };
+        let revoked = rcgen::RevokedCertParams {
+            serial_number: serial,
+            revocation_time: rcgen::date_time_ymd(2021, 1, 1),
+            reason_code: None,
+            invalidity_date: None,
+        };
         Self {
+            lists: [list(Vec::new()), list(vec![revoked])],
             authority: issuer.pem(),
             certificate: certificate.pem(),
             key: key.serialize_pem(),

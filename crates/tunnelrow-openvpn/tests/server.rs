@@ -7,7 +7,8 @@ mod server {
     use std::net::{IpAddr, SocketAddr};
     use std::time::{Duration, Instant};
     use tunnelrow_core::adapter::{Action, Adapter, State};
-    use tunnelrow_core::kind::{Answer, News, Question};
+    use tunnelrow_core::apart::{About, Apart, Order, Reply};
+    use tunnelrow_core::kind::{Answer, News, Purpose, Question};
     use tunnelrow_core::packet;
     use tunnelrow_core::profile::{Hidden, Kind, Offer, SecretText, Secrets};
     use tunnelrow_openvpn::import::read;
@@ -34,6 +35,9 @@ mod server {
         fn new(push: &str, more: &str) -> Self {
             let (papers, key) = (Papers::new("server"), shared());
             let ca = &papers.authority;
+            let more = more
+                .replace("NOT-REVOKED", &papers.lists[0])
+                .replace("REVOKED", &papers.lists[1]);
             let file = format!(
                 "client\nremote {}\n<ca>\n{ca}\n</ca>\n<tls-crypt>\n{key}\n</tls-crypt>\n{more}",
                 PLACE.replace(':', " ")
@@ -124,7 +128,7 @@ mod server {
                     Action::Tell(news) => Some(news),
                     _ => None,
                 }));
-            // The first datagram got lost.
+            // Datagrams of that moment got lost.
             self.pass(2);
         }
     }
@@ -276,6 +280,183 @@ mod server {
             "verify-x509-name serv name-prefix\nremote-cert-tls server",
         )
         .settle();
+    }
+
+    fn block(name: &str, content: &str) -> String {
+        format!("<{name}>\n{content}\n</{name}>\n")
+    }
+
+    #[test]
+    fn a_revoked_server_is_not_taken() {
+        let mut lab = Lab::new(PUSH, &block("crl-verify", "NOT-REVOKED"));
+        lab.settle();
+        assert_eq!(lab.state(), State::Up, "{:?}", lab.told);
+        let mut lab = Lab::new(PUSH, &block("crl-verify", "REVOKED"));
+        lab.settle();
+        let reason = "the certificate of the server was revoked".to_owned();
+        assert_eq!(lab.told.last(), Some(&News::Ended { reason }));
+    }
+
+    #[test]
+    fn a_locked_key_is_opened_in_each_of_its_forms() {
+        let keys = [
+            include_str!("locked-aes128.pem"),
+            include_str!("locked-aes192.pem"),
+            include_str!("locked-aes256.pem"),
+            include_str!("locked-des3.pem"),
+            include_str!("locked-new.pem"),
+        ];
+        for key in keys {
+            let more = block("cert", include_str!("client.pem")) + &block("key", key);
+            let mut lab = Lab::new(PUSH, &more);
+            lab.settle();
+            assert!(matches!(
+                lab.told.last(),
+                Some(News::Ask(Question::Text {
+                    purpose: Purpose::Passphrase,
+                    ..
+                }))
+            ));
+            lab.answer("wrong");
+            assert!(
+                lab.told.contains(&News::Refused(Purpose::Passphrase)),
+                "{:?} {key}",
+                lab.told
+            );
+            assert_eq!(lab.state(), State::Asks);
+            assert_eq!(lab.server.said, Vec::<String>::new());
+            lab.answer("open");
+            assert_eq!(lab.state(), State::Up, "{:?}", lab.told);
+        }
+    }
+
+    #[test]
+    fn options_come_in_parts_and_a_token_takes_the_place_of_the_password() {
+        let first = "PUSH_REPLY,route 10.20.0.0 255.255.0.0,auth-token shorter,push-continuation 2";
+        let mut lab = Lab::new(
+            first,
+            "auth-user-pass\n<auth-user-pass>\neva\nsecret\n</auth-user-pass>",
+        );
+        lab.settle();
+        assert_eq!(lab.state(), State::Connecting);
+        let datagrams = lab.server.say("PUSH_REPLY,ifconfig 10.8.0.2 255.255.255.0,peer-id 0,cipher AES-256-GCM,push-continuation 1");
+        lab.hear(datagrams);
+        assert_eq!(lab.state(), State::Up);
+        assert_eq!(offer(&lab.told).unwrap().networks.len(), 2);
+        let datagrams = lab.server.say("RESTART,later");
+        lab.hear(datagrams);
+        assert_eq!(lab.state(), State::Lost);
+        lab.pass(5);
+        assert_eq!(lab.server.said[2], "shorter");
+        // The token ran out. The password was right before, so it is sent again once.
+        let datagrams = lab.server.say("AUTH_FAILED,SESSION:Token expired");
+        lab.hear(datagrams);
+        lab.pass(5);
+        assert_eq!(lab.server.said[2], "secret");
+    }
+
+    #[test]
+    fn a_server_asks_while_it_waits() {
+        let mut lab = Lab::new(
+            "INFO_PRE,CR_TEXT:R,E:Which floor?",
+            "auth-user-pass\n<auth-user-pass>\neva\nx\n</auth-user-pass>",
+        );
+        lab.settle();
+        let text = "Which floor?".to_owned();
+        assert_eq!(lab.told.last(), Some(&News::Ask(Question::Code { text })));
+        lab.answer("third");
+        lab.pass(3);
+        assert!(
+            lab.server.said.contains(&"CR_RESPONSE,dGhpcmQ=".to_owned()),
+            "{:?}",
+            lab.server.said
+        );
+        let datagrams = lab.server.say("AUTH_PENDING,timeout 120");
+        lab.hear(datagrams);
+        // Longer than it waits for a server that says nothing about that.
+        lab.pass(100);
+        assert_eq!(
+            lab.told
+                .iter()
+                .filter(|news| matches!(news, News::Connecting))
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn it_says_goodbye_and_begins_anew_on_another_network() {
+        let mut lab = Lab::new(PUSH, "");
+        lab.settle();
+        lab.session.renew();
+        lab.settle();
+        assert_eq!(lab.state(), State::Up);
+        let mut actions = Vec::new();
+        lab.session.broken(lab.now, &mut actions);
+        assert_eq!(lab.state(), State::Lost);
+        lab.pass(3);
+        assert_eq!(lab.state(), State::Up);
+        actions.clear();
+        lab.session.close(lab.now, &mut actions);
+        assert!(matches!(actions[..], [Action::Send { .. }]));
+        assert_eq!(lab.state(), State::Ended);
+    }
+
+    #[test]
+    fn it_works_in_another_process_as_well() {
+        let mut lab = Lab::new(PUSH, "");
+        let about = About::of(&lab.session, lab.now);
+        assert_eq!(about.state, State::Connecting);
+        let mut apart = Apart::new(vec![PLACE.parse().unwrap()], lab.now);
+        apart.learn(about, lab.now);
+        lab.settle();
+        let now = About::of(&lab.session, lab.now);
+        assert!(now.is_news(&about) && !now.is_news(&now));
+        apart.learn(now, lab.now);
+        assert_eq!(
+            (apart.health(lab.now).state, apart.overhead(), apart.step()),
+            (State::Up, 41, 1)
+        );
+        assert!(
+            apart.allows(PLACE.parse().unwrap()) && !apart.allows("192.0.2.9:53".parse().unwrap())
+        );
+        // Every order that the service gives does the same as it would here.
+        let sent = packet::datagram(
+            "10.8.0.2:1".parse().unwrap(),
+            "10.20.0.1:2".parse().unwrap(),
+            b"hello",
+        )
+        .unwrap();
+        let mut orders = Vec::new();
+        apart.outbound(&sent, "10.20.0.1".parse().unwrap(), lab.now, &mut orders);
+        let Some(Action::Order(order)) = orders.pop() else {
+            panic!("an order")
+        };
+        let mut actions = Vec::new();
+        assert!(order.act(&mut lab.session, lab.now, &mut actions));
+        let Some(Reply::Send { data, .. }) = actions.pop().and_then(Reply::from_action) else {
+            panic!("a datagram")
+        };
+        lab.server.take(&data);
+        assert_eq!(lab.server.packets.pop().unwrap(), sent);
+        let data = lab.server.send(&sent).unwrap();
+        apart.inbound(&data, PLACE.parse().unwrap(), lab.now, &mut orders);
+        let Some(Action::Order(order)) = orders.pop() else {
+            panic!("an order")
+        };
+        order.act(&mut lab.session, lab.now, &mut actions);
+        assert_eq!(
+            actions.pop().and_then(Reply::from_action),
+            Some(Reply::Receive(sent))
+        );
+        for order in [
+            Order::Renew,
+            Order::Broken,
+            Order::Answer(Answer::Cancel {}),
+        ] {
+            assert!(order.act(&mut lab.session, lab.now, &mut actions));
+        }
+        assert!(!Order::Close.act(&mut lab.session, lab.now, &mut actions));
     }
 
     #[test]
