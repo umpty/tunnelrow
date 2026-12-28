@@ -248,11 +248,12 @@ fn rules(arrangement: &Arrangement, six: bool) -> BTreeSet<Vec<String>> {
             server.address.port().to_string(),
         );
         let to = ["pref", SERVERS, "to", &ip, "ipproto"];
+        // By number, because a small system has no list of the names.
         let protocol = match server.protocol {
-            Protocol::Udp => "udp",
-            Protocol::Tcp => "tcp",
+            Protocol::Udp => "17",
+            Protocol::Tcp => "6",
             Protocol::Esp => {
-                add(family, &[&to[..], &["esp", "lookup", "main"]].concat());
+                add(family, &[&to[..], &["50", "lookup", "main"]].concat());
                 continue;
             }
         };
@@ -701,11 +702,11 @@ fn is_our_rule(rule: &str) -> bool {
         return false;
     };
     let words: Vec<&str> = way.split(' ').collect();
-    let protocol = |name: &str| ["udp", "tcp"].contains(&name);
+    let protocol = |name: &str| ["udp", "tcp", "ipproto-17", "ipproto-6"].contains(&name);
     let end = |name: &str| ["sport", "dport"].contains(&name);
     match words[..] {
         ["fwmark", mark] => mark == format!("{MARK:#x}"),
-        ["to", _, "ipproto", name] => name == "esp",
+        ["to", _, "ipproto", name] => ["esp", "ipproto-50"].contains(&name),
         ["to", _, "ipproto", name, port, _] => protocol(name) && end(port),
         _ => false,
     }
@@ -910,6 +911,19 @@ mod tests {
             (
                 "5280:\tfrom all to 203.0.113.1 ipproto udp dport 51820 lookup main",
                 true,
+            ),
+            // As a system without a list of names shows them.
+            (
+                "5280:\tfrom all to 203.0.113.1 ipproto ipproto-17 dport 51820 lookup main",
+                true,
+            ),
+            (
+                "5280:\tfrom all to 203.0.113.1 ipproto ipproto-50 lookup main",
+                true,
+            ),
+            (
+                "5280:\tfrom all to 203.0.113.1 ipproto icmp lookup main",
+                false,
             ),
             ("5280:\tfrom all to 203.0.113.1 lookup main", false),
             ("100:\tfrom all lookup 5290", false),

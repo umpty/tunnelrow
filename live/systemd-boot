@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Starts a machine again with a VPN on, and watches what leaves between the start of its network and the guard.
+# Only for a container of its own that runs systemd: live/systemd-boot before <tunnelrow>, a restart, then: after
+set -euo pipefail
+
+failed=0
+units=/etc/systemd/system
+wire=/var/lib/tunnelrow-wire
+is() {
+  if [ "$2" = "$3" ]; then
+    echo "ok    $1"
+  else
+    echo "WRONG $1: expected \"$2\", got \"$3\""
+    [ -z "${GITHUB_ACTIONS:-}" ] || echo "::error title=$1::expected ${2//$'\n'/, }, got ${3//$'\n'/, }"
+    failed=1
+  fi
+}
+moment() { systemctl show --property "$2" --value "$1"; }
+wait_for_card() { for _ in {1..100}; do ! grep -q 198.51 <<< "$(ip -4 address show dev wan0 2> /dev/null)" || return 0; sleep 0.1; done; }
+
+case $1 in
+  before)
+    # A card that only systemd-networkd makes, with a way to the internet over it.
+    mkdir -p /etc/systemd/network
+    printf '[NetDev]\nName=wan0\nKind=dummy\n' > /etc/systemd/network/10-wan0.netdev
+    printf '[Match]\nName=wan0\n[Network]\nAddress=198.51.100.2/24\n[Route]\nDestination=203.0.113.0/24\nGateway=198.51.100.1\nGatewayOnLink=yes\n' > /etc/systemd/network/10-wan0.network
+    # Something that sends from as early as it can, and somebody who watches the card.
+    cat > /usr/local/bin/sends << 'END'
+#!/usr/bin/python3
+import socket, time
+while True:
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setsockopt(socket.SOL_SOCKET, 25, b"wan0")
+        s.sendto(b"x", ("203.0.113.9", 9))
+        s.close()
+    except OSError:
+        pass
+    time.sleep(0.001)
+END
+    printf '#!/bin/sh\n# It gives up when the card is not there, or not up yet.\nwhile :; do tcpdump --immediate-mode -lnq -i wan0 udp port 9; sleep 0.002; done\n' > /usr/local/bin/watches
+    chmod 755 /usr/local/bin/sends /usr/local/bin/watches
+    for part in sends watches; do
+      printf '[Unit]\nDefaultDependencies=no\n[Service]\nExecStart=/usr/local/bin/%s\nStandardOutput=append:%s-%s\nStandardError=inherit\n[Install]\nWantedBy=sysinit.target\n' "$part" "$wire" "$part" > "$units/$part.service"
+    done
+    systemctl daemon-reload
+    systemctl enable --quiet systemd-networkd sends watches
+    systemctl restart systemd-networkd
+    systemctl start sends watches
+    wait_for_card
+    sleep 1
+    is "the watcher sees what leaves" yes "$([ "$(grep -c '203.0.113.9' "$wire-watches")" -gt 10 ] && echo yes)"
+    "$2" service install --owner 0
+    # The server does not answer, so that everything which leaves is a leak.
+    key=$(head -c 32 /dev/urandom | base64)
+    printf '[Interface]\nPrivateKey = %s\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = %s\nEndpoint = 192.0.2.1:51820\nAllowedIPs = 0.0.0.0/0, ::/0\n' "$key" "$(head -c 32 /dev/urandom | base64)" > /root/gone.conf
+    "$2" import /root/gone.conf
+    "$2" on gone --no-wait
+    sleep 1
+    rm -f "$wire"-*
+    systemctl restart watches
+    sleep 1
+    is "nothing leaves with the VPN on" 0 "$(grep -c '203.0.113.9' "$wire-watches" || true)"
+    rm -f "$wire"-*
+    ;;
+  after)
+    for _ in {1..100}; do [ "$(systemctl is-active tunnelrow)" != active ] || break; sleep 0.1; done
+    wait_for_card
+    sleep 1
+    is "the network is there" yes "$(grep -q 198.51 <<< "$(ip -4 address show dev wan0)" && echo yes)"
+    is "the program that sends is at work" active "$(systemctl is-active sends)"
+    is "and the watcher watches" yes "$(grep -q 'listening on wan0' "$wire-watches" && echo yes)"
+    is "the guard came first" yes "$([ "$(moment tunnelrow ActiveEnterTimestampMonotonic)" -lt "$(moment systemd-networkd ExecMainStartTimestampMonotonic)" ] && echo yes)"
+    is "nothing left before it" 0 "$(grep -c '203.0.113.9' "$wire-watches" || true)"
+    tunnelrow=/usr/local/libexec/tunnelrow
+    "$tunnelrow" off --all
+    sleep 1
+    is "nothing of it is left" 0 "$(ip rule | grep -c -e 5290 -e 5280 || true)"
+    is "it would have been seen" yes "$([ "$(grep -c '203.0.113.9' "$wire-watches")" -gt 10 ] && echo yes)"
+    ;;
+esac
+exit "$failed"
