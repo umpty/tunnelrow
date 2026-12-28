@@ -11,6 +11,9 @@ use tunnelrow_core::plan::{Entry, Way};
 /// The mark on our own packets on Linux.
 pub const MARK: u32 = 0x7472;
 pub const TABLE: &str = "tunnelrow";
+/// The group of the service on macOS, which has no marks. Other programs of root are not in it, so the ways out that
+/// are made for the service are not theirs.
+pub const GROUP: u32 = 5290;
 
 fn stops(entry: &Entry) -> bool {
     entry.guarded && entry.way != Way::Direct
@@ -51,9 +54,9 @@ pub fn pf(arrangement: &Arrangement, interface: &str, link: &Link) -> String {
         let family = if address.is_ipv6() { "inet6" } else { "inet" };
         // A program that speaks a protocol for us runs as this user, and nobody else may use the hole.
         let user = if arrangement.adopted.contains(server) {
-            "nobody"
+            "nobody".to_owned()
         } else {
-            "root"
+            format!("root group {GROUP}")
         };
         let protocol = match server.protocol {
             Protocol::Udp => "udp",
@@ -214,7 +217,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{rule} is not in\n{text}"))
         };
         assert!(
-            at("to 203.0.113.1 port 51820 user root")
+            at("to 203.0.113.1 port 51820 user root group 5290")
                 < at("block return out quick inet from any to 0.0.0.0/0")
         );
         assert!(
@@ -244,7 +247,7 @@ mod tests {
         };
         let text = pf(&arrangement, "utun9", &Link::default());
         for line in [
-            "proto tcp from any to 203.0.113.1 port 443 user root no state",
+            "proto tcp from any to 203.0.113.1 port 443 user root group 5290 no state",
             "proto tcp from any to 203.0.113.2 port 443 user nobody no state",
             "proto esp from any to 203.0.113.3 no state",
         ] {

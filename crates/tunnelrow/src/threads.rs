@@ -1,6 +1,6 @@
 //! What waits: for packets, for requests, for changes of the network. Each has a thread and tells the one loop.
 
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -113,16 +113,26 @@ pub(crate) fn random() -> u16 {
     u16::from_ne_bytes(bytes)
 }
 
-/// Makes sure that no second service runs. The lock goes with the process.
-pub(crate) fn only_one(path: &Path) -> anyhow::Result<File> {
+#[derive(Debug, thiserror::Error)]
+#[error("the service of tunnelrow runs already")]
+pub(crate) struct Runs;
+
+/// Makes sure that no second service runs. The lock goes with the process. `None` when no lock can be made, which must
+/// not keep anybody from having a guard or from taking it away.
+pub(crate) fn only_one(path: &Path) -> Result<Option<File>, Runs> {
     let file = File::options()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(path)?;
-    file.try_lock()
-        .map_err(|_| anyhow::anyhow!("the service of tunnelrow runs already"))?;
-    Ok(file)
+        .open(path);
+    match file.map(|file| file.try_lock().map(|()| file)) {
+        Ok(Err(TryLockError::WouldBlock)) => Err(Runs),
+        Ok(Ok(file)) => Ok(Some(file)),
+        Ok(Err(TryLockError::Error(error))) | Err(error) => {
+            log(&format!("{}: {error}", path.display()));
+            Ok(None)
+        }
+    }
 }
 
 pub(crate) fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> io::Result<()> {

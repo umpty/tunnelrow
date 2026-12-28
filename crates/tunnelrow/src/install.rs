@@ -1,11 +1,12 @@
 //! Putting the service in place and taking it away.
 
 use crate::store::Store;
+use crate::threads::only_one;
 use anyhow::{Context, bail, ensure};
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tunnelrow_client::places;
 use tunnelrow_system::command::run;
@@ -38,7 +39,7 @@ fn description(owner: u32) -> String {
 #[cfg(not(target_os = "macos"))]
 fn description(owner: u32) -> String {
     format!(
-        "[Unit]\nDescription=tunnelrow\nDefaultDependencies=no\nRequiresMountsFor=/var/lib/tunnelrow /usr/local/libexec\nAfter=systemd-modules-load.service systemd-sysctl.service\nWants=network-pre.target\nBefore=network-pre.target shutdown.target\nConflicts=shutdown.target\nStartLimitIntervalSec=0\n\n[Service]\nType=notify\nNotifyAccess=main\nTimeoutStartSec=30\nTimeoutStopSec=10\nExecStart={} service run --owner {owner}\nRestart=always\nRestartSec=1\nCapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_KILL\nNoNewPrivileges=yes\nProtectSystem=no\nProtectHome=yes\nRestrictSUIDSGID=yes\nMemoryDenyWriteExecute=yes\nLockPersonality=yes\nUMask=0077\n\n[Install]\nWantedBy=multi-user.target\n",
+        "[Unit]\nDescription=tunnelrow\nDefaultDependencies=no\nRequiresMountsFor=/var/lib/tunnelrow /usr/local/libexec\nAfter=systemd-modules-load.service systemd-sysctl.service systemd-remount-fs.service systemd-tmpfiles-setup-dev.service nftables.service\nWants=network-pre.target\nBefore=network-pre.target shutdown.target\nConflicts=shutdown.target\nStartLimitIntervalSec=0\n\n[Service]\nType=notify\nNotifyAccess=main\nTimeoutStartSec=30\nTimeoutStopSec=10\nExecStart={} service run --owner {owner}\nRestart=always\nRestartSec=1\nCapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_KILL\nNoNewPrivileges=yes\nProtectSystem=no\nProtectHome=yes\nRestrictSUIDSGID=yes\nMemoryDenyWriteExecute=yes\nLockPersonality=yes\nUMask=0077\n\n[Install]\nWantedBy=multi-user.target\n",
         places::PROGRAM
     )
 }
@@ -50,8 +51,9 @@ fn start() -> anyhow::Result<()> {
         .context("the service could not be started")
 }
 
+/// It comes back with the machine, unless it is taken away `for_good`.
 #[cfg(target_os = "macos")]
-fn stop() -> anyhow::Result<()> {
+fn stop(_for_good: bool) -> anyhow::Result<()> {
     if run("launchctl", &["print", LABEL], None).is_err() {
         return Ok(());
     }
@@ -74,10 +76,20 @@ fn start() -> anyhow::Result<()> {
         .context("the service could not be started")
 }
 
+/// It comes back with the machine, unless it is taken away `for_good`.
 #[cfg(not(target_os = "macos"))]
-fn stop() -> anyhow::Result<()> {
-    if Path::new(places::SERVICE).exists() && Path::new("/run/systemd/system").exists() {
-        run("systemctl", &["disable", "--now", UNIT], None)?;
+fn stop(for_good: bool) -> anyhow::Result<()> {
+    if !Path::new("/run/systemd/system").exists() {
+        return Ok(());
+    }
+    // Also one whose description is gone: systemd still knows it. It fails when it knows nothing.
+    let stopped = run("systemctl", &["stop", UNIT], None);
+    if for_good && Path::new(places::SERVICE).exists() {
+        run("systemctl", &["disable", UNIT], None)?;
+    }
+    if run("systemctl", &["is-active", "--quiet", UNIT], None).is_ok() {
+        stopped?;
+        bail!("the service did not stop");
     }
     Ok(())
 }
@@ -104,14 +116,15 @@ pub(crate) fn owner(given: Option<u32>) -> anyhow::Result<u32> {
     user.context("it is not clear who may use the service. Say so with --owner <user id>")
 }
 
-fn copy_program() -> anyhow::Result<()> {
+/// Puts a copy of this program next to the installed one and looks whether it runs. `None` when this is that one.
+fn copy_program() -> anyhow::Result<Option<PathBuf>> {
     let from = std::env::current_exe()?;
     if from == Path::new(places::PROGRAM) {
-        return Ok(());
+        return Ok(None);
     }
     let bytes = fs::read(&from)?;
-    let program = Path::new(places::PROGRAM);
-    if let Some(directory) = program.parent() {
+    let next = beside(places::PROGRAM, "next");
+    if let Some(directory) = next.parent() {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o755)
@@ -123,12 +136,42 @@ fn copy_program() -> anyhow::Result<()> {
             directory.display()
         );
     }
-    write_whole(program, &bytes)?;
-    fs::set_permissions(program, fs::Permissions::from_mode(0o755))?;
-    Ok(())
+    let made = write_whole(&next, &bytes)
+        .and_then(|()| fs::set_permissions(&next, fs::Permissions::from_mode(0o755)))
+        .with_context(|| next.display().to_string())
+        .and_then(|()| {
+            let said = std::process::Command::new(&next)
+                .arg("--version")
+                .output()?;
+            ensure!(
+                said.status.success(),
+                "the copy of the program does not run"
+            );
+            Ok(())
+        });
+    if made.is_err() {
+        remove(&next)?;
+    }
+    made.map(|()| Some(next))
 }
 
-/// Copies this program to a place that only root can write, and lets the system run it.
+fn beside(path: &str, word: &str) -> PathBuf {
+    PathBuf::from(format!("{path}.{word}"))
+}
+
+/// Starts what is in place, and waits until it answers.
+fn begin() -> anyhow::Result<()> {
+    // One that was killed leaves its socket behind.
+    remove(&places::socket())?;
+    start()?;
+    wait(
+        "the service was started and does not answer. Its log says why",
+        || tunnelrow_client::service::status().is_ok(),
+    )
+}
+
+/// Copies this program to a place that only root can write, and lets the system run it. Everything that needs room on
+/// the disk is done while the service of before still runs, and when the new one does not start that one comes back.
 pub(crate) fn install(owner: u32) -> anyhow::Result<()> {
     root()?;
     let missing = System::missing();
@@ -137,17 +180,64 @@ pub(crate) fn install(owner: u32) -> anyhow::Result<()> {
         "these tools of the system are not there: {}",
         missing.join(", ")
     );
-    stop()?;
-    copy_program()?;
-    write_whole(Path::new(places::SERVICE), description(owner).as_bytes())?;
-    fs::set_permissions(places::SERVICE, fs::Permissions::from_mode(0o644))?;
-    // One that was killed leaves its socket behind.
-    remove(&places::socket())?;
-    start()?;
-    wait(
-        "the service was started and does not answer. Its log says why",
-        || tunnelrow_client::service::status().is_ok(),
-    )
+    let next = copy_program()?;
+    let files = [
+        (next, Path::new(places::PROGRAM)),
+        (
+            Some(beside(places::SERVICE, "next")),
+            Path::new(places::SERVICE),
+        ),
+    ];
+    let result = put(owner, &files);
+    for (next, path) in &files {
+        remove(&beside(&path.display().to_string(), "before"))?;
+        if let Some(next) = next {
+            remove(next)?;
+        }
+    }
+    result
+}
+
+fn put(owner: u32, files: &[(Option<PathBuf>, &Path)]) -> anyhow::Result<()> {
+    let description_at = beside(places::SERVICE, "next");
+    write_whole(&description_at, description(owner).as_bytes())
+        .and_then(|()| fs::set_permissions(&description_at, fs::Permissions::from_mode(0o644)))
+        .with_context(|| description_at.display().to_string())?;
+    let before = |path: &Path| beside(&path.display().to_string(), "before");
+    for (_, path) in files {
+        remove(&before(path))?;
+        match fs::hard_link(path, before(path)) {
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                return Err(error).with_context(|| path.display().to_string());
+            }
+            _ => {}
+        }
+    }
+    let was_there = files.iter().all(|(_, path)| before(path).exists());
+    let started = stop(false).and_then(|()| {
+        for (next, path) in files {
+            if let Some(next) = next {
+                fs::rename(next, path)?;
+            }
+        }
+        begin()
+    });
+    let Err(problem) = started else { return Ok(()) };
+    if !was_there {
+        return Err(problem);
+    }
+    let again = stop(false).and_then(|()| {
+        for (_, path) in files {
+            fs::rename(before(path), path)?;
+        }
+        begin()
+    });
+    match again {
+        Ok(()) => Err(problem.context("the version of before runs again")),
+        Err(_) => Err(problem.context(
+            "the version of before does not start either. If this machine has no internet: sudo tunnelrow service repair",
+        )),
+    }
 }
 
 fn remove(path: &Path) -> anyhow::Result<()> {
@@ -159,57 +249,79 @@ fn remove(path: &Path) -> anyhow::Result<()> {
     }
 }
 
-/// Stops the service and removes it. `forget` also removes the VPNs and their keys.
+/// Puts the network as it was. It looks at the system itself, so it also works when every file is lost, and fails when
+/// anything is left.
+fn give_back() -> anyhow::Result<()> {
+    let lock = places::state().join("lock");
+    // Making a lock needs a place for it. Without one nothing can hold it.
+    let _lock = if lock.exists() {
+        // One that was stopped a moment ago can still be on its way out.
+        wait("the service of tunnelrow still runs. End it first", || {
+            only_one(&lock).is_ok()
+        })?;
+        only_one(&lock)?
+    } else {
+        None
+    };
+    platform::recover(Journal::open(places::journal()), false)?;
+    remove(&places::held())?;
+    remove(&places::socket())
+}
+
+/// Stops the service and removes it. `forget` also removes the VPNs and their keys. The program goes last: it is what
+/// can repair the rest.
 pub(crate) fn uninstall(forget: bool) -> anyhow::Result<()> {
     root()?;
-    stop()?;
-    repair()?;
-    for path in [places::SERVICE, places::PROGRAM] {
-        remove(Path::new(path))?;
-    }
-    remove(&places::socket())?;
+    stop(true)?;
+    give_back().context("nothing was removed, because the network is not as it was")?;
     if forget {
-        match fs::remove_dir_all(places::state()) {
-            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
+        let state = places::state();
+        let result = if state.is_dir() {
+            fs::remove_dir_all(&state)
+        } else {
+            fs::remove_file(&state)
+        };
+        match result {
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                return Err(error).with_context(|| state.display().to_string());
+            }
             _ => {}
         }
+    }
+    let [_, journal] = places::journal();
+    remove(&journal)?;
+    // Empty by now, and gone with the next start of the machine anyway.
+    let _ = fs::remove_dir(places::run());
+    for path in [places::SERVICE, places::PROGRAM] {
+        remove(Path::new(path))?;
     }
     Ok(())
 }
 
-/// Takes back everything that was changed in the network, for when the service cannot do so itself.
+/// Takes back everything that was changed in the network, for when the service cannot do so itself. It stays stopped
+/// until the machine starts again, because it would hold the traffic at once.
 pub(crate) fn repair() -> anyhow::Result<()> {
     root()?;
-    let state = places::state();
-    if !state.exists() {
-        if !platform::has_guard() {
-            return remove(&places::held());
-        }
-        fs::DirBuilder::new().mode(0o700).create(&state)?;
+    if tunnelrow_client::service::status().is_ok() {
+        bail!("the service runs and takes care of the network itself. Use: tunnelrow off --all");
     }
-    let _lock = crate::threads::only_one(&state.join("lock"))
-        .context("it takes care of the network itself. Use: tunnelrow off --all")?;
-    platform::recover(Journal::open(state.join("changes.json"))?, false)?;
-    remove(&places::held())
+    let stopped = stop(false);
+    give_back()?;
+    stopped
 }
 
 /// The way out for somebody whose traffic is held by a service that does not answer: it stops, every VPN is switched
 /// off, and the network is as it was.
 pub(crate) fn open() -> anyhow::Result<()> {
     root()?;
-    stop()?;
-    // A service that hangs is ended by the system, which takes a moment.
-    let lock = places::state().join("lock");
-    if lock.exists() {
-        wait("the service does not stop", || {
-            crate::threads::only_one(&lock).is_ok()
-        })?;
-    }
+    let stopped = stop(false);
+    give_back()?;
+    stopped?;
     if let Ok(mut store) = Store::open(places::state()) {
         // Otherwise the next service would hold the traffic again at once.
         store
             .switch(Vec::new())
             .map_err(|error| anyhow::anyhow!("{error}"))?;
     }
-    repair()
+    Ok(())
 }

@@ -92,7 +92,7 @@ A VPN can be in several chains when it has the same VPN before it in each of the
 
 What belongs in a VPN that is on does not leave in another way. That holds when its server disappears, when the service crashes, stops or is updated, for IPv6 and for the DNS. The traffic waits until the VPN is back, or until you switch it off. Your own local network stays reachable. On Linux and macOS a test captures the packets on the wire for each of these.
 
-The system starts the service again after a crash. When it cannot read its own files it does not know what may leave: everything stays stopped, and `tunnelrow status` says why.
+The system starts the service again after a crash. When it cannot read its own files, or they are gone, it does not know what may leave: everything stays stopped, and `tunnelrow status` says why.
 
 Only `off`, `service open`, `service repair` and `service uninstall` take the protection away. The service looks every few seconds whether another program did, puts it back and says so. It cannot do that while it does not run itself.
 
@@ -112,7 +112,9 @@ If the service does not come back, what belongs in a VPN stays stopped. The wind
 sudo tunnelrow service open
 ```
 
-That stops the service and switches every VPN off. `service repair` only puts the network as it was and leaves the rest.
+That stops the service and switches every VPN off. `service repair` only puts the network as it was and leaves the VPNs on for later: the service stays stopped until the machine starts again or you run `service install`. Both look at the system itself, so they also work when files of tunnelrow are lost, and fail and name what is left if anything is.
+
+**The name of a VPN server can be seen** by the network that you are on. When a file names its server by a name and not by an address, somebody has to say what the address is before there is a VPN. The service asks the DNS server of your network for that one name, only while that VPN connects. No other program can use that way out.
 
 **When the machine starts**, there is no protection until the service runs. On Linux the system waits for it before it brings up the network, when that is done by a program that keeps to `network-pre.target`, as NetworkManager and systemd-networkd do. On macOS nothing guarantees that order, so programs that start early may send something in the open.
 

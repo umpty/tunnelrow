@@ -73,6 +73,7 @@ impl Service {
                 running: None,
                 apart: None,
                 stream: None,
+                asking: false,
                 turn: 0,
                 opened: BTreeMap::new(),
                 asked: None,

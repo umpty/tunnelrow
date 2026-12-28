@@ -68,14 +68,14 @@ mod mac {
         receiver
     }
 
-    /// The name that a question for a DNS server is about.
+    /// The name that a question for a DNS server is about, and the port it came from, which tells programs apart.
     fn asked(bytes: &[u8], parsed: &Parsed) -> String {
-        let Some(Kind::Ports(_, 53)) = packet::kind(bytes, parsed) else {
+        let Some(Kind::Ports(port, 53)) = packet::kind(bytes, parsed) else {
             return String::new();
         };
         packet::datagram_data(bytes, parsed)
             .and_then(tunnelrow_core::dns::question)
-            .map_or_default(|name| format!(" {name}"))
+            .map_or_default(|name| format!(" {name} from {port}"))
     }
 
     fn obey(world: &mut World, seen: &mut BTreeSet<String>, order: &str) {

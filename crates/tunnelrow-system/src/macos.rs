@@ -1,6 +1,6 @@
 //! macOS: routes, an anchor of the packet filter, and the store with the DNS servers.
 
-use crate::arrange::{Arrangement, Dns, Questions, SystemError};
+use crate::arrange::{Arrangement, Dns, Holds, Questions, SystemError};
 use crate::command::{find, run, spawn};
 use crate::firewall;
 use crate::journal::Journal;
@@ -16,6 +16,8 @@ use tunnelrow_core::plan::{Reason, Table, Way};
 /// The rules of the system name every anchor under com.apple, so ours counts without a change to them.
 const ANCHOR: &str = "com.apple/tunnelrow";
 const STORE: &str = "State:/Network/Service/tunnelrow/DNS";
+/// Two marks that the system leaves to programs. Together they say which routes are ours, also without the journal.
+const MARKS: [&str; 2] = ["-proto1", "-proto2"];
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Route {
@@ -26,10 +28,12 @@ struct Route {
 
 impl Route {
     fn with(&self, verb: &str) -> Vec<String> {
+        let marks = MARKS.iter().filter(|_| self.stays && verb != "delete");
         ["-n", verb]
             .map(str::to_owned)
             .into_iter()
             .chain(self.arguments.iter().cloned())
+            .chain(marks.map(|mark| (*mark).to_owned()))
             .collect()
     }
 }
@@ -50,6 +54,8 @@ pub struct System {
     listed: BTreeSet<String>,
     /// Our rules as the packet filter shows them.
     guard: Option<String>,
+    /// Why the packet filter does not ask our rules for everything.
+    passed: Option<String>,
     dns: Option<Dns>,
     /// Holds the DNS servers in the store. They leave it when this program ends, however it ends.
     store: Option<Child>,
@@ -351,6 +357,7 @@ impl System {
             routes: BTreeSet::new(),
             listed: BTreeSet::new(),
             guard: None,
+            passed: None,
             dns: None,
             store: None,
         }
@@ -397,6 +404,52 @@ impl System {
         Ok(())
     }
 
+    /// The interface is only known once there is one, and the guard does not wait for that.
+    pub fn lead_into(&mut self, interface: &str) {
+        interface.clone_into(&mut self.interface);
+    }
+
+    /// True while the packet filter holds something back.
+    pub fn guards(&self) -> bool {
+        self.guard.is_some()
+    }
+
+    /// Stops what may not leave, and nothing else. It comes before everything, also before the journal: whoever comes
+    /// after us finds the packet filter itself.
+    pub fn hold(&mut self, arrangement: &Arrangement, link: &Link) -> Result<(), SystemError> {
+        self.passed = None;
+        if !firewall::needed(arrangement) {
+            return Ok(());
+        }
+        let place = reached(&main_rules()?);
+        if place == Ok(Reached::Empty) {
+            // The system loads its rules at the first use. This is the file it would load.
+            run("pfctl", &["-f", "/etc/pf.conf"], None)?;
+        }
+        let is_new = anchored()?.trim().is_empty();
+        let rules = firewall::pf(arrangement, &self.interface, link);
+        run("pfctl", &["-a", ANCHOR, "-f", "-"], Some(&rules))?;
+        self.guard = Some(anchored()?);
+        if is_new {
+            // Connections that another rule let through would go on without asking these.
+            let _ = run("pfctl", &["-F", "states"], None);
+        }
+        let token = if is_enabled() && self.journal.changes.token.is_some() {
+            self.journal.changes.token.clone()
+        } else {
+            Some(enable()?)
+        };
+        let loaded = (place == Ok(Reached::Empty)).then(main_rules).transpose()?;
+        self.journal.update(|changes| {
+            changes.firewall = true;
+            changes.token = token;
+            changes.loaded = loaded.or(changes.loaded.take());
+        });
+        // Our rules stop what they can. The rest is led into the VPN by routes, so those are made all the same.
+        self.passed = place.err();
+        Ok(())
+    }
+
     /// Makes the system look like this. The guard is first, so that nothing leaves in between.
     pub fn apply(&mut self, arrangement: &Arrangement, link: &Link) -> Result<(), SystemError> {
         if self.wanted(arrangement, link).len() > MOST_ROUTES {
@@ -404,53 +457,20 @@ impl System {
                 "more than {MOST_ROUTES} networks at once"
             )));
         }
-        if firewall::needed(arrangement) {
-            self.guard(&firewall::pf(arrangement, &self.interface, link))?;
-        }
+        self.hold(arrangement, link)?;
         self.address(arrangement.mtu)?;
         self.route(arrangement, link)?;
         self.answer(arrangement.dns.as_ref())?;
         if !firewall::needed(arrangement) {
-            self.guard = None;
             clear_firewall(&mut self.journal)?;
+            self.guard = None;
         }
-        Ok(())
-    }
-
-    fn guard(&mut self, rules: &str) -> Result<(), SystemError> {
-        let file = |error| SystemError::File("the journal", error);
-        let main = main_rules()?;
-        let place = reached(&main).map_err(SystemError::Unable)?;
+        if let Some(passed) = &self.passed {
+            return Err(SystemError::Unable(passed.clone()));
+        }
         self.journal
-            .update(|changes| changes.firewall = true)
-            .map_err(file)?;
-        if place == Reached::Empty {
-            // The system loads its rules at the first use. This is the file it would load.
-            run("pfctl", &["-f", "/etc/pf.conf"], None)?;
-            let now = main_rules()?;
-            self.journal
-                .update(|changes| changes.loaded = Some(now))
-                .map_err(file)?;
-        }
-        let is_new = anchored()?.trim().is_empty();
-        run("pfctl", &["-a", ANCHOR, "-f", "-"], Some(rules))?;
-        self.guard = Some(anchored()?);
-        if is_new {
-            // Connections that another rule let through would go on without asking these.
-            let _ = run("pfctl", &["-F", "states"], None);
-        }
-        if !is_enabled() {
-            self.journal
-                .update(|changes| changes.token = None)
-                .map_err(file)?;
-        }
-        if self.journal.changes.token.is_none() {
-            let token = enable()?;
-            self.journal
-                .update(|changes| changes.token = Some(token))
-                .map_err(file)?;
-        }
-        Ok(())
+            .check()
+            .map_err(|error| SystemError::File("the journal", error))
     }
 
     /// Every route that has to be there, as the arguments of the tool that adds or deletes it.
@@ -509,7 +529,6 @@ impl System {
     }
 
     fn route(&mut self, arrangement: &Arrangement, link: &Link) -> Result<(), SystemError> {
-        let file = |error| SystemError::File("the journal", error);
         let wanted = self.wanted(arrangement, link);
         let journal = |routes: &mut dyn Iterator<Item = &Route>| {
             routes
@@ -518,9 +537,7 @@ impl System {
                 .collect::<Vec<_>>()
         };
         let both = journal(&mut wanted.union(&self.routes));
-        self.journal
-            .update(|changes| changes.routes = both)
-            .map_err(file)?;
+        self.journal.update(|changes| changes.routes = both);
         let before = listed(&self.interface);
         for route in self.routes.difference(&wanted) {
             // It can be gone already, with the network it belonged to.
@@ -537,19 +554,25 @@ impl System {
             .extend(after.difference(&before).cloned().collect::<Vec<_>>());
         self.listed.retain(|line| after.contains(line));
         let left = journal(&mut self.routes.iter());
-        self.journal
-            .update(|changes| changes.routes = left)
-            .map_err(file)
+        self.journal.update(|changes| changes.routes = left);
+        Ok(())
     }
 
-    /// False when another program took the guard away or made a way around it. The next arrangement puts it back.
-    pub fn holds(&mut self) -> bool {
+    /// Whether all of it is still there, and nothing leads around it. The next arrangement puts back what is not.
+    pub fn holds(&mut self) -> Holds {
         let Some(guard) = &self.guard else {
-            return true;
+            return Holds::All;
         };
-        is_enabled()
-            && anchored().is_ok_and(|now| now == *guard)
-            && main_rules().is_ok_and(|main| reached(&main) == Ok(Reached::Yes))
+        if !is_enabled() || !anchored().is_ok_and(|now| now == *guard) {
+            return Holds::Open;
+        }
+        match main_rules().map(|main| reached(&main)) {
+            Ok(Ok(Reached::Yes)) if self.passed.is_none() => Holds::All,
+            // The owner took the rule away that let traffic pass.
+            Ok(Ok(Reached::Yes)) => Holds::Again,
+            Ok(Err(why)) if self.passed == Some(why.clone()) => Holds::All,
+            _ => Holds::Open,
+        }
     }
 
     /// Takes back the routes over the network of this machine, so that the next arrangement makes them again. One that
@@ -714,19 +737,13 @@ fn reached(main: &str) -> Result<Reached, String> {
 }
 
 fn clear_firewall(journal: &mut Journal) -> Result<(), SystemError> {
-    if !journal.changes.firewall {
+    if !journal.changes.firewall && !has_guard() {
         return Ok(());
     }
     run("pfctl", &["-a", ANCHOR, "-F", "all"], None)?;
     if let Some(token) = &journal.changes.token {
         // After a restart of the Mac the token means nothing any more.
         let _ = run("pfctl", &["-X", token], None);
-    }
-    let left = run("pfctl", &["-a", ANCHOR, "-s", "rules"], None)?;
-    if !left.trim().is_empty() {
-        return Err(SystemError::Unable(
-            "rules of tunnelrow are still in the packet filter".to_owned(),
-        ));
     }
     if journal.changes.loaded.is_some()
         && journal.changes.loaded == main_rules().ok()
@@ -737,37 +754,136 @@ fn clear_firewall(journal: &mut Journal) -> Result<(), SystemError> {
             run("pfctl", &["-F", what], None)?;
         }
     }
-    let clear = |changes: &mut crate::journal::Changes| {
+    journal.update(|changes| {
         changes.firewall = false;
         changes.loaded = None;
         changes.token = None;
-    };
-    journal
-        .update(clear)
-        .map_err(|error| SystemError::File("the journal", error))
+    });
+    Ok(())
 }
 
-/// Takes back what an earlier run left behind. `guard` keeps the firewall until a new one replaces it.
+/// The network of a line in the list of routes, which leaves out what the class of an address says.
+fn listed_network(text: &str) -> Option<IpNet> {
+    let text = text.split('%').next()?;
+    let (address, length) = match text.split_once('/') {
+        Some((address, length)) => (address, Some(length.parse::<u8>().ok()?)),
+        None => (text, None),
+    };
+    if address.contains(':') {
+        return IpNet::new(address.parse().ok()?, length.unwrap_or(128)).ok();
+    }
+    let mut parts: Vec<u8> = Vec::new();
+    for part in address.split('.') {
+        parts.push(part.parse().ok()?);
+    }
+    let written = parts.len();
+    let first = *parts.first().filter(|_| written <= 4)?;
+    parts.resize(4, 0);
+    let class = match first {
+        _ if written == 4 => 32,
+        ..128 => 8,
+        128..192 => 16,
+        _ => 24,
+    };
+    let address: [u8; 4] = parts.try_into().ok()?;
+    IpNet::new(address.into(), length.unwrap_or(class)).ok()
+}
+
+/// The arguments that take back each route in the list of the system with both our marks.
+fn marked(list: &str) -> Vec<Vec<String>> {
+    let mut found = Vec::new();
+    for line in list.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let [to, gateway, flags, card, ..] = words[..] else {
+            continue;
+        };
+        if !(flags.starts_with('U') && flags.contains('1') && flags.contains('2')) {
+            continue;
+        }
+        let Some(network) = listed_network(to) else {
+            continue;
+        };
+        let mut arguments = vec!["-n", "delete", family(&network)];
+        let name = if network.prefix_len() == network.max_prefix_len() {
+            arguments.push("-host");
+            network.addr().to_string()
+        } else {
+            arguments.push("-net");
+            network.to_string()
+        };
+        arguments.extend([name.as_str(), gateway]);
+        // Only seen by sockets that are bound to the card.
+        if flags.contains('I') {
+            arguments.extend(["-ifscope", card]);
+        }
+        found.push(arguments.into_iter().map(str::to_owned).collect());
+    }
+    found
+}
+
+fn our_routes() -> Vec<Vec<String>> {
+    marked(&run("netstat", &["-rn"], None).unwrap_or_default())
+}
+
+fn names_us() -> bool {
+    run("scutil", &[], Some(&format!("show {STORE}\n")))
+        .is_ok_and(|text| text.contains("ServerAddresses"))
+}
+
+/// What is still changed in the system, whatever the journal says. Empty when the machine is as it was.
+pub fn left() -> Vec<String> {
+    let mut left = Vec::new();
+    match anchored() {
+        Ok(rules) if rules.trim().is_empty() => {}
+        Ok(_) => left.push(format!(
+            "rules of the packet filter in {ANCHOR}, which stop traffic"
+        )),
+        Err(error) => left.push(format!(
+            "maybe rules of the packet filter in {ANCHOR}: {error}"
+        )),
+    }
+    if !our_routes().is_empty() {
+        left.push("routes (those with the flags 1 and 2 in netstat -rn)".to_owned());
+    }
+    if names_us() {
+        left.push(format!(
+            "DNS servers in the store of the system, at {STORE}"
+        ));
+    }
+    left
+}
+
+/// Takes back what an earlier run left behind, whether the journal names it or not. `guard` keeps the firewall until a
+/// new one replaces it. One thing that fails does not stop the rest.
 pub fn recover(mut journal: Journal, guard: bool) -> Result<Journal, SystemError> {
-    for route in &journal.changes.routes {
+    let known = std::mem::take(&mut journal.changes.routes);
+    for route in known.iter().chain(&our_routes()) {
         // It can be gone already, with the network it belonged to.
         let _ = act(route);
     }
-    journal
-        .update(|changes| changes.routes.clear())
-        .map_err(|error| SystemError::File("the journal", error))?;
+    if names_us() {
+        let _ = run("scutil", &[], Some(&format!("remove {STORE}\n")));
+    }
+    let mut first = Ok(());
     if !guard {
-        clear_firewall(&mut journal)?;
+        first = clear_firewall(&mut journal);
+        let left = left();
+        if left.is_empty() {
+            // Then it does not matter any more what went wrong on the way.
+            first = journal
+                .clear()
+                .map_err(|error| SystemError::File("the journal", error));
+        } else if first.is_ok() {
+            first = Err(SystemError::Left(left));
+        }
     }
     // The packet filter forgets everybody who switched it on when the Mac starts again. Without this it would stay off.
     let known = run("pfctl", &["-s", "References"], None).unwrap_or_default();
     let is_known = |token: &String| known.split_whitespace().any(|word| word == token);
     if !journal.changes.token.as_ref().is_some_and(is_known) {
-        journal
-            .update(|changes| changes.token = None)
-            .map_err(|error| SystemError::File("the journal", error))?;
+        journal.update(|changes| changes.token = None);
     }
-    Ok(journal)
+    first.map(|()| journal)
 }
 
 #[cfg(test)]
@@ -805,6 +921,21 @@ mod tests {
         assert!(!is_astray(half, own));
         let whole = "   route to: default\ndestination: default\n       mask: default\n  interface: utun4\n";
         assert!(is_astray(whole, own) && !is_astray(whole, Some("en0")) && !is_astray(whole, None));
+    }
+
+    #[test]
+    fn knows_its_own_routes_without_the_journal() {
+        let list = "Internet:\nDestination  Gateway  Flags  Netif Expire\ndefault 10.77.0.1 UGScg feth0\n10.9/16 10.77.0.1 UGSc12 feth0\n172.16 10.77.0.1 UGSc12 feth0\n203.0.113.1 10.77.0.1 UGHSI12 feth0\n10.8/16 10.77.0.1 UGSc1 feth0\n2001:db8::/32 fe80::1%en0 UGSc12 en0\n";
+        let found: Vec<String> = marked(list).iter().map(|words| words.join(" ")).collect();
+        assert_eq!(
+            found,
+            [
+                "-n delete -inet -net 10.9.0.0/16 10.77.0.1",
+                "-n delete -inet -net 172.16.0.0/16 10.77.0.1",
+                "-n delete -inet -host 203.0.113.1 10.77.0.1 -ifscope feth0",
+                "-n delete -inet6 -net 2001:db8::/32 fe80::1%en0"
+            ]
+        );
     }
 
     #[test]

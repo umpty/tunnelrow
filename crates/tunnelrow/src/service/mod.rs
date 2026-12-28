@@ -31,9 +31,8 @@ use tunnelrow_core::profile::{Endpoint, Kind, Offer, SecretText, Secrets};
 use tunnelrow_core::settings::{Guard, Target};
 use tunnelrow_core::text::Name;
 use tunnelrow_core::wireguard::Device as WireGuard;
-use tunnelrow_system::arrange::{Arrangement, Dns, Questions};
+use tunnelrow_system::arrange::{Arrangement, Dns, Holds, Questions};
 use tunnelrow_system::device::Device;
-use tunnelrow_system::firewall;
 use tunnelrow_system::journal::Journal;
 use tunnelrow_system::link::Link;
 use tunnelrow_system::platform::{self, System};
@@ -70,6 +69,8 @@ struct Node {
     apart: Option<apart::Apart>,
     stream: Option<apart::Stream>,
     turn: u64,
+    /// Its driver looks for a server by name.
+    asking: bool,
     /// Servers that the driver asked for, and whether another program holds the socket.
     opened: BTreeMap<Server, bool>,
     asked: Option<(u64, Question)>,
@@ -88,6 +89,7 @@ impl Node {
         self.running = None;
         self.apart = None;
         self.stream = None;
+        self.asking = false;
         self.opened.clear();
         self.asked = None;
         self.given.clear();
@@ -241,7 +243,12 @@ impl Service {
             .failed
             .is_some_and(|failed| now.duration_since(failed) > AGAIN)
         {
-            self.report(Self::arrange);
+            let before = self.problem.clone();
+            if let Err(problem) = self.arrange()
+                && before.as_ref() != Some(&problem)
+            {
+                self.log(&problem);
+            }
         }
         // A server can move to another address, so its name is asked again while it does not answer.
         let silent: Vec<Name> = self
@@ -274,7 +281,9 @@ impl Service {
                 .and_then(|id| self.engine.health(id, now))
                 .map(|health| health.state);
             if state != node.state {
-                changed |= state.is_some_and(down) != node.state.is_some_and(down);
+                let up = |state| state == Some(State::Up);
+                changed |= state.is_some_and(down) != node.state.is_some_and(down)
+                    || up(state) != up(node.state);
                 if let Some(state) = state {
                     threads::log(&format!(
                         "{name}: {}",
@@ -472,10 +481,6 @@ impl Service {
     }
 }
 
-fn journal_path() -> std::path::PathBuf {
-    places::state().join("changes.json")
-}
-
 /// True when the firewall has to stay until the VPNs are back.
 fn keeps_guard(store: &Store) -> bool {
     let settings = store.settings();
@@ -492,31 +497,58 @@ fn keeps_guard(store: &Store) -> bool {
             .any(|rule| always(rule.guard) || rule.to == Target::Block)
 }
 
-/// Runs until it is told to stop. Leaves the system as it was found.
-pub(crate) fn run(owner: u32) -> anyhow::Result<()> {
+/// Makes the place for the files, also when something else is there. That is kept.
+fn make_room(state: &std::path::Path) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    let state = places::state();
+    if std::fs::symlink_metadata(state).is_ok_and(|found| !found.is_dir()) {
+        let aside = (1..1000)
+            .map(|number| state.with_extension(format!("old-{number}")))
+            .find(|path| std::fs::symlink_metadata(path).is_err())
+            .ok_or(io::ErrorKind::AlreadyExists)?;
+        std::fs::rename(state, aside)?;
+    }
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(&state)?;
-    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700))?;
+        .create(state)?;
+    std::fs::set_permissions(state, std::fs::Permissions::from_mode(0o700))
+}
+
+/// Runs until it is told to stop. Leaves the system as it was found.
+pub(crate) fn run(owner: u32) -> anyhow::Result<()> {
+    let state = places::state();
+    let tell = |error: &dyn std::fmt::Display| threads::log(&error.to_string());
+    #[cfg(target_os = "macos")]
+    nix::unistd::setegid(nix::unistd::Gid::from_raw(
+        tunnelrow_system::firewall::GROUP,
+    ))?;
+    // A disk that is full or broken is no reason to be without a guard, so nothing here ends the service.
+    if let Err(error) = make_room(&state) {
+        tell(&format!("{}: {error}", state.display()));
+    }
     let _lock = threads::only_one(&state.join("lock"))?;
-    // First of all: whatever an earlier run left behind is taken back, also when the rest fails.
-    let journal = Journal::open(journal_path())?;
+    let journal = Journal::open(places::journal());
+    // The journal can be gone as well, so the firewall itself is asked too.
+    let mut held = journal.changes.firewall || platform::has_guard() || places::held().exists();
     // Without the store nobody knows what may leave. Then the guard stays, and says why.
-    let store = Store::open(state.clone()).unwrap_or_else(|error| {
-        threads::log(&error.to_string());
+    let mut store = Store::found(state.clone(), held).unwrap_or_else(|error| {
+        tell(&error);
+        held |= !journal.known;
         Store::closed(state, error.to_string())
     });
-    // The journal can be gone as well, so the firewall itself is asked too.
-    let held = journal.changes.firewall || platform::has_guard();
+    if store.why_closed().is_none()
+        && let Err(error) = store.begin()
+    {
+        tell(&error);
+    }
     let guard = if store.why_closed().is_some() {
         held
     } else {
         keeps_guard(&store)
     };
-    platform::recover(journal, guard)?;
+    if let Err(error) = platform::recover(journal, guard) {
+        tell(&error);
+    }
     let missing = System::missing();
     anyhow::ensure!(
         missing.is_empty(),
@@ -526,6 +558,7 @@ pub(crate) fn run(owner: u32) -> anyhow::Result<()> {
     let (sender, events) = sync_channel(QUEUE);
     let mut service = Service::new(store, sender.clone());
     service.held = held;
+    service.guarded = guard;
     threads::listen_control(&places::run(), owner, &sender)?;
     threads::watch_network(&sender);
     threads::watch_signals(&sender)?;

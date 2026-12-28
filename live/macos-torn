@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# The same as live/torn on a Mac: kills the service while a VPN is on and loses or damages every combination of its
+# files, its program and its firewall. Only for a virtual Mac. live/macos-torn <tunnelrow> <internet> [<part> <parts>]
+set -uo pipefail
+
+program=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+internet=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+part=${3:-0} parts=${4:-1}
+state="/Library/Application Support/tunnelrow" run=/var/run/tunnelrow installed=/Library/PrivilegedHelperTools/tunnelrow
+label=io.github.umpty.tunnelrow
+description=/Library/LaunchDaemons/$label.plist
+work=$(mktemp -d)
+failed=0 done=0 held=0
+old=$(route -n get default | awk '$1 == "gateway:" { print $2 }')
+
+finish() {
+  sudo "$program" service uninstall --forget || true
+  sudo route -qn delete default > /dev/null || true
+  sudo route -qn add default "$old" > /dev/null || true
+  sudo pkill -9 -f "$internet" || true
+  sudo pkill -f "python3 -" || true
+  sudo ifconfig feth0 destroy || true
+  sudo ifconfig feth1 destroy || true
+  sudo rm -rf "$work"
+}
+trap finish EXIT
+
+sudo ifconfig feth0 create
+sudo ifconfig feth1 create
+sudo ifconfig feth0 peer feth1
+sudo ifconfig feth0 inet 10.77.0.2/24 up
+sudo ifconfig feth0 inet6 2001:db8::2 prefixlen 64
+sudo ifconfig feth1 up
+mkfifo "$work/orders"
+sudo "$internet" feth1 < "$work/orders" > "$work/wire" 2>&1 &
+exec 3> "$work/orders"
+sudo route -qn delete default > /dev/null
+sudo route -qn add default 10.77.0.1 > /dev/null
+sudo route -qn add -inet6 default 2001:db8::fe > /dev/null
+get() { curl --silent --max-time "${2:-2}" "http://$1/" || echo nothing; }
+for _ in {1..60}; do [ "$(get 198.51.100.1 1)" != 10.77.0.2 ] || [ "$(get '[2001:db8:f::1]' 1)" != 2001:db8::2 ] || break; sleep 0.5; done
+
+# As root, because macOS asks its user before other programs reach the local network.
+sudo python3 - << 'END' &
+import socket, time
+def make(family, option=None):
+    s = socket.socket(family, socket.SOCK_DGRAM)
+    s.setblocking(False)
+    if option: s.setsockopt(*option, socket.if_nametoindex("feth0"))
+    return s
+four, six = socket.AF_INET, socket.AF_INET6
+senders = [(make(four), ("198.51.100.1", 9)), (make(four, (0, 25)), ("198.51.100.1", 9)), (make(four, (0, 25)), ("10.77.0.53", 53)), (make(six), ("2001:db8:f::1", 9)), (make(six, (41, 125)), ("2001:db8:f::1", 9))]
+while True:
+    for s, to in senders:
+        try: s.sendto(b"x" * 20, to)
+        except OSError: pass
+    time.sleep(0.01)
+END
+
+since() {
+  sleep 0.05
+  echo clear >&3
+  sleep 0.05
+}
+new() { sed -n '/^cleared$/h; /^cleared$/!H; ${x;p;}' "$work/wire" | grep '^wire' | grep -v '> 203.0.113.1 17'; }
+answers() { "$program" status > /dev/null 2>&1; }
+wait_until() { for _ in {1..200}; do ! "$@" || return 0; sleep 0.05; done; return 1; }
+rules() { sudo pfctl -a com.apple/tunnelrow -s rules 2> /dev/null; }
+wrong() {
+  echo "WRONG $1: $2"
+  failed=1
+}
+routes() { netstat -rn | awk '$3 !~ /L/ { print $1, $2, $4 }' | sort -u; }
+servers() { scutil --dns | grep -v -e reach -e flags | sort -u; }
+as_before() { diff "$work/routes" <(routes) > "$work/diff" && diff "$work/servers" <(servers) > "$work/diff"; }
+
+routes > "$work/routes"
+servers > "$work/servers"
+printf '[Interface]\nPrivateKey = %s\nAddress = 10.2.0.2/32\nDNS = 10.2.0.1\n[Peer]\nPublicKey = %s\nEndpoint = 203.0.113.1:51820\nAllowedIPs = 0.0.0.0/0, ::/0\n' \
+  "$("$internet" key private 102)" "$("$internet" key public 2)" > "$work/gone.conf"
+sudo "$program" service install
+"$program" import "$work/gone.conf" > /dev/null
+# A server that does not answer, because it knows another key. And a network that goes directly, which needs a route.
+"$program" rule add 198.51.99.0/24 --to direct
+"$program" on gone --no-wait
+sudo cp "$state/state.json" "$state/keys.json" "$description" "$work/"
+sudo "$program" service uninstall
+
+harm() {
+  case $1 in
+    missing) sudo rm -f "$2" ;;
+    damaged) sudo sh -c 'head -c $(($(stat -f %z "$1") / 2)) "$1" > "$1.half" && cat "$1.half" > "$1"; rm -f "$1.half"' - "$2" ;;
+  esac
+}
+
+one() {
+  local name="directory $1, state $2, journal $3, program $4, firewall $5, service $6, then $7" started=''
+  sudo launchctl bootout "system/$label" 2> /dev/null
+  sudo sh -c 'rm -rf "$1" "$1".old-* "$2"; mkdir -m 700 "$1"; cp "$3/state.json" "$3/keys.json" "$1/"; install -m 755 "$4" "$5"; install -m 644 "$3/$7" "$6"' - \
+    "$state" "$run" "$work" "$program" "$installed" "$description" "$label.plist"
+  sudo launchctl bootstrap system "$description"
+  wait_until answers && [ -n "$(rules)" ] && [ -e "$run/held" ] && netstat -rn | grep -q '^198.51.99' || wrong "$name" "it did not begin"
+  # While the program is away the system cannot start it again, and then it is told to stop trying.
+  sudo sh -c 'mv "$1" "$1.away"; pkill -9 -f "$1 service run"; launchctl bootout "system/$2"; mv "$1.away" "$1"' - "$installed" "$label" 2> /dev/null
+
+  harm "$4" "$installed"
+  harm "$6" "$description"
+  harm "$2" "$state/state.json"
+  harm "$3" "$state/changes.json"
+  harm "$3" "$run/changes.json"
+  case $1 in
+    missing) sudo rm -rf "$state" ;;
+    damaged) sudo rm -rf "$state"; echo x | sudo tee "$state" > /dev/null ;;
+  esac
+  case $5 in
+    missing) sudo pfctl -a com.apple/tunnelrow -F all 2> /dev/null ;;
+    damaged) echo 'pass quick all no state' | sudo pfctl -a com.apple/tunnelrow -f - 2> /dev/null ;;
+  esac
+  since
+  # As when the machine starts, but for the firewall, which would be gone then.
+  if [ "$4$6" = wholewhole ]; then
+    sudo launchctl bootstrap system "$description"
+    started=yes
+    wait_until answers || wrong "$name" "the service does not start"
+    [ "$5" = whole ] || since
+    if [ "$1$2" != wholewhole ]; then
+      "$program" status 2>&1 | grep -q 'Everything stays stopped until' || wrong "$name" "status does not say why"
+    fi
+  fi
+  if [ "$5" = whole ] || [ -n "$started" ]; then
+    sleep 0.3
+    [ -z "$(new)" ] || wrong "$name" "$(new) left"
+    held=$((held + 1))
+  fi
+  [ -z "$started" ] || sudo sh -c 'mv "$1" "$1.away"; pkill -9 -f "$1 service run"; mv "$1.away" "$1"' - "$installed"
+  if [ "$7" = repair ] && answers; then "$program" off --all; else sudo "$program" service "$7" 2> "$work/said" || wrong "$name" "$7 failed: $(cat "$work/said")"; fi
+  [ -z "$(rules)" ] || wrong "$name" "there are rules in the packet filter"
+  wait_until as_before || wrong "$name" "the network is not as before: $(cat "$work/diff")"
+  since
+  flows() { [ "$(new | wc -l)" -ge 3 ]; }
+  wait_until flows || wrong "$name" "there is no internet, only: $(new)"
+  sudo dscacheutil -flushcache
+  [ "$(get web.example.com 5)" = 10.77.0.2 ] || wrong "$name" "names are not found"
+  [ "$7" = repair ] || [ ! -e "$installed$description" ] || wrong "$name" "it is still there"
+  done=$((done + 1))
+}
+
+at=0
+kinds="whole missing damaged"
+for directory in $kinds; do for file in $kinds; do for journal in $kinds; do
+  # Without a directory there are no files in it.
+  [ "$directory" = whole ] || [ "$file" = whole ] || continue
+  for binary in $kinds; do for firewall in $kinds; do for service in $kinds; do
+    at=$((at + 1))
+    [ $((at % parts)) = "$part" ] || continue
+    end=repair
+    [ $((at / parts % 2)) = 0 ] || end=uninstall
+    one "$directory" "$file" "$journal" "$binary" "$firewall" "$service" "$end"
+  done; done; done
+done; done; done
+echo "$done combinations in $SECONDS s, in $held of them something was held and watched"
+[ "$failed" = 0 ] && echo "ok    nothing left, and the network always came back"
+exit "$failed"

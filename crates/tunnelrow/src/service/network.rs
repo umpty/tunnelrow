@@ -2,13 +2,16 @@
 
 use super::CHECK;
 use super::{
-    Active, Arrangement, DNS_PORT, DNS4, DNS6, Device, Dns, Endpoint, Guard, Id, Instant, IpAddr,
-    Journal, Name, Offer, Protocol, Questions, Resolver, Server, Service, SocketAddr, System,
-    Table, Way, down, firewall, journal_path, plan, platform, threads,
+    Active, Arrangement, DNS_PORT, DNS4, DNS6, Device, Dns, Endpoint, Guard, Holds, Id, Instant,
+    IpAddr, Journal, Name, Offer, Protocol, Questions, Resolver, Server, Service, SocketAddr,
+    State, System, Table, Way, down, plan, platform, threads,
 };
 use tunnelrow_client::places;
 use tunnelrow_core::plan::closed;
 use tunnelrow_system::device::wait_until_gone;
+
+/// Stands for ours in the rules of the firewall while there is none.
+const NO_INTERFACE: &str = "tunnelrow0";
 
 impl Service {
     /// The offer of a VPN or of the last VPN of a chain, and the node that carries it.
@@ -131,7 +134,8 @@ impl Service {
                 let named = match endpoint {
                     Endpoint::Address(address) => Some(address),
                     Endpoint::Name(..) => {
-                        asks = true;
+                        // The question for its name leaves in the open, so only until there is an answer that works.
+                        asks |= !node.ended && node.state != Some(State::Up);
                         None
                     }
                 };
@@ -142,7 +146,7 @@ impl Service {
                         .map(|address| Server { address, protocol }),
                 );
             }
-            asks |= node.running.is_some();
+            asks |= node.asking;
             servers.extend(node.opened.keys().copied());
             adopted.extend(
                 node.opened
@@ -204,7 +208,7 @@ impl Service {
             return Ok(());
         }
         let result = self.apply(&arrangement);
-        self.show_guard(result.is_ok() && firewall::needed(&arrangement));
+        self.show_guard();
         self.applied = result.is_ok().then(|| (arrangement, self.link.clone()));
         self.problem = result.as_ref().err().cloned();
         self.failed = result.is_err().then(Instant::now);
@@ -228,15 +232,23 @@ impl Service {
         };
         self.engine
             .arrange(arrangement.table.clone(), Vec::new(), Vec::new());
+        if self
+            .applied
+            .as_ref()
+            .is_some_and(|(before, link)| *before == arrangement && *link == self.link)
+        {
+            return Ok(());
+        }
         let result = self.apply(&arrangement);
-        self.show_guard(result.is_ok());
+        self.show_guard();
         self.failed = result.is_err().then(Instant::now);
         self.applied = result.is_ok().then(|| (arrangement, self.link.clone()));
         result
     }
 
     /// Leaves a sign for programs without rights. They need it most when this service does not answer.
-    fn show_guard(&mut self, guarded: bool) {
+    fn show_guard(&mut self) {
+        let guarded = self.system.as_ref().is_some_and(System::guards);
         self.guarded = guarded;
         let sign = places::held();
         let shown = if guarded {
@@ -267,50 +279,63 @@ impl Service {
         let holds = system.holds();
         // Very long lists take a while to look at.
         self.checked = began + CHECK.max(began.elapsed() * 50);
-        if holds {
+        if holds == Holds::All {
             return;
         }
-        self.log("another program changed the firewall, the routes or the DNS. They are put back");
-        self.disturbed = true;
         self.applied = None;
-        self.report(Self::arrange);
+        let again = self.arrange();
+        let what = match holds {
+            Holds::Open => "the firewall",
+            Holds::Unled => "the rules for routing, and the traffic was stopped",
+            Holds::All | Holds::Again => {
+                self.report(|_| again);
+                return;
+            }
+        };
+        match again {
+            Ok(()) => {
+                // Only this one could let something out.
+                self.disturbed |= holds == Holds::Open;
+                self.log(&format!("another program changed {what}. It is put back"));
+            }
+            Err(problem) => self.log(&format!(
+                "another program changed {what}. It could not be put back: {problem}"
+            )),
+        }
     }
 
     pub(super) fn apply(&mut self, arrangement: &Arrangement) -> Result<(), String> {
+        let system = self
+            .system
+            .get_or_insert_with(|| System::new(NO_INTERFACE, Journal::open(places::journal())));
         if self.device.is_none() {
-            let (device, reader) = Device::open()
-                .map_err(|error| format!("no network interface could be made: {error}"))?;
-            self.reader = Some(
-                threads::listen_near(reader, &self.events).map_err(|error| error.to_string())?,
-            );
-            self.device = Some(device);
+            let opened = Device::open().and_then(|(device, reader)| {
+                Ok((device, threads::listen_near(reader, &self.events)?))
+            });
+            match opened {
+                Ok((device, reader)) => {
+                    system.lead_into(device.name());
+                    self.reader = Some(reader);
+                    self.device = Some(device);
+                }
+                Err(error) => {
+                    // Without an interface nothing goes into a VPN. What belongs there does not leave either.
+                    let held = system.hold(arrangement, &self.link).err();
+                    let held = held.map_or_else(String::new, |error| format!(", and {error}"));
+                    return Err(format!("no network interface could be made: {error}{held}"));
+                }
+            }
         }
-        let name = self
-            .device
-            .as_ref()
-            .map_or_default(|device| device.name().to_owned());
-        if self.system.is_none() {
-            let journal =
-                Journal::open(journal_path()).map_err(|error| format!("the journal: {error}"))?;
-            self.system = Some(System::new(&name, journal));
-        }
-        match self.system.as_mut() {
-            Some(system) => system
-                .apply(arrangement, &self.link)
-                .map_err(|error| error.to_string()),
-            None => Ok(()),
-        }
+        system
+            .apply(arrangement, &self.link)
+            .map_err(|error| error.to_string())
     }
 
     /// Takes everything back that was changed in the system.
     pub(super) fn leave(&mut self, guard: bool) -> Result<(), String> {
         self.applied = None;
         self.mtu = None;
-        if guard {
-            self.guarded = false;
-        } else {
-            self.show_guard(false);
-        }
+        let was_guarded = std::mem::take(&mut self.guarded);
         let name = self.device.take().map(|device| device.name().to_owned());
         if let Some(reader) = self.reader.take() {
             // The interface is only gone when the thread has let go of it.
@@ -321,13 +346,22 @@ impl Service {
         }
         self.problem = None;
         self.failed = None;
-        match self.system.take() {
-            Some(system) => system.restore(guard).map_err(|error| {
-                self.problem = Some(error.to_string());
-                error.to_string()
-            }),
+        let left = match self.system.take() {
+            Some(system) => system.restore(guard),
+            // The guard of an earlier run.
+            None if was_guarded && !guard => {
+                platform::recover(Journal::open(places::journal()), false).map(drop)
+            }
             None => Ok(()),
+        };
+        if !guard && left.is_ok() {
+            self.show_guard();
         }
+        left.map_err(|error| {
+            self.guarded = was_guarded;
+            self.problem = Some(error.to_string());
+            error.to_string()
+        })
     }
 
     /// The machine has another network, or none.

@@ -133,10 +133,14 @@ impl Service {
 
     /// What is wrong with the whole, the worst first.
     fn trouble(&self) -> Option<String> {
-        let closed = self
-            .store
-            .why_closed()
-            .map(|why| StoreError::Closed(why.clone()).to_string());
+        let closed = self.store.why_closed().map(|why| {
+            let say = if self.held {
+                StoreError::Closed
+            } else {
+                StoreError::Unread
+            };
+            say(why.clone()).to_string()
+        });
         let astray = "a route for everything leads into tunnelrow itself, so no server can be reached. Somebody added it without naming a network card";
         closed
             .or_else(|| self.problem.clone())

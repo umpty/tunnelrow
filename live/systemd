@@ -20,6 +20,7 @@ is() {
 finish() {
   journalctl --unit tunnelrow --no-pager --lines 40
   "$program" service uninstall --forget || true
+  umount /usr/local/libexec || true
   ip netns pids tr-server 2> /dev/null | xargs --no-run-if-empty kill -9 || true
   ip netns del tr-server || true
   rm -rf "$work"
@@ -66,6 +67,10 @@ FILE
 
 until ip -6 address show dev tr-near | grep -q fe80 && ! ip -6 address show dev tr-near | grep -q tentative; do sleep 0.1; done
 network > "$work/before"
+# Room for one program and a half, so that an update finds the disk full.
+mkdir -p /usr/local/libexec
+size=$(stat -c %s "$program")
+mount -t tmpfs -o "mode=755,size=$((size * 3 / 2))" none /usr/local/libexec
 "$program" service install --owner 0
 is "systemd runs it" active "$(systemctl is-active tunnelrow)"
 is "the copy belongs to root" "root root 755" "$(stat -c '%U %G %a' /usr/local/libexec/tunnelrow)"
@@ -75,6 +80,7 @@ is "a name of the company" 10.9.0.7 "$(address db.corp.example)"
 is "is reached through the VPN" 10.2.0.2 "$(curl --silent --max-time 5 http://10.9.0.53/)"
 is "other names go on" yes "$([ -n "$(address one.one.one.one)" ] && echo yes)"
 is "systemd waits until the guard is there" "notify" "$(systemctl show --property Type --value tunnelrow)"
+is "it starts when files can be written, and after what empties the firewall" 3 "$(systemctl show --property After --value tunnelrow | tr ' ' '\n' | grep -c -x -e systemd-remount-fs.service -e systemd-tmpfiles-setup-dev.service -e nftables.service)"
 is "nothing is ordered in a circle" 0 "$(systemd-analyze verify default.target 2>&1 | grep -c -i "ordering cycle" || true)"
 "$program" guard work always
 # Sends all the time, past the table at the network card. The server sees everything that this machine lets out.
@@ -96,12 +102,33 @@ systemctl restart tunnelrow
 sleep 1
 "$program" service install --owner 0
 sleep 1
+running=$(systemctl show --property MainPID --value tunnelrow)
+is "an update without room says so" 1 "$("$program" service install --owner 0 2>&1 | grep -c "No space left on device")"
+is "and the service was never stopped" "active $running" "$(systemctl is-active tunnelrow) $(systemctl show --property MainPID --value tunnelrow)"
+mount -o "remount,size=$((size * 9))" /usr/local/libexec
+# A new version that does not start: the system refuses every program but the one of before.
+mkdir -p /etc/systemd/system/tunnelrow.service.d
+printf '[Service]\nExecStartPre=/bin/sh -c "sha256sum /usr/local/libexec/tunnelrow | grep -q %s"\n' "$(sha256sum < "$program" | cut -d' ' -f1)" > /etc/systemd/system/tunnelrow.service.d/test.conf
+{ cat "$program"; echo; } > "$work/new"
+chmod +x "$work/new"
+said=$("$work/new" service install --owner 0 2>&1 || true)
+is "a version that does not start makes way for the one before" "1 active" "$(grep -c "the version of before runs again" <<< "$said") $(systemctl is-active tunnelrow)"
+is "nothing of it stays" tunnelrow "$(ls /usr/local/libexec)"
+rm -r /etc/systemd/system/tunnelrow.service.d
+systemctl daemon-reload
+sleep 1
 is "a restart and an update let nothing out" 0 "$(wc -l < "$work/wire")"
 systemctl stop tunnelrow
 sleep 1
 is "nor does stopping it" 0 "$(wc -l < "$work/wire")"
 systemctl start tunnelrow
 kill "$sender" "$watcher"
+wait_for_rule() { for _ in {1..50}; do ! ip rule | grep -q 'lookup 5290' || return 0; sleep 0.1; done; }
+wait_for_rule
+systemctl restart systemd-networkd
+sleep 2
+is "the network manager leaves the rules alone" 1 "$(ip rule | grep -c 'lookup 5290')"
+is "and nobody is told of a disturbance" 0 "$(journalctl --unit tunnelrow --since -30s | grep -c 'another program' || true)"
 ip route delete 10.9.0.0/16 via 203.0.113.1 dev tr-near metric 9999
 "$program" guard work while-on
 for _ in {1..100}; do [ "$(address db.corp.example)" != 10.9.0.7 ] || break; sleep 0.2; done

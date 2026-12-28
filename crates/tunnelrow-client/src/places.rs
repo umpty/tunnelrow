@@ -35,6 +35,11 @@ pub fn socket() -> PathBuf {
     run().join("control")
 }
 
+/// What the system was changed into: on the disk, and where it goes away when the machine starts again.
+pub fn journal() -> [PathBuf; 2] {
+    [state(), run()].map(|place| place.join("changes.json"))
+}
+
 /// There while the firewall holds something back, also when the service is dead. Everybody can see it, and it goes
 /// away with the firewall when the machine starts again.
 pub fn held() -> PathBuf {

@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+# Kills the service while a VPN is on and loses or damages every combination of its files, its program and its
+# firewall. Each time nothing may leave while it was held, and "repair" or "uninstall" gives the network back.
+# Only for a container or a worker: it needs root. live/torn <tunnelrow> [<part> <parts>]
+set -euo pipefail
+
+if [ -z "${TORN:-}" ]; then
+  # Files of its own, so that several parts can run at the same time.
+  TORN=1 exec unshare --mount --propagation private "$0" "$@"
+fi
+program=$(realpath "$1")
+part=${2:-0} parts=${3:-1}
+here=$(cd "$(dirname "$0")" && pwd)
+state=/var/lib/tunnelrow run=/run/tunnelrow installed=/usr/local/libexec/tunnelrow unit=/etc/systemd/system/tunnelrow.service
+work=$(mktemp -d)
+home=torn-home-$part net=torn-net-$part
+service='' failed=0 done=0 held=0
+umask 022
+mkdir -p "$run" /usr/local/libexec /etc/systemd/system "/etc/netns/$home"
+for place in /var/lib "$run" /usr/local/libexec /etc/systemd/system; do mount -t tmpfs none "$place"; done
+
+home() { ip netns exec "$home" "$@"; }
+finish() {
+  [ $? = 0 ] || tail -30 "$work/log" 2> /dev/null || true
+  disown -a
+  for name in "$home" "$net"; do
+    ip netns pids "$name" 2> /dev/null | xargs --no-run-if-empty kill -9 || true
+    ip netns del "$name" 2> /dev/null || true
+  done
+  wait 2> /dev/null || true
+  rm -rf "$work" "/etc/netns/$home"
+}
+trap finish EXIT
+
+ip netns add "$home"
+ip netns add "$net"
+ip -n "$net" link add home type veth peer name eth0 netns "$home"
+for name in "$home" "$net"; do ip -n "$name" link set lo up; done
+ip -n "$net" address add 192.0.2.1/24 dev home
+ip -n "$net" address add 2001:db8::1/64 dev home nodad
+ip -n "$net" address add 198.51.100.53/32 dev lo
+ip -n "$net" address add 198.51.100.1/32 dev lo
+ip -n "$net" address add 2001:db8:f::1/128 dev lo nodad
+ip -n "$net" link set home up
+ip -n "$home" address add 192.0.2.2/24 dev eth0
+ip -n "$home" address add 2001:db8::2/64 dev eth0 nodad
+ip -n "$home" link set eth0 up
+ip -n "$home" route add default via 192.0.2.1
+ip -n "$home" route add default via 2001:db8::1
+ip netns exec "$net" python3 "$here/web.py" 198.51.100.53 > /dev/null 2>&1 &
+# The other end counts everything that arrives, but for the server of the VPN and what a link needs.
+ip netns exec "$net" nft -f - << 'END'
+table inet seen { chain in { type filter hook prerouting priority -300;
+  iifname != "home" accept
+  ip daddr 203.0.113.1 udp dport 51820 accept
+  icmpv6 type { 133, 134, 135, 136, 143 } accept
+  counter
+}
+}
+END
+seen() { ip netns exec "$net" nft list ruleset | awk '/counter packets/ { print $3 }'; }
+# Only after it is known what may be on the wire: packets of a moment ago arrive first.
+since() { sleep 0.02; before=$(seen); }
+new() { echo $(($(seen) - before)); }
+
+printf 'nameserver 198.51.100.53\nsearch home.example' > "/etc/netns/$home/resolv.conf"
+ip netns exec "$home" python3 - << 'END' &
+import itertools, socket, time
+def make(family, card=None):
+    s = socket.socket(family, socket.SOCK_DGRAM)
+    s.setblocking(False)
+    if card: s.setsockopt(socket.SOL_SOCKET, 25, card)
+    return s
+four, six = socket.AF_INET, socket.AF_INET6
+senders = [(make(four), ("198.51.100.1", 9)), (make(four, b"eth0"), ("198.51.100.1", 9)), (make(four, b"eth0"), ("198.51.100.53", 53)), (make(six), ("2001:db8:f::1", 9)), (make(six, b"eth0"), ("2001:db8:f::1", 9))]
+for _ in itertools.count():
+    for s, to in senders:
+        try: s.sendto(b"\0\1\1\0\0\1\0\0\0\0\0\0\3one\7example\3com\0\0\1\0\1", to)
+        except OSError: pass
+    time.sleep(0.005)
+END
+
+network() {
+  for family in -4 -6; do home ip "$family" rule; home ip "$family" route show table all; done
+  home nft --stateless list ruleset
+  home cat /etc/resolv.conf
+}
+start() {
+  ip netns exec "$home" "$installed" service run --owner 0 2>> "$work/log" &
+  service=$!
+}
+answers() { home "$program" status > /dev/null 2>&1; }
+wait_until() { for _ in {1..200}; do ! "$@" || return 0; sleep 0.02; done; return 1; }
+crash() { [ -z "$service" ] || { kill -9 "$service" 2> /dev/null; wait "$service" 2> /dev/null; } || true; service=''; }
+holds() { home nft list table inet tunnelrow > /dev/null 2>&1; }
+wrong() {
+  echo "WRONG $1: $2"
+  failed=1
+}
+
+for _ in {1..100}; do [ "$(home curl --silent --max-time 1 http://198.51.100.1/ || true)" != 192.0.2.2 ] || break; sleep 0.1; done
+while ! home ip -6 route show table local | grep -q fe80 || home ip -6 address show dev eth0 2> /dev/null | grep -q tentative; do sleep 0.1; done
+network > "$work/before"
+# A server that does not answer, so that everything which leaves is a leak.
+key() { head -c 32 /dev/urandom | base64; }
+printf '[Interface]\nPrivateKey = %s\nAddress = 10.2.0.2/32\nDNS = 10.2.0.1\n[Peer]\nPublicKey = %s\nEndpoint = 203.0.113.1:51820\nAllowedIPs = 0.0.0.0/0, ::/0\n' "$(key)" "$(key)" > "$work/gone.conf"
+echo '# the description' > "$work/unit"
+install -m 755 "$program" "$installed"
+start
+wait_until answers
+home "$program" import "$work/gone.conf" > /dev/null
+home "$program" on gone --no-wait
+cp "$state/state.json" "$state/keys.json" "$work/"
+crash
+home "$program" service repair
+
+# The kind of damage, and the file.
+harm() {
+  case $1 in
+    whole) ;;
+    missing) rm -rf "$2" ;;
+    damaged) head -c "$(($(stat -c %s "$2") / 2))" "$2" > "$work/half"; cat "$work/half" > "$2" ;;
+  esac
+}
+
+one() {
+  local name="directory $1, state $2, journal $3, program $4, firewall $5, service $6, then $7"
+  rm -rf "$state" "${run:?}"/* "$state".old-*
+  mkdir "$state"
+  cp "$work/state.json" "$work/keys.json" "$state/"
+  install -m 755 "$program" "$installed"
+  cp "$work/unit" "$unit"
+  start
+  wait_until answers && holds && [ -e "$run/held" ] || wrong "$name" "it did not begin"
+  crash
+
+  harm "$4" "$installed"
+  harm "$6" "$unit"
+  harm "$2" "$state/state.json"
+  harm "$3" "$state/changes.json"
+  harm "$3" "$run/changes.json"
+  case $1 in
+    missing) rm -r "$state" ;;
+    damaged) rm -r "$state"; echo x > "$state" ;;
+  esac
+  case $5 in
+    missing) home nft delete table inet tunnelrow ;;
+    damaged) home nft flush chain inet tunnelrow guard ;;
+  esac
+  since
+  # What the system does: it runs the program when there is a whole one and it knows about it.
+  if [ "$4$6" = wholewhole ]; then
+    start
+    wait_until answers || wrong "$name" "the service does not start"
+    [ "$5" = whole ] || since
+    if [ "$1$2" != wholewhole ]; then
+      home "$program" status 2>&1 | grep -q 'Everything stays stopped until' || wrong "$name" "status does not say why"
+    fi
+  fi
+  if [ "$5" = whole ] || [ -n "$service" ]; then
+    sleep 0.15
+    [ "$(new)" = 0 ] || wrong "$name" "$(new) packets left"
+    held=$((held + 1))
+  fi
+  crash
+  home "$program" service "$7" 2>> "$work/log" || wrong "$name" "$7 failed: $(tail -1 "$work/log")"
+  network > "$work/now"
+  diff "$work/before" "$work/now" || wrong "$name" "the network is not as before"
+  since
+  sleep 0.05
+  [ "$(new)" -gt 5 ] || wrong "$name" "there is no internet"
+  [ "$(home curl --silent --max-time 3 http://web.example.com/ || true)" = 192.0.2.2 ] || wrong "$name" "names are not found"
+  [ "$7" = repair ] || [ ! -e "$installed$unit" ] || wrong "$name" "it is still there"
+  done=$((done + 1))
+}
+
+at=0
+kinds="whole missing damaged"
+for directory in $kinds; do for file in $kinds; do for journal in $kinds; do
+  # Without a directory there are no files in it.
+  [ "$directory" = whole ] || [ "$file" = whole ] || continue
+  for binary in $kinds; do for firewall in $kinds; do for description in $kinds; do for end in repair uninstall; do
+    at=$((at + 1))
+    [ $((at % parts)) = "$part" ] || continue
+    one "$directory" "$file" "$journal" "$binary" "$firewall" "$description" "$end"
+  done; done; done; done
+done; done; done
+echo "$done combinations, in $held of them something was held and watched"
+[ "$failed" = 0 ] && echo "ok    nothing left, and the network always came back"
+exit "$failed"

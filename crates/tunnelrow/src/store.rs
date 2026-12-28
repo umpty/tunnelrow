@@ -41,6 +41,10 @@ pub(crate) enum StoreError {
     Damaged(String, serde_json::Error),
     #[error("{0} is damaged: it names a VPN that is not in it")]
     Broken(String),
+    #[error("{0} is gone, and what was on with it")]
+    Lost(String),
+    #[error("{0}. To begin empty and keep the old files: tunnelrow off --all")]
+    Unread(String),
     #[error(
         "{0}. Everything stays stopped until that is repaired, or until: tunnelrow off --all, which begins empty and keeps the old files"
     )]
@@ -128,6 +132,23 @@ impl Store {
         })
     }
 
+    /// A new one has no file yet. When something was held or there are keys, there was one, and nobody knows what it
+    /// said.
+    pub(crate) fn found(directory: PathBuf, held: bool) -> Result<Self, StoreError> {
+        let store = Self::open(directory)?;
+        let path = store.directory.join("state.json");
+        let is_new = matches!(path.try_exists(), Ok(false));
+        if is_new && (held || !store.keys.is_empty()) {
+            return Err(StoreError::Lost(path.display().to_string()));
+        }
+        Ok(store)
+    }
+
+    /// Writes the file of a new one, so that it can be missed.
+    pub(crate) fn begin(&mut self) -> Result<(), StoreError> {
+        self.note(|_| {})
+    }
+
     /// For when the files cannot be read. It knows nothing, says so, and changes nothing.
     pub(crate) fn closed(directory: PathBuf, why: String) -> Self {
         Self {
@@ -165,7 +186,7 @@ impl Store {
             }
         }
         *self = Self::open(self.directory.clone())?;
-        Ok(())
+        self.begin()
     }
 
     /// Refuses what cannot work, and what would take too long to put in place.
@@ -638,6 +659,7 @@ mod tests {
             "{\"version\": 1, \"prof"
         );
         store.begin_anew().unwrap();
+        assert!(Store::found(store.directory.clone(), true).is_ok());
         assert!(store.why_closed().is_none() && store.profiles().is_empty());
         assert!(
             place.path().join("state.json.old-1").exists()
