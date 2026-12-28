@@ -118,6 +118,12 @@ export function networks(text: string): readonly string[] | undefined {
   );
 }
 
+/** What is not as safe as it could be. */
+export function warnings(line: Line): readonly string[] {
+  const words = { weak: 'Weak ciphers', unproven: 'Server not proven' } as const;
+  return line.warnings.map((warning) => words[warning]);
+}
+
 export function moved<T>(list: readonly T[], from: number, to: number): T[] {
   const copy = [...list];
   copy.splice(to, 0, ...copy.splice(from, 1));

@@ -1,6 +1,6 @@
 import { core, type Line } from './core.ts';
 import { arrange, type Desk, named } from './desk.ts';
-import { ask, type Choice, menu } from './dialog.ts';
+import { ask, under } from './dialog.ts';
 import { button, el, fill, icon } from './dom.ts';
 import { choice, field, text } from './fields.ts';
 import {
@@ -12,6 +12,7 @@ import {
   isBroken,
   moved,
   speed,
+  warnings,
   withChain,
   withGuard,
   withHops,
@@ -27,11 +28,6 @@ export type Detail = {
   /** Shows new numbers without making the page again, so that an open menu stays open. */
   readonly update: (line: Line) => void;
 };
-
-function under(element: Element, choices: readonly Choice[]): void {
-  const { left, bottom } = element.getBoundingClientRect();
-  menu({ x: left, y: bottom }, choices);
-}
 
 async function remove(desk: Desk, line: Line): Promise<void> {
   const sure = await ask({
@@ -76,7 +72,13 @@ function head(desk: Desk, line: Line, now: HTMLElement): HTMLElement {
   return el(
     'header',
     { class: 'head' },
-    el('div', {}, el('h1', {}, line.name), now),
+    el(
+      'div',
+      {},
+      el('h1', {}, line.name),
+      now,
+      ...warnings(line).map((what) => el('p', { class: 'state lost' }, what)),
+    ),
     el('span', { class: 'gap' }),
     more,
     flip,
@@ -288,6 +290,9 @@ export function detail(desk: Desk, line: Line): Detail {
       ...(line.servers.length > 0
         ? fact('Server', el('span', { class: 'number' }, line.servers.join(', ')))
         : []),
+      ...(line.proved === undefined
+        ? []
+        : fact('Calls itself', el('span', { class: 'told' }, line.proved))),
     ),
     el(
       'dl',

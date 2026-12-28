@@ -1,3 +1,4 @@
+import { adding } from './add.ts';
 import { core, type Kept, type News, type Outcome } from './core.ts';
 import { type Desk, isSame, named, type Page } from './desk.ts';
 import { type Detail, detail } from './detail.ts';
@@ -37,6 +38,7 @@ const desk: Desk = {
   status: () => news?.status ?? null,
   kept: () => kept,
   bring: () => void bring(() => core.choose()),
+  kinds: () => news?.kinds ?? [],
   open: (next) => {
     page = next;
     isChosen = true;
@@ -109,6 +111,7 @@ function empty(): HTMLElement {
     el('h1', {}, 'No VPN yet'),
     el('p', { class: 'muted' }, 'Drop or paste a .conf or .ovpn file, a folder or a zip'),
     named(button('Import file', desk.bring, { kind: 'primary', icon: 'add' }), 'first'),
+    ...adding(desk).map((kind) => named(button(kind.name, kind.choose), `first ${kind.name}`)),
   );
 }
 

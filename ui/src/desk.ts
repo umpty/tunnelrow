@@ -8,6 +8,8 @@ export type Desk = {
   readonly status: () => Status | null;
   readonly kept: () => Kept | undefined;
   readonly bring: () => void;
+  /** What can be added without a file. */
+  readonly kinds: () => readonly string[];
   readonly open: (page: Page) => void;
 };
 

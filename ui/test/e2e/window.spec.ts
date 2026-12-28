@@ -49,7 +49,7 @@ test('says what is wrong with a VPN in words', async ({ page }) => {
 test('offers the service when it is not there', async ({ page }) => {
   await open(page, 'missing');
   await expect(page.getByText('The service does not run')).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Import' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Add VPN' })).toBeDisabled();
   await page.getByRole('button', { name: 'Install service' }).click();
   await expect(page.getByRole('switch', { name: 'work' })).toBeVisible();
 });

@@ -73,6 +73,9 @@ const line = z.object({
   open: z.boolean().default(false),
   unasked: z.boolean().default(false),
   asked: asked.optional(),
+  /** How its server called itself when it proved who it is. */
+  proved: z.string().optional(),
+  warnings: z.array(z.enum(['weak', 'unproven'])).default([]),
   problem: z.string().optional(),
 });
 export type Line = z.infer<typeof line>;
@@ -96,6 +99,8 @@ const news = z.object({
   /** The service does not answer, and nothing of what belongs in a VPN gets out. */
   held: z.boolean().default(false),
   trouble: z.string().nullable(),
+  /** What can be added without a file. */
+  kinds: z.array(z.string()).default([]),
 });
 export type News = z.infer<typeof news>;
 
@@ -181,6 +186,8 @@ export const core = {
   /** Opens the address of a question in the browser. The program looks it up itself. */
   browse: (name: string, number: number) => call(nothing, 'browse', { name, number }),
   allOff: () => call(nothing, 'all-off'),
+  add: (input: { kind: string; name: string; says: Record<string, unknown> }) =>
+    call(nothing, 'add', input),
   remove: (name: string) => call(nothing, 'remove', { name }),
   which: (address: string) => call(answer, 'which', { address }),
   exit: (name: string) => call(z.object({ address: z.string() }), 'exit', { name }),

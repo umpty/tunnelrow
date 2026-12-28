@@ -25,6 +25,9 @@ function door({ kind, question }: { kind: string; question: unknown }): void {
             since: 8040,
             networks: ['10.9.0.0/16'],
             networks_in_all: 1,
+            ...(kind === 'weak'
+              ? { warnings: ['weak', 'unproven'], proved: 'vpn-3.example.net' }
+              : {}),
             received: 48_200_000,
             sent: 3_100_000,
           }),
@@ -70,6 +73,7 @@ function door({ kind, question }: { kind: string; question: unknown }): void {
         return {
           version: '1.0.0',
           trouble: null,
+          kinds: kind === 'all' ? ['l2tp', 'fortigate', 'later'] : ['l2tp'],
           held: state.held,
           status: state.missing
             ? null
@@ -85,6 +89,12 @@ function door({ kind, question }: { kind: string; question: unknown }): void {
         };
       case 'settings':
         return { settings: state.settings, version: 1 };
+      case 'add':
+        if (Object(input).name === 'work') {
+          return Promise.reject('there is a VPN with this name already');
+        }
+        lines.push(vpn(Object(input).name, { networks: [], networks_in_all: 0, dns: [] }));
+        return null;
       case 'arrange':
         state.settings = settings;
         return null;

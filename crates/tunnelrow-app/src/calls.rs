@@ -4,6 +4,7 @@ use anyhow::{Context, bail};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use tauri::WebviewWindow;
+use tunnelrow_client::add;
 use tunnelrow_client::bring::{Outcome, Wish, bring};
 use tunnelrow_client::files::{self, Files};
 use tunnelrow_client::service;
@@ -43,6 +44,7 @@ fn act(name: &str, input: &Value) -> anyhow::Result<Value> {
             names: serde_json::from_value(field("names"))?,
         }),
         "all-off" => done(&Request::AllOff {}),
+        "add" => done(&add::from_form(input)?),
         "remove" => done(&Request::Remove {
             name: text("name").parse()?,
         }),
@@ -112,7 +114,7 @@ fn news() -> Value {
         Err(error) if service::missing(&error) => (None, None),
         Err(error) => (None, Some(format!("{error:#}"))),
     };
-    json!({ "version": env!("CARGO_PKG_VERSION"), "held": status.is_none() && service::holds(), "status": status, "trouble": trouble })
+    json!({ "version": env!("CARGO_PKG_VERSION"), "held": status.is_none() && service::holds(), "kinds": add::KINDS, "status": status, "trouble": trouble })
 }
 
 /// Reads what was dropped or chosen. A path that cannot be read is an outcome like the others.
