@@ -122,6 +122,9 @@ pub struct Line {
     pub agreed: Option<u64>,
     pub received: u64,
     pub sent: u64,
+    /// It is on and did not say yet what it carries, so nothing is held back for it.
+    #[serde(default)]
+    pub open: bool,
     /// What it, or a VPN of the chain, wants to know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked: Option<Asked>,
@@ -134,6 +137,10 @@ pub struct Line {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is one thing to say, and they do not exclude each other"
+)]
 pub struct Status {
     pub version: String,
     pub lines: Vec<Line>,
@@ -146,6 +153,9 @@ pub struct Status {
     /// Another program took the guard away since it was switched on. It is back.
     #[serde(default)]
     pub disturbed: bool,
+    /// The files of the service cannot be read. Everything stays stopped until somebody begins empty.
+    #[serde(default)]
+    pub closed: bool,
     /// The system could not be arranged as asked.
     pub problem: Option<String>,
 }

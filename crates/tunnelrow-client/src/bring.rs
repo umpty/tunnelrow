@@ -27,6 +27,8 @@ pub struct LeftOut {
     pub key: String,
     pub value: String,
     pub script: bool,
+    /// Nobody here knows what it means.
+    pub unknown: bool,
 }
 
 /// How the VPNs are named and what happens to one that has the same name.
@@ -56,6 +58,7 @@ fn one(found: &Found, wish: &Wish<'_>) -> anyhow::Result<(Profile, Vec<LeftOut>)
         key: left.key,
         value: left.value,
         script: left.why == Why::Script,
+        unknown: false,
     });
     Ok((read.profile, left_out.collect()))
 }

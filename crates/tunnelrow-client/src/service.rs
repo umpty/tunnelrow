@@ -1,6 +1,5 @@
 //! Asking the service.
 
-#[cfg(unix)]
 use crate::places;
 use anyhow::{Context, bail};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -14,6 +13,17 @@ use zeroize::Zeroizing;
 #[error("the service of tunnelrow does not run. Install it with: sudo tunnelrow service install")]
 struct NotThere;
 
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the service of tunnelrow does not run and holds the internet closed. Start it with: sudo tunnelrow service install, or open it with: sudo tunnelrow service open"
+)]
+struct Held;
+
+/// True when the firewall holds something back, whether the service answers or not.
+pub fn holds() -> bool {
+    places::held().exists()
+}
+
 /// True when there is no service at all, which is not the same as one that fails.
 pub fn missing(error: &anyhow::Error) -> bool {
     error.is::<NotThere>()
@@ -21,9 +31,12 @@ pub fn missing(error: &anyhow::Error) -> bool {
 
 #[cfg(unix)]
 const PATIENCE: Duration = Duration::from_secs(60);
+/// What a window asks all the time takes no time in the service.
+#[cfg(unix)]
+const LOOK: Duration = Duration::from_secs(5);
 
 #[cfg(unix)]
-fn connect() -> anyhow::Result<std::os::unix::net::UnixStream> {
+fn connect(patience: Duration) -> anyhow::Result<std::os::unix::net::UnixStream> {
     use std::io::ErrorKind;
     let stream = match std::os::unix::net::UnixStream::connect(places::socket()) {
         Ok(stream) => stream,
@@ -33,14 +46,19 @@ fn connect() -> anyhow::Result<std::os::unix::net::UnixStream> {
                 ErrorKind::NotFound | ErrorKind::ConnectionRefused
             ) =>
         {
-            return Err(NotThere.into());
+            return Err(if holds() {
+                Held.into()
+            } else {
+                NotThere.into()
+            });
         }
         Err(error) if error.kind() == ErrorKind::PermissionDenied => {
             bail!("the service of tunnelrow belongs to another user of this machine")
         }
         Err(error) => return Err(error).context("the service of tunnelrow cannot be reached"),
     };
-    stream.set_read_timeout(Some(PATIENCE))?;
+    stream.set_read_timeout(Some(patience))?;
+    stream.set_write_timeout(Some(patience))?;
     Ok(stream)
 }
 
@@ -50,6 +68,13 @@ fn connect() -> anyhow::Result<std::net::TcpStream> {
 }
 
 pub fn ask(request: &Request) -> anyhow::Result<Reply> {
+    #[cfg(unix)]
+    let mut stream = connect(if matches!(request, Request::Status {}) {
+        LOOK
+    } else {
+        PATIENCE
+    })?;
+    #[cfg(not(unix))]
     let mut stream = connect()?;
     let mut line = Zeroizing::new(serde_json::to_vec(request)?);
     line.push(b'\n');
@@ -57,7 +82,8 @@ pub fn ask(request: &Request) -> anyhow::Result<Reply> {
     let mut answer = Vec::new();
     BufReader::new(stream)
         .take(LONGEST_LINE)
-        .read_until(b'\n', &mut answer)?;
+        .read_until(b'\n', &mut answer)
+        .context("the service of tunnelrow does not answer")?;
     if answer.is_empty() {
         bail!(
             "the service of tunnelrow did not answer. It serves the user who installed it, and root"

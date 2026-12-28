@@ -34,3 +34,9 @@ pub fn run() -> PathBuf {
 pub fn socket() -> PathBuf {
     run().join("control")
 }
+
+/// There while the firewall holds something back, also when the service is dead. Everybody can see it, and it goes
+/// away with the firewall when the machine starts again.
+pub fn held() -> PathBuf {
+    run().join("held")
+}

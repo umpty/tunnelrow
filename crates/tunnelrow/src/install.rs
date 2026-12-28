@@ -1,5 +1,6 @@
 //! Putting the service in place and taking it away.
 
+use crate::store::Store;
 use anyhow::{Context, bail, ensure};
 use std::fs;
 use std::io::ErrorKind;
@@ -11,7 +12,8 @@ use tunnelrow_system::command::run;
 use tunnelrow_system::journal::{Journal, write_whole};
 use tunnelrow_system::platform::{self, System};
 
-const PATIENCE: Duration = Duration::from_secs(15);
+/// Longer than the system gives a service to stop.
+const PATIENCE: Duration = Duration::from_secs(20);
 #[cfg(target_os = "macos")]
 const LABEL: &str = "system/io.github.umpty.tunnelrow";
 #[cfg(not(target_os = "macos"))]
@@ -28,7 +30,7 @@ fn root() -> anyhow::Result<()> {
 #[cfg(target_os = "macos")]
 fn description(owner: u32) -> String {
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>io.github.umpty.tunnelrow</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>{}</string>\n\t\t<string>service</string>\n\t\t<string>run</string>\n\t\t<string>--owner</string>\n\t\t<string>{owner}</string>\n\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>KeepAlive</key>\n\t<true/>\n\t<key>ThrottleInterval</key>\n\t<integer>1</integer>\n\t<key>ProcessType</key>\n\t<string>Interactive</string>\n\t<key>StandardErrorPath</key>\n\t<string>/Library/Logs/tunnelrow.log</string>\n</dict>\n</plist>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>io.github.umpty.tunnelrow</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>{}</string>\n\t\t<string>service</string>\n\t\t<string>run</string>\n\t\t<string>--owner</string>\n\t\t<string>{owner}</string>\n\t</array>\n\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>KeepAlive</key>\n\t<true/>\n\t<key>ThrottleInterval</key>\n\t<integer>1</integer>\n\t<key>ExitTimeOut</key>\n\t<integer>10</integer>\n\t<key>ProcessType</key>\n\t<string>Interactive</string>\n\t<key>StandardErrorPath</key>\n\t<string>/Library/Logs/tunnelrow.log</string>\n</dict>\n</plist>\n",
         places::PROGRAM
     )
 }
@@ -36,7 +38,7 @@ fn description(owner: u32) -> String {
 #[cfg(not(target_os = "macos"))]
 fn description(owner: u32) -> String {
     format!(
-        "[Unit]\nDescription=tunnelrow\nDefaultDependencies=no\nRequiresMountsFor=/var/lib/tunnelrow /usr/local/libexec\nAfter=systemd-modules-load.service systemd-sysctl.service\nWants=network-pre.target\nBefore=network-pre.target shutdown.target\nConflicts=shutdown.target\nStartLimitIntervalSec=0\n\n[Service]\nType=notify\nNotifyAccess=main\nTimeoutStartSec=30\nExecStart={} service run --owner {owner}\nRestart=always\nRestartSec=1\nCapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_KILL\nNoNewPrivileges=yes\nProtectSystem=no\nProtectHome=yes\nRestrictSUIDSGID=yes\nMemoryDenyWriteExecute=yes\nLockPersonality=yes\nUMask=0077\n\n[Install]\nWantedBy=multi-user.target\n",
+        "[Unit]\nDescription=tunnelrow\nDefaultDependencies=no\nRequiresMountsFor=/var/lib/tunnelrow /usr/local/libexec\nAfter=systemd-modules-load.service systemd-sysctl.service\nWants=network-pre.target\nBefore=network-pre.target shutdown.target\nConflicts=shutdown.target\nStartLimitIntervalSec=0\n\n[Service]\nType=notify\nNotifyAccess=main\nTimeoutStartSec=30\nTimeoutStopSec=10\nExecStart={} service run --owner {owner}\nRestart=always\nRestartSec=1\nCapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_KILL\nNoNewPrivileges=yes\nProtectSystem=no\nProtectHome=yes\nRestrictSUIDSGID=yes\nMemoryDenyWriteExecute=yes\nLockPersonality=yes\nUMask=0077\n\n[Install]\nWantedBy=multi-user.target\n",
         places::PROGRAM
     )
 }
@@ -139,10 +141,12 @@ pub(crate) fn install(owner: u32) -> anyhow::Result<()> {
     copy_program()?;
     write_whole(Path::new(places::SERVICE), description(owner).as_bytes())?;
     fs::set_permissions(places::SERVICE, fs::Permissions::from_mode(0o644))?;
+    // One that was killed leaves its socket behind.
+    remove(&places::socket())?;
     start()?;
     wait(
         "the service was started and does not answer. Its log says why",
-        || places::socket().exists(),
+        || tunnelrow_client::service::status().is_ok(),
     )
 }
 
@@ -178,10 +182,34 @@ pub(crate) fn repair() -> anyhow::Result<()> {
     root()?;
     let state = places::state();
     if !state.exists() {
-        return Ok(());
+        if !platform::has_guard() {
+            return remove(&places::held());
+        }
+        fs::DirBuilder::new().mode(0o700).create(&state)?;
     }
     let _lock = crate::threads::only_one(&state.join("lock"))
         .context("it takes care of the network itself. Use: tunnelrow off --all")?;
     platform::recover(Journal::open(state.join("changes.json"))?, false)?;
-    Ok(())
+    remove(&places::held())
+}
+
+/// The way out for somebody whose traffic is held by a service that does not answer: it stops, every VPN is switched
+/// off, and the network is as it was.
+pub(crate) fn open() -> anyhow::Result<()> {
+    root()?;
+    stop()?;
+    // A service that hangs is ended by the system, which takes a moment.
+    let lock = places::state().join("lock");
+    if lock.exists() {
+        wait("the service does not stop", || {
+            crate::threads::only_one(&lock).is_ok()
+        })?;
+    }
+    if let Ok(mut store) = Store::open(places::state()) {
+        // Otherwise the next service would hold the traffic again at once.
+        store
+            .switch(Vec::new())
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+    }
+    repair()
 }
