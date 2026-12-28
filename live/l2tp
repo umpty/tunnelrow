@@ -286,7 +286,7 @@ if [ -n "$program" ]; then
   has "large packets go through it" yes "$(reach -s 1360 -M do 10.255.255.0)"
   reader=$(pgrep -f 'service [s]peak')
   has "one process speaks with the server" 1 "$(wc -w <<< "$reader")"
-  has "it has a user of its own" 19520000 "$(ps -o uid= -p "$reader")"
+  has "it has a user of its own" 1952 "$(ps -o uid= -p "$reader")"
   has "a filter for calls and no rights" "2 0000000000000000" "$(awk '/^(CapEff|Seccomp):/ { a[$1] = $2 } END { print a["Seccomp:"], a["CapEff:"] }' "/proc/$reader/status")"
   has "no more threads than it may have" yes "$(awk '/^Threads/ { print $2 <= 8 ? "yes" : $2 }' "/proc/$reader/status")"
   has "it needs less than a tenth of its memory" yes "$(awk '/^VmData/ { print $2 < 26000 ? "yes" : $2 }' "/proc/$reader/status")"
