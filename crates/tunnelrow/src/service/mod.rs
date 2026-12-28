@@ -110,6 +110,8 @@ pub(crate) struct Service {
     nodes: BTreeMap<Name, Node>,
     /// Those that are off already and still say goodbye.
     leaving: Vec<apart::Leaving>,
+    /// The service ends, and changes nothing any more except at its very end.
+    stopping: bool,
     device: Option<Device>,
     reader: Option<JoinHandle<()>>,
     system: Option<System>,
@@ -156,6 +158,7 @@ impl Service {
             engine: Engine::default(),
             nodes: BTreeMap::new(),
             leaving: Vec::new(),
+            stopping: false,
             device: None,
             reader: None,
             system: None,
@@ -458,6 +461,7 @@ impl Service {
 
     /// Gives those that say goodbye the time for it, when nothing else is left to do.
     fn farewell(&mut self, events: &Receiver<Event>) {
+        self.stopping = true;
         while !self.leaving.is_empty() {
             if let Ok(event @ (Event::Far(_) | Event::Did { .. })) = events.recv_timeout(TICK) {
                 self.take(event, &mut false);

@@ -1786,6 +1786,7 @@ dependencies = [
  "smoltcp",
  "tunnelrow-core",
  "tunnelrow-ipsec",
+ "tunnelrow-openvpn",
 ]
 
 [[package]]

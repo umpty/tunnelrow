@@ -223,7 +223,8 @@ impl Service {
     pub(super) fn gone(&mut self, gone: impl Fn(&Leaving) -> bool) {
         let before = self.leaving.len();
         self.leaving.retain(|one| !gone(one));
-        if self.leaving.len() < before && !self.nodes.is_empty() {
+        let holds = !self.nodes.is_empty() || self.guarded;
+        if self.leaving.len() < before && holds && !self.stopping {
             self.report(Self::arrange);
         }
     }

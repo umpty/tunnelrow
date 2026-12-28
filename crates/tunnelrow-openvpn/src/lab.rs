@@ -4,6 +4,7 @@
 use crate::channel::{ACK, CONTROL, RESET_CLIENT, RESET_CLIENT_OWN, RESET_SERVER};
 use crate::data::{Cipher, Keys};
 use crate::keys::{self, Block, Chosen};
+use crate::session::PING;
 use crate::wrap::{HEAD, Wrap};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -70,6 +71,8 @@ pub struct Server {
     pub said: Vec<String>,
     /// Bytes that it says right after the agreement instead of a proper answer.
     pub nonsense: Option<Vec<u8>>,
+    /// It says nothing at all.
+    pub asleep: bool,
 }
 
 struct Client {
@@ -120,15 +123,28 @@ impl Server {
             packets: Vec::new(),
             said: Vec::new(),
             nonsense: None,
+            asleep: false,
         }
     }
 
     /// Takes a datagram and gives those that go back.
     pub fn take(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
+        if self.asleep {
+            return Vec::new();
+        }
         let kind = data.first().map_or(0, |first| first >> 3);
         if matches!(kind, 6 | 9) {
             let keys = self.client.as_mut().and_then(|client| client.keys.as_mut());
-            self.packets.extend(keys.and_then(|keys| keys.open(data)));
+            let Some((keys, packet)) = keys.and_then(|keys| {
+                let packet = keys.open(data)?;
+                Some((keys, packet))
+            }) else {
+                return Vec::new();
+            };
+            if packet == PING {
+                return keys.seal(&PING).into_iter().collect();
+            }
+            self.packets.push(packet);
             return Vec::new();
         }
         if matches!(kind, RESET_CLIENT | RESET_CLIENT_OWN) {

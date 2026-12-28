@@ -10,9 +10,11 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 use tunnelrow_core::packet::{self, End, Kind, UDP};
+use tunnelrow_openvpn::lab as openvpn;
 
 pub const WHO: u16 = 7;
 pub const PORT: u16 = 51_820;
+pub const OPENVPN: u16 = 1194;
 const DNS: u16 = 53;
 const MOST: usize = 2048;
 
@@ -27,13 +29,24 @@ pub fn keys(seed: u8) -> (String, String) {
     )
 }
 
-enum Speech {
+enum Tunnel {
     WireGuard(Box<Tunn>),
+    OpenVpn(Box<openvpn::Server>),
     L2tp(Box<Gateway>),
 }
 
+impl Tunnel {
+    fn listens(&self, port: u16) -> bool {
+        match self {
+            Self::WireGuard(_) => port == PORT,
+            Self::OpenVpn(_) => port == OPENVPN,
+            Self::L2tp(_) => matches!(port, 500 | 4500),
+        }
+    }
+}
+
 struct Server {
-    speech: Speech,
+    tunnel: Tunnel,
     /// Addresses of this server on the internet.
     addresses: Vec<IpAddr>,
     /// Addresses that it gave to the client.
@@ -108,7 +121,7 @@ impl World {
             Some(Arc::new(limiter)),
         );
         self.servers.push(Server {
-            speech: Speech::WireGuard(Box::new(tunnel)),
+            tunnel: Tunnel::WireGuard(Box::new(tunnel)),
             addresses: addresses(setup.addresses),
             clients: addresses(setup.clients),
             peer: None,
@@ -119,7 +132,7 @@ impl World {
     /// A server for L2TP over `IPsec`, and the address that it gives to its client.
     pub fn gateway(&mut self, address: &str, client: Ipv4Addr, dns: Ipv4Addr) {
         self.servers.push(Server {
-            speech: Speech::L2tp(Box::new(Gateway::new(client, dns))),
+            tunnel: Tunnel::L2tp(Box::new(Gateway::new(client, dns))),
             addresses: addresses(&[address]),
             clients: vec![client.into()],
             peer: None,
@@ -131,7 +144,7 @@ impl World {
     pub fn with_gateway(&mut self, act: impl FnOnce(&mut Gateway) -> Said) -> Vec<Vec<u8>> {
         let mut back = Vec::new();
         for at in 0..self.servers.len() {
-            if let Speech::L2tp(gateway) = &mut self.servers[at].speech {
+            if let Tunnel::L2tp(gateway) = &mut self.servers[at].tunnel {
                 for (port, data) in act(gateway).datagrams {
                     self.answer(at, port, &data, &mut back);
                 }
@@ -139,6 +152,28 @@ impl World {
             }
         }
         back
+    }
+
+    /// Adds a server of `OpenVPN`. Gives the file for its client.
+    pub fn openvpn(&mut self, address: &str, client: &str, push: &str) -> String {
+        let papers = openvpn::Papers::new("server.example");
+        let server = openvpn::Server::new(&openvpn::Setup {
+            certificate: &papers.certificate,
+            key: &papers.key,
+            hidden: None,
+            push,
+        });
+        self.servers.push(Server {
+            tunnel: Tunnel::OpenVpn(Box::new(server)),
+            addresses: addresses(&[address]),
+            clients: addresses(&[client]),
+            peer: None,
+            awake: true,
+        });
+        format!(
+            "client\ndev tun\nremote {address} {OPENVPN} udp\nremote-cert-tls server\nup /usr/bin/false\n<ca>\n{}</ca>\n",
+            papers.authority
+        )
     }
 
     pub fn name(&mut self, name: &str, address: &str) {
@@ -213,17 +248,19 @@ impl World {
             return;
         }
         match packet::kind(&bytes, &parsed) {
-            Some(Kind::Ports(from, port @ (PORT | 500 | 4500))) if parsed.protocol == UDP => {
+            Some(Kind::Ports(from, port))
+                if parsed.protocol == UDP && self.servers[at].tunnel.listens(port) =>
+            {
                 if let Some(data) = packet::datagram_data(&bytes, &parsed) {
                     let peer = SocketAddr::new(parsed.source, from);
-                    if let Speech::L2tp(gateway) = &mut self.servers[at].speech {
+                    if let Tunnel::L2tp(gateway) = &mut self.servers[at].tunnel {
                         let said = gateway.take(port, data, Instant::now());
                         self.servers[at].peer = Some((parsed.destination, peer));
                         for (port, data) in said.datagrams {
                             self.answer(at, port, &data, back);
                         }
                         for inner in said.packets {
-                            self.leave(at, inner, back);
+                            self.leave_server(at, inner, back);
                         }
                         return;
                     }
@@ -246,12 +283,16 @@ impl World {
 
     fn enter_tunnel(&mut self, at: usize, bytes: &[u8], back: &mut Vec<Vec<u8>>) {
         let mut buffer = [0; MOST];
-        let datagrams = match &mut self.servers[at].speech {
-            Speech::WireGuard(tunnel) => match tunnel.encapsulate(bytes, &mut buffer) {
+        let datagrams = match &mut self.servers[at].tunnel {
+            Tunnel::WireGuard(tunnel) => match tunnel.encapsulate(bytes, &mut buffer) {
                 TunnResult::WriteToNetwork(data) => vec![(PORT, data.to_vec())],
                 _ => Vec::new(),
             },
-            Speech::L2tp(gateway) => gateway.enter(bytes).datagrams,
+            Tunnel::OpenVpn(server) => {
+                let data = server.send(bytes);
+                data.map(|data| (OPENVPN, data)).into_iter().collect()
+            }
+            Tunnel::L2tp(gateway) => gateway.enter(bytes).datagrams,
         };
         for (port, data) in datagrams {
             self.answer(at, port, &data, back);
@@ -274,8 +315,20 @@ impl World {
         back: &mut Vec<Vec<u8>>,
     ) {
         let mut buffer = [0; MOST];
+        if let Tunnel::OpenVpn(server) = &mut self.servers[at].tunnel {
+            let answers = server.take(&data);
+            let packets = std::mem::take(&mut server.packets);
+            self.servers[at].peer = Some(peer);
+            for answer in answers {
+                self.answer(at, OPENVPN, &answer, back);
+            }
+            for packet in packets {
+                self.leave_server(at, packet, back);
+            }
+            return;
+        }
         loop {
-            let Speech::WireGuard(tunnel) = &mut self.servers[at].speech else {
+            let Tunnel::WireGuard(tunnel) = &mut self.servers[at].tunnel else {
                 return;
             };
             match tunnel.decapsulate(None, &data, &mut buffer) {
@@ -288,15 +341,15 @@ impl World {
                 TunnResult::WriteToTunnelV4(inner, _) | TunnResult::WriteToTunnelV6(inner, _) => {
                     let inner = inner.to_vec();
                     self.servers[at].peer = Some(peer);
-                    return self.leave(at, inner, back);
+                    return self.leave_server(at, inner, back);
                 }
                 _ => return,
             }
         }
     }
 
-    /// Lets a packet of a client out, with the address of the server.
-    fn leave(&mut self, at: usize, mut inner: Vec<u8>, back: &mut Vec<Vec<u8>>) {
+    /// A packet of a client comes out at a server and goes on with the address of that.
+    fn leave_server(&mut self, at: usize, mut inner: Vec<u8>, back: &mut Vec<Vec<u8>>) {
         let Some(parsed) = packet::parse(&inner) else {
             return;
         };
@@ -304,14 +357,11 @@ impl World {
             return;
         }
         let own = self.servers[at].addresses.iter().copied();
-        let Some(own) = own
-            .into_iter()
-            .find(|own| own.is_ipv6() == parsed.source.is_ipv6())
-        else {
-            return;
-        };
-        packet::readdress(&mut inner, &parsed, End::Source, own);
-        self.travel(inner, back);
+        let same = |own: &IpAddr| own.is_ipv6() == parsed.source.is_ipv6();
+        if let Some(own) = own.into_iter().find(same) {
+            packet::readdress(&mut inner, &parsed, End::Source, own);
+            self.travel(inner, back);
+        }
     }
 
     /// Every other address is a host that says who asked.

@@ -8,11 +8,12 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[package.metadata.cargo-machete]
+# It is called md5 in the code.
+ignored = ["md-5"]
+
 [lints]
 workspace = true
-
-[package.metadata.cargo-machete]
-ignored = ["md-5"]
 
 [features]
 # Only for tests: a server.
