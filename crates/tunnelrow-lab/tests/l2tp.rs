@@ -495,6 +495,26 @@ mod l2tp {
     }
 
     #[test]
+    fn a_server_that_takes_only_one_port_is_tried_again() {
+        let mut lab = Lab::new();
+        let id = lab.add(known(SECRET, PASSWORD), None);
+        assert_eq!(lab.state(id), State::Up);
+        let mut output = Vec::new();
+        lab.engine.close(id, lab.now, &mut output);
+        lab.carry(output);
+        lab.engine.remove(id);
+        lab.change(|gateway| gateway.strict = true);
+        let id = lab.add(known(SECRET, PASSWORD), None);
+        lab.wait(Duration::from_secs(20));
+        // Neither the secret nor the ciphers are wrong, and nobody is asked for anything.
+        assert_eq!(lab.state(id), State::Lost);
+        assert_eq!(lab.asks(), None);
+        lab.change(Gateway::lets_go);
+        lab.wait(Duration::from_secs(40));
+        assert_eq!(lab.state(id), State::Up);
+    }
+
+    #[test]
     fn it_calls_itself_as_the_user_wants() {
         for own in ["office", "eva@example.com"] {
             let named = L2tp {

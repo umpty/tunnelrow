@@ -348,3 +348,125 @@ impl Tunnel {
         self.waiting.is_empty()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A control message of a server.
+    fn say(tunnel: u16, number: u16, heard: u16, values: &[(u16, &[u8])]) -> Vec<u8> {
+        let mut data = vec![0xc8, 2, 0, 0];
+        for value in [tunnel, 0, number, heard] {
+            data.extend(value.to_be_bytes());
+        }
+        for (kind, value) in values {
+            put(&mut data, *kind, value);
+        }
+        let length = u16::try_from(data.len()).unwrap();
+        data[2..4].copy_from_slice(&length.to_be_bytes());
+        data
+    }
+
+    fn take(tunnel: &mut Tunnel, data: &[u8], now: Instant) -> (usize, Vec<Event>) {
+        let mut events = Vec::new();
+        tunnel.take(data, now, &mut events);
+        let sent = |event: &Event| matches!(event, Event::Send(_));
+        let count = events.iter().filter(|event| sent(event)).count();
+        events.retain(|event| !sent(event));
+        (count, events)
+    }
+
+    fn open(now: Instant) -> Tunnel {
+        let mut tunnel = Tunnel::new(now, &mut Vec::new());
+        let ours = tunnel.ours.0;
+        let started = say(ours, 0, 1, &[(0, &[0, 2]), (9, &[0, 7])]);
+        // The connection and the call go out together.
+        assert_eq!(take(&mut tunnel, &started, now).0, 2);
+        let called = say(ours, 1, 3, &[(0, &[0, 11]), (14, &[0, 9])]);
+        let (sent, events) = take(&mut tunnel, &called, now);
+        assert_eq!(sent, 1);
+        assert!(matches!(events[..], [Event::Open]));
+        tunnel
+    }
+
+    #[test]
+    fn a_server_may_refuse_the_tunnel_or_the_call() {
+        let now = Instant::now();
+        for (values, wanted) in [
+            (vec![(0, &[0, 4][..]), (1, &[0, 5])], Fault::Refused(5)),
+            (vec![(0, &[0, 4][..])], Fault::Ended),
+            (
+                vec![(0, &[0, 2][..]), (9, &[0, 7]), (11, &[1, 2, 3])],
+                Fault::TunnelPassword,
+            ),
+        ] {
+            let mut tunnel = Tunnel::new(now, &mut Vec::new());
+            let data = say(tunnel.ours.0, 0, 1, &values);
+            let (sent, events) = take(&mut tunnel, &data, now);
+            assert_eq!(sent, 1, "it is confirmed");
+            assert!(matches!(&events[..], [Event::Down(fault)] if *fault == wanted));
+        }
+        let mut tunnel = open(now);
+        let data = say(tunnel.ours.0, 2, 4, &[(0, &[0, 14]), (1, &[0, 3])]);
+        let (_, events) = take(&mut tunnel, &data, now);
+        assert!(matches!(events[..], [Event::Down(Fault::Ended)]));
+    }
+
+    #[test]
+    fn data_comes_in_every_shape() {
+        let now = Instant::now();
+        let mut tunnel = open(now);
+        let ([a, b], [c, d]) = (tunnel.ours.0.to_be_bytes(), tunnel.ours.1.to_be_bytes());
+        assert_eq!(tunnel.frame(b"x").unwrap(), [0, 2, 0, 7, 0, 9, b'x']);
+        for data in [
+            &[0, 2, a, b, c, d, b'y'][..],
+            &[0x40, 2, 0, 9, a, b, c, d, b'y', 0, 0],
+            &[2, 2, a, b, c, d, 0, 1, 0, b'y'],
+        ] {
+            let (_, events) = take(&mut tunnel, data, now);
+            assert!(matches!(&events[..], [Event::Frame(frame)] if frame == b"y"));
+        }
+        assert_eq!(tunnel.frame(b"x").unwrap().len(), 7);
+        let numbered = [8, 2, a, b, c, d, 0, 0, 0, 0, b'y'];
+        assert_eq!(take(&mut tunnel, &numbered, now).1.len(), 1);
+        // A server that counts wants to be answered in kind.
+        for number in 0..2 {
+            let sent = tunnel.frame(b"x").unwrap();
+            assert_eq!(sent[..], [8, 2, 0, 7, 0, 9, 0, number, 0, 0, b'x']);
+        }
+        for bad in [
+            &[][..],
+            &[0, 3, a, b, c, d, b'y'],
+            &[0, 2, a, b, c, d ^ 1, b'y'],
+            &[0, 2, a ^ 1, b, c, d, b'y'],
+            &[0x40, 2, 0, 99, a, b, c, d, b'y'],
+            &[2, 2, a, b, c, d, 0, 99, b'y'],
+            &[0xc8, 2, 0, 12, a, b],
+        ] {
+            let (sent, events) = take(&mut tunnel, bad, now);
+            assert_eq!((sent, events.len()), (0, 0), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_silent_server_is_asked_and_then_given_up() {
+        let now = Instant::now();
+        let mut tunnel = open(now);
+        let heard = say(tunnel.ours.0, 2, 4, &[]);
+        take(&mut tunnel, &heard, now);
+        assert!(tunnel.heard_all());
+        let (mut asked, mut down) = (0, false);
+        for second in 0..120 {
+            let mut events = Vec::new();
+            tunnel.tick(now + Duration::from_secs(second), &mut events);
+            asked += usize::from(matches!(events.first(), Some(Event::Send(_))));
+            down |= matches!(events.first(), Some(Event::Down(Fault::Silent)));
+        }
+        assert_eq!(asked, usize::try_from(TRIES).unwrap());
+        assert!(down);
+        // An old message is confirmed again and does nothing.
+        let old = say(tunnel.ours.0, 0, 1, &[(0, &[0, 2]), (9, &[0, 7])]);
+        let (sent, events) = take(&mut tunnel, &old, now);
+        assert_eq!((sent, events.len()), (1, 0));
+    }
+}

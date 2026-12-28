@@ -66,6 +66,8 @@ pub struct Gateway {
     closed: Option<u16>,
     /// How often it still refuses the right password, because it holds an old connection.
     pub busy: u8,
+    /// Only takes the usual port of the client.
+    pub strict: bool,
     /// Only knows what was usual long ago.
     pub old: bool,
     /// Answers the first message with this refusal.
@@ -119,6 +121,7 @@ impl Gateway {
             port: 1701,
             closed: None,
             busy: 0,
+            strict: false,
             old: false,
             refuses: None,
             identity: Vec::new(),
@@ -462,6 +465,10 @@ impl Gateway {
             return None;
         }
         let payloads = wire::chain(8, &plain)?;
+        if self.strict && body(&payloads, 5)?[2..4] != 1701_u16.to_be_bytes() {
+            let refused = [&DOMAIN[..], &[3, 0, 0, 18]].concat();
+            return Some(self.inform(11, refused)[4..].to_vec());
+        }
         let (offer, nonce) = (body(&payloads, 1)?, body(&payloads, 10)?);
         let mut chosen = {
             let (id, wanted) = self.wanted();
