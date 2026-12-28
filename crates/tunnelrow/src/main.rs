@@ -281,6 +281,7 @@ fn service(order: ServiceOrder) -> anyhow::Result<()> {
         ServiceOrder::Install { owner } => install::install(install::owner(owner)?),
         ServiceOrder::Uninstall { forget } => install::uninstall(forget),
         ServiceOrder::Repair => install::repair(),
+        ServiceOrder::Open => install::open(),
         ServiceOrder::Run { owner } => {
             ensure!(nix::unistd::geteuid().is_root(), "the service runs as root");
             service::run(owner)

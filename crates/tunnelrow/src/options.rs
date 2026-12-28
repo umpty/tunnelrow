@@ -165,6 +165,8 @@ pub(crate) enum ServiceOrder {
     },
     /// Put the network back after a crash, when the service does not run
     Repair,
+    /// Stop the service, switch every VPN off, and let all traffic go directly
+    Open,
     /// Run it here. The system does this
     Run {
         #[arg(long)]

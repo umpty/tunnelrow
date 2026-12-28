@@ -59,6 +59,8 @@ tunnelrow which 10.9.4.1
 | `rest <vpn>` | Everything without a rule. Also `direct`, `block`, or `own` for what the files say |
 | `which <address>` | Where an address goes, and why |
 
+A network that two VPNs carry is held as long as one of them holds it, also when the other one is set to `never`.
+
 Two VPNs may hand out the same address. When both use the same networks inside, only one of them can have a network: the rules say which.
 
 ### One VPN through another
@@ -76,9 +78,9 @@ A VPN can be in several chains when it has the same VPN before it in each of the
 
 What belongs in a VPN that is on does not leave in another way. That holds when its server disappears, when the service crashes, stops or is updated, for IPv6 and for the DNS. The traffic waits until the VPN is back, or until you switch it off. Your own local network stays reachable. On Linux and macOS a test captures the packets on the wire for each of these.
 
-The system starts the service again after a crash. When it cannot read its own files it does not know what may leave: everything stays stopped, and `tunnelrow status` says why.
+The system starts the service again after a crash. When it cannot read its own files, or they are gone, it does not know what may leave: everything stays stopped, and `tunnelrow status` says why.
 
-Only `off`, `service uninstall` and `service repair` take the protection away. The service looks every few seconds whether another program did, puts it back and says so. It cannot do that while it does not run itself.
+Only `off`, `service open`, `service repair` and `service uninstall` take the protection away. The service looks every few seconds whether another program did, puts it back and says so. It cannot do that while it does not run itself.
 
 On macOS the protection is part of the packet filter that is built in. If you have rules of your own there that let traffic pass before it, or that replace the usual ones, a VPN is refused and your rules stay as they are. Switching a VPN on ends connections that the packet filter remembers.
 
@@ -90,17 +92,23 @@ On macOS the protection is part of the packet filter that is built in. If you ha
 | `always` | Stopped | Stopped |
 | `never` | Directly | As if it were not there |
 
-If the service does not come back, this puts the network as it was:
+If the service does not come back, what belongs in a VPN stays stopped. This puts the network as it was:
 
 ```sh
 sudo tunnelrow service repair
 ```
+
+It looks at the system itself, so it also works when files of tunnelrow are lost, and it fails and names what is left if anything is. The service stays stopped until the machine starts again or you run `service install`. `service open` does the same and also switches every VPN off.
+
+**The name of a VPN server can be seen** by the network that you are on. When a file names its server by a name and not by an address, somebody has to say what the address is before there is a VPN. The service asks the DNS server of your network for that one name, only while that VPN connects. No other program can use that way out.
 
 **When the machine starts**, there is no protection until the service runs. On Linux the system waits for it before it brings up the network, when that is done by a program that keeps to `network-pre.target`, as NetworkManager and systemd-networkd do. On macOS nothing guarantees that order, so programs that start early may send something in the open.
 
 ### Next to other programs
 
 A VPN for everything also stops the connection of another VPN program to its own server. Leave one of the two off.
+
+When Linux checks senders strictly (`rp_filter` is 1), the router of your network stays out of every VPN, or it would lose your machine. A machine at work with the same address as your router can then not be reached. `which` and `status` say so.
 
 ### Keys
 

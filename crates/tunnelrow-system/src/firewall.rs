@@ -11,6 +11,9 @@ use tunnelrow_core::plan::{Entry, Way};
 /// The mark on our own packets on Linux.
 pub const MARK: u32 = 0x7472;
 pub const TABLE: &str = "tunnelrow";
+/// The group of the service on macOS, which has no marks. Other programs of root are not in it, so the ways out that
+/// are made for the service are not theirs.
+pub const GROUP: u32 = 5290;
 
 fn stops(entry: &Entry) -> bool {
     entry.guarded && entry.way != Way::Direct
@@ -51,9 +54,9 @@ pub fn pf(arrangement: &Arrangement, interface: &str, link: &Link) -> String {
         let family = if address.is_ipv6() { "inet6" } else { "inet" };
         // A program that speaks a protocol for us runs as this user, and nobody else may use the hole.
         let user = if arrangement.adopted.contains(server) {
-            "nobody"
+            "nobody".to_owned()
         } else {
-            "root"
+            format!("root group {GROUP}")
         };
         let protocol = match server.protocol {
             Protocol::Udp => "udp",
@@ -120,15 +123,16 @@ pub fn nft(arrangement: &Arrangement, interface: &str) -> String {
     for server in &arrangement.servers {
         let (address, port) = (server.address.ip(), server.address.port());
         let family = if address.is_ipv6() { "ip6" } else { "ip" };
+        // The mark alone is not enough: small tools that everybody may start can set one.
         match server.protocol {
             Protocol::Udp => add(format_args!(
-                "meta mark {MARK} {family} daddr {address} udp dport {port} accept"
+                "meta skuid 0 meta mark {MARK} {family} daddr {address} udp dport {port} accept"
             )),
             Protocol::Tcp => add(format_args!(
-                "meta mark {MARK} {family} daddr {address} tcp dport {port} accept"
+                "meta skuid 0 meta mark {MARK} {family} daddr {address} tcp dport {port} accept"
             )),
             Protocol::Esp => add(format_args!(
-                "{family} daddr {address} meta l4proto esp accept"
+                "meta skuid 0 {family} daddr {address} meta l4proto esp accept"
             )),
         }
     }
@@ -137,7 +141,7 @@ pub fn nft(arrangement: &Arrangement, interface: &str) -> String {
     add(format_args!("icmpv6 type {{ 133, 135, 136 }} accept"));
     if takes_all_questions(arrangement) {
         add(format_args!(
-            "meta mark != {MARK} meta l4proto {{ tcp, udp }} th dport {{ 53, 853 }} reject with icmpx admin-prohibited"
+            "meta l4proto {{ tcp, udp }} th dport {{ 53, 853 }} reject with icmpx admin-prohibited"
         ));
     }
     for entry in entries(arrangement) {
@@ -214,7 +218,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{rule} is not in\n{text}"))
         };
         assert!(
-            at("to 203.0.113.1 port 51820 user root")
+            at("to 203.0.113.1 port 51820 user root group 5290")
                 < at("block return out quick inet from any to 0.0.0.0/0")
         );
         assert!(
@@ -225,7 +229,9 @@ mod tests {
         let text = nft(&arrangement(Guard::WhileOn), "tunnelrow0");
         assert!(
             text.contains("ip6 daddr ::/0 reject")
-                && text.contains("meta mark 29810 ip daddr 203.0.113.1 udp dport 51820 accept")
+                && text.contains(
+                    "meta skuid 0 meta mark 29810 ip daddr 203.0.113.1 udp dport 51820 accept"
+                )
         );
     }
 
@@ -244,7 +250,7 @@ mod tests {
         };
         let text = pf(&arrangement, "utun9", &Link::default());
         for line in [
-            "proto tcp from any to 203.0.113.1 port 443 user root no state",
+            "proto tcp from any to 203.0.113.1 port 443 user root group 5290 no state",
             "proto tcp from any to 203.0.113.2 port 443 user nobody no state",
             "proto esp from any to 203.0.113.3 no state",
         ] {
@@ -255,8 +261,8 @@ mod tests {
         }
         let text = nft(&arrangement, "tunnelrow0");
         for line in [
-            "meta mark 29810 ip daddr 203.0.113.2 tcp dport 443 accept",
-            "ip daddr 203.0.113.3 meta l4proto esp accept",
+            "meta skuid 0 meta mark 29810 ip daddr 203.0.113.2 tcp dport 443 accept",
+            "meta skuid 0 ip daddr 203.0.113.3 meta l4proto esp accept",
         ] {
             assert!(text.contains(line), "{line}");
         }

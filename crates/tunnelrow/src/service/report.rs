@@ -1,15 +1,34 @@
 //! What the service says about itself.
 
-use super::{Answer, Condition, Instant, IpAddr, Line, Name, Reply, Service, State, Status};
+use super::{
+    Answer, Condition, Instant, IpAddr, Line, Name, Reply, Service, State, Status, Way, platform,
+};
 use crate::store::StoreError;
 use tunnelrow_core::control::{Asked, Hop};
+use tunnelrow_core::plan::Reason;
 
 /// More networks than this are only counted.
 const SHOWN: usize = 12;
 
 impl Service {
     pub(super) fn which(&self, address: IpAddr) -> Reply {
-        match self.table().find(address) {
+        let table = self.table();
+        if let Some((router, entry)) = self.link.router_in(&table)
+            && router == address
+        {
+            return Reply::Which(Answer {
+                address,
+                network: address.into(),
+                way: if entry.guarded {
+                    Way::Block
+                } else {
+                    Way::Direct
+                },
+                reason: Reason::Router,
+                guarded: entry.guarded,
+            });
+        }
+        match table.find(address) {
             Some(entry) => Reply::Which(Answer {
                 address,
                 network: entry.network,
@@ -102,6 +121,7 @@ impl Service {
             since: last
                 .and_then(|node| node.since)
                 .map(|since| since.elapsed().as_secs()),
+            open: on && networks.is_empty() && condition != Condition::On,
             condition,
             agreed: id
                 .and_then(|id| self.engine.health(id, Instant::now())?.agreed)
@@ -122,6 +142,13 @@ impl Service {
                 .filter(|_| on)
                 .find_map(|hop| self.nodes.get(hop)?.problem.clone())
                 .or_else(|| {
+                    let (arrangement, link) = self.applied.as_ref()?;
+                    let (router, _) = link
+                        .router_in(&arrangement.table)
+                        .filter(|(_, entry)| entry.way == Way::Through(name.clone()))?;
+                    Some(format!("{router} is the router of this network and stays out of this VPN, because this system checks senders strictly (rp_filter)"))
+                })
+                .or_else(|| {
                     let offer = offer.filter(|_| on)?;
                     let carried = |server: &&IpAddr| offer.networks.iter().any(|network| network.contains(*server));
                     let server = offer.dns.iter().find(|server| !carried(server))?;
@@ -132,14 +159,23 @@ impl Service {
 
     /// What is wrong with the whole, the worst first.
     fn trouble(&self) -> Option<String> {
-        let closed = self
-            .store
-            .why_closed()
-            .map(|why| StoreError::Closed(why.clone()).to_string());
+        let closed = self.store.why_closed().map(|why| {
+            let say = if self.held {
+                StoreError::Closed
+            } else {
+                StoreError::Unread
+            };
+            say(why.clone()).to_string()
+        });
+        let asked = "the DNS setting of this machine names tunnelrow, and no VPN wants that. Give it back with: tunnelrow off --all";
         let astray = "a route for everything leads into tunnelrow itself, so no server can be reached. Somebody added it without naming a network card";
         closed
             .or_else(|| self.problem.clone())
             .or_else(|| self.link.astray.then(|| astray.to_owned()))
+            .or_else(|| {
+                let stale = self.system.is_none() && platform::is_asked();
+                stale.then(|| asked.to_owned())
+            })
     }
 
     pub(super) fn status(&self) -> Status {
@@ -161,6 +197,7 @@ impl Service {
             guarded: self.guarded,
             dns_outside: self.dns_outside,
             disturbed: self.disturbed,
+            closed: self.store.why_closed().is_some(),
             problem: self.trouble(),
         }
     }

@@ -41,7 +41,7 @@ In a directory that only root can open: `/var/lib/tunnelrow` on Linux, `/Library
 |---|---|
 | `state.json` | VPNs without keys, rules, chains, and what is switched on. It has a version |
 | `keys.json` | Private and shared keys, for root only |
-| `changes.json` | The journal: what was changed in the system and how to take it back |
+| `changes.json` | The journal: what was changed in the system and how to take it back. A second one is next to the socket |
 
 The socket is `/run/tunnelrow/control` or `/var/run/tunnelrow/control`. One line of JSON is a request, one line is the answer. The types are in `control.rs`.
 
@@ -51,9 +51,20 @@ The socket is `/run/tunnelrow/control` or `/var/run/tunnelrow/control`. One line
 
 **A packet in.** The adapter decrypts and checks it. A datagram for a VPN inside this one goes to that VPN. Anything else has to be the answer to a flow that went out through the same VPN, or it is dropped.
 
-**Switching on.** The state is written, the table is made, then in this order: journal, firewall, interface, routes, DNS. If one fails, everything goes back to what it was. The traffic is held from the first moment, also while the VPN still connects.
+**Switching on.** The state is written, the table is made, then in this order: firewall, journal, interface, routes, DNS. The firewall is first because it is found again without the journal, and because a full disk must not keep it away. If one fails, everything goes back to what it was. The traffic is held from the first moment, also while the VPN still connects.
 
-**A crash.** The interface goes away with the process, and its routes with it. The firewall stays. The system starts the service again, which first takes back what the journal names, except the firewall, and then switches on what was on.
+**A crash.** The interface goes away with the process, and its routes with it. The firewall stays. The system starts the service again, which first takes back what it finds, except the firewall, and then switches on what was on.
+
+**Putting it back.** `off`, `service repair` and `service uninstall` do not trust the journal: it can be lost while the system stays changed. Everything of ours can be told from the rest in the system itself, and is looked for there again at the end.
+
+| | How it is known as ours |
+|---|---|
+| Firewall | The table `inet tunnelrow`, or the anchor `com.apple/tunnelrow` |
+| Rules for routing on Linux | Priority 5280 or 5290 with exactly our words |
+| Routes that stay without the interface | On Linux in table 5290, on macOS the flags 1 and 2 |
+| `/etc/resolv.conf` | Our head line or our DNS address, anywhere in it. The earlier text is in it as remarks, and in the journal |
+
+**What is known.** `state.json` exists from the first start. When it is gone while the journal, the firewall or a key says that there was something, that counts as damaged.
 
 **Another network.** The system says that something changed. The service compares what the network looks like, and when the way out is another one it opens new sockets and agrees on new keys. The table is made again with the networks that the machine is in now.
 
@@ -86,7 +97,9 @@ A private network that the machine is in does not win from the same network of a
 | The machine | The socket of the service | User to root | Orders from another user, floods | The owner only, asked of the system. 16 connections, and 8 more for root, 8 MB per line, a time limit. Typed requests, no command, no path |
 | Traffic | The network | Outside to inside | A hostile access point names local networks, routes or DNS servers | The firewall follows our table and not the routes. Public networks are never local |
 | Traffic | A drop, a crash, a stop or an update | Inside to outside | Packets leave in the open | The firewall, see above. Whatever is not known counts as "stopped" |
-| Traffic | Another program, or a rule of the owner | Beside the service | The firewall is flushed or passed by | It is looked at every few seconds and put back. A VPN is refused when a rule before ours lets traffic pass |
+| The name of a server | A file that names it so | Inside to outside | The network sees which VPN is used | Known and said. Only the service may ask, for that name, while that VPN connects: by user 0 with the mark on Linux, because the mark alone can be set by small tools of every user, and by root with the group 5290 on macOS |
+| Traffic | Another VPN, whose server says what it does not carry | Server to machine | It opens a hole for what the first one carries | What one leaves out goes to the next one that carries it |
+| Traffic | Another program, or a rule of the owner | Beside the service | The firewall is flushed or passed by | It is looked at every few seconds and put back. A VPN is refused when a rule before ours lets traffic pass. When that rule comes later, it is said, and the routes still lead into the VPN |
 | Traffic | A server that sends on to other servers | Server to machine | Holes in the firewall for any address | Two public addresses besides those of the profile, never for the DNS, and only for the user that speaks the protocol |
 | The machine | A VPN server | Server to machine | Connections to services here, answers that nobody asked for, broken packets | Only answers to known flows, of the VPN that was asked. Every length is checked. Limits on flows and pieces |
 | Keys | Files, logs, messages | Root to user | Reading them | One file for root. The types hide themselves. Values of keys are never in a message |

@@ -15,9 +15,9 @@ fn main() {
 mod mac {
     use std::collections::BTreeSet;
     use std::io::{self, BufRead, Write};
-    use std::net::{IpAddr, Ipv6Addr};
+    use std::net::Ipv6Addr;
     use std::sync::mpsc::{Receiver, channel};
-    use tunnelrow_core::packet;
+    use tunnelrow_core::packet::{self, Kind, Parsed};
     use tunnelrow_lab::card::Card;
     use tunnelrow_lab::world::{Setup, World, keys};
 
@@ -68,7 +68,17 @@ mod mac {
         receiver
     }
 
-    fn obey(world: &mut World, seen: &mut BTreeSet<(IpAddr, IpAddr, u8)>, order: &str) {
+    /// The name that a question for a DNS server is about, and the port it came from, which tells programs apart.
+    fn asked(bytes: &[u8], parsed: &Parsed) -> String {
+        let Some(Kind::Ports(port, 53)) = packet::kind(bytes, parsed) else {
+            return String::new();
+        };
+        packet::datagram_data(bytes, parsed)
+            .and_then(tunnelrow_core::dns::question)
+            .map_or_default(|name| format!(" {name} from {port}"))
+    }
+
+    fn obey(world: &mut World, seen: &mut BTreeSet<String>, order: &str) {
         match order.split_whitespace().collect::<Vec<_>>()[..] {
             ["off", server] => world.power(server, false),
             ["on", server] => world.power(server, true),
@@ -148,9 +158,16 @@ mod mac {
                 if let Some(parsed) = packet::parse(bytes) {
                     let link = parsed.destination.is_multicast()
                         || parsed.destination.to_string().ends_with(".255");
-                    let pair = (parsed.source, parsed.destination, parsed.protocol);
-                    if !link && seen.insert(pair) {
-                        say(&format!("wire {} > {} {}", pair.0, pair.1, pair.2));
+                    let text = format!(
+                        "wire {} > {} {}{}",
+                        parsed.source,
+                        parsed.destination,
+                        parsed.protocol,
+                        asked(bytes, &parsed)
+                    );
+                    if !link && !seen.contains(&text) {
+                        say(&text);
+                        seen.insert(text);
                     }
                 }
                 back.extend(world.take(bytes.to_vec()));

@@ -70,6 +70,7 @@ impl Service {
                 since: None,
                 tickets: BTreeMap::new(),
                 running: None,
+                asking: false,
                 turn: 0,
                 opened: BTreeMap::new(),
                 asked: None,
