@@ -71,6 +71,8 @@ pub struct Server {
     pub said: Vec<String>,
     /// Bytes that it says right after the agreement instead of a proper answer.
     pub nonsense: Option<Vec<u8>>,
+    /// It says nothing at all.
+    pub asleep: bool,
 }
 
 struct Client {
@@ -121,11 +123,15 @@ impl Server {
             packets: Vec::new(),
             said: Vec::new(),
             nonsense: None,
+            asleep: false,
         }
     }
 
     /// Takes a datagram and gives those that go back.
     pub fn take(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
+        if self.asleep {
+            return Vec::new();
+        }
         let kind = data.first().map_or(0, |first| first >> 3);
         if matches!(kind, 6 | 9) {
             let keys = self.client.as_mut().and_then(|client| client.keys.as_mut());

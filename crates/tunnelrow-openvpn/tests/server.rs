@@ -176,10 +176,12 @@ mod server {
         let mut lab = Lab::new(PUSH, "");
         lab.settle();
         assert_eq!(lab.state(), State::Up);
+        lab.server.asleep = true;
         lab.pass(31);
         assert_eq!(lab.state(), State::Lost);
         // Nothing was heard for longer than the server allows, so it begins anew.
         lab.pass(40);
+        lab.server.asleep = false;
         lab.pass(3);
         lab.pass(3);
         assert_eq!(lab.state(), State::Up);
