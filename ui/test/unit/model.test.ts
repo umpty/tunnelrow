@@ -119,19 +119,19 @@ describe('notes', () => {
   const say = (news: News) => notes(news).map((note) => note.text);
 
   test('nothing when all is well', () => {
-    expect(say({ version: '1', status, trouble: null })).toEqual([]);
+    expect(say({ version: '1', status, trouble: null, held: false })).toEqual([]);
   });
 
   test('a service that is not there or is old can be installed', () => {
-    const [gone] = notes({ version: '1', status: null, trouble: null });
+    const [gone] = notes({ version: '1', status: null, trouble: null, held: false });
     expect(gone).toMatchObject({ isTrouble: true, action: 'install' });
-    const [old] = notes({ version: '2', status, trouble: null });
+    const [old] = notes({ version: '2', status, trouble: null, held: false });
     expect(old).toMatchObject({ action: 'update' });
   });
 
   test('everything that is wrong', () => {
     const bad = { ...status, network: null, dns_outside: true, problem: 'no way' };
-    expect(say({ version: '1', status: bad, trouble: null })).toEqual([
+    expect(say({ version: '1', status: bad, trouble: null, held: false })).toEqual([
       'no way',
       'No network',
       'DNS goes directly: the VPN names no server',
@@ -231,7 +231,7 @@ test('says what holds the traffic, and what to do about it', () => {
     closed: true,
     problem: 'state.json is damaged',
   };
-  const list = notes({ version: '1.0.0', status, trouble: null });
+  const list = notes({ version: '1.0.0', status, trouble: null, held: false });
   expect(list.map(({ text }) => text)).toEqual([
     'state.json is damaged',
     'Another program took the guard away. It is back',

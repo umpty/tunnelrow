@@ -99,6 +99,7 @@ fn act(name: &str, input: &Value) -> anyhow::Result<Value> {
             )))
         }
         "install" => install().map(|()| Value::Null),
+        "open-internet" => open_internet().map(|()| Value::Null),
         _ => bail!("unknown call"),
     }
 }
@@ -120,7 +121,7 @@ fn news() -> Value {
         Err(error) if service::missing(&error) => (None, None),
         Err(error) => (None, Some(format!("{error:#}"))),
     };
-    json!({ "version": env!("CARGO_PKG_VERSION"), "status": status, "trouble": trouble })
+    json!({ "version": env!("CARGO_PKG_VERSION"), "held": status.is_none() && service::holds(), "status": status, "trouble": trouble })
 }
 
 /// Reads what was dropped or chosen. A path that cannot be read is an outcome like the others.
@@ -198,37 +199,59 @@ fn companion() -> anyhow::Result<PathBuf> {
 /// Asks the system for the password once, and lets the command line install the service.
 #[cfg(unix)]
 fn install() -> anyhow::Result<()> {
+    let owner = nix::unistd::getuid().to_string();
+    as_root(
+        &["service", "install", "--owner", &owner],
+        "install its service",
+        "the service was not installed",
+    )
+}
+
+/// Gives the internet back when the service holds it closed and does not answer.
+#[cfg(unix)]
+pub(crate) fn open_internet() -> anyhow::Result<()> {
+    as_root(
+        &["service", "open"],
+        "open the internet again",
+        "the internet was not opened",
+    )
+}
+
+/// Asks the system for the password once, and lets the command line do something that needs root. `why` is for the
+/// person who is asked.
+#[cfg(unix)]
+fn as_root(arguments: &[&str], why: &str, failed: &str) -> anyhow::Result<()> {
     use std::process::Command;
     let program = companion()?;
-    let owner = nix::unistd::getuid().to_string();
     #[cfg(target_os = "macos")]
     let output = {
-        const SCRIPT: &str = "on run argv\ndo shell script (quoted form of item 1 of argv) & \" service install --owner \" & (quoted form of item 2 of argv) with prompt \"tunnelrow wants to install its service.\" with administrator privileges\nend run";
+        const SCRIPT: &str = "on run argv\nset line to \"\"\nrepeat with part in rest of argv\nset line to line & quoted form of (contents of part) & \" \"\nend repeat\ndo shell script line with prompt \"tunnelrow wants to \" & (item 1 of argv) & \".\" with administrator privileges\nend run";
         Command::new("/usr/bin/osascript")
-            .arg("-e")
-            .arg(SCRIPT)
+            .args(["-e", SCRIPT, why])
             .arg(program)
-            .arg(owner)
+            .args(arguments)
             .output()?
     };
     // Root cannot look inside the mount of an AppImage, so it gets a copy from a place of this user.
     #[cfg(not(target_os = "macos"))]
-    let (_place, program) = outside_mount(program)?;
-    #[cfg(not(target_os = "macos"))]
-    let output = Command::new("pkexec")
-        .arg(program)
-        .args(["service", "install", "--owner", &owner])
-        .output()
-        .context("pkexec")?;
+    let output = {
+        let _ = why;
+        let (_place, program) = outside_mount(program)?;
+        Command::new("pkexec")
+            .arg(program)
+            .args(arguments)
+            .output()
+            .context("pkexec")?
+    };
     if output.status.success() {
         return Ok(());
     }
     let said = String::from_utf8_lossy(&output.stderr);
     // The number of macOS for a dialog that was closed, and that of pkexec.
     if said.contains("-128") || output.status.code() == Some(126) {
-        bail!("the service was not installed");
+        bail!("{failed}");
     }
-    bail!("the service was not installed: {}", shown(said.trim()))
+    bail!("{failed}: {}", shown(said.trim()))
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -240,6 +263,11 @@ fn outside_mount(program: PathBuf) -> anyhow::Result<(Option<tempfile::TempDir>,
     let copy = place.path().join("tunnelrow");
     std::fs::copy(&program, &copy)?;
     Ok((Some(place), copy))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn open_internet() -> anyhow::Result<()> {
+    install()
 }
 
 #[cfg(not(unix))]

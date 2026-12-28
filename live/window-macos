@@ -107,6 +107,15 @@ ask 'keystroke "q" using command down' > /dev/null
 sleep 2
 is "quit ends it" 0 "$(pgrep -x tunnelrow-app | wc -l | awk '{ print $1 }')"
 is "the VPN stays on without the window" 1 "$(tr --json status | python3 -c 'import json, sys; print(sum(line["condition"] == "on" for line in json.load(sys.stdin)["lines"] if line["hops"]))')"
+sudo pkill -STOP -f 'tunnelrow service run'
+open "$app"
+sleep 12
+picture held
+is "the window says who holds the internet" 1 "$(ask 'entire contents of window 1' | grep -c 'holds the internet closed')"
+sudo "$app/Contents/MacOS/tunnelrow" service open
+is "and there is a way out when the service hangs" 10.77.0.2 "$(curl --silent --max-time 5 http://198.51.100.1/)"
+sudo "$app/Contents/MacOS/tunnelrow" service install
+tr on quiet
 is "traffic still goes through it" 203.0.114.1 "$(curl --silent --max-time 5 http://198.51.100.1/)"
 sudo "$app/Contents/MacOS/tunnelrow" service uninstall --forget
 sudo pkill -9 -f "$internet"

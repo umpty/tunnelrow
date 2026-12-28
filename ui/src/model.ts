@@ -147,12 +147,16 @@ function why({ reason, network }: Answer): string {
 export type Note = {
   readonly text: string;
   readonly isTrouble: boolean;
-  readonly action?: 'install' | 'update' | 'empty';
+  readonly action?: 'install' | 'update' | 'empty' | 'open';
 };
 
 /** What has to be known at once, above everything else. */
 export function notes(news: News): readonly Note[] {
   const { status, trouble, version } = news;
+  if (status === null && news.held) {
+    const text = 'tunnelrow does not run and holds the internet closed';
+    return [{ text, isTrouble: true, action: 'open' }];
+  }
   if (status === null) {
     return [{ text: trouble ?? 'The service does not run', isTrouble: true, action: 'install' }];
   }

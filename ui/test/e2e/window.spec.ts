@@ -216,3 +216,13 @@ test('begins empty only when somebody is sure', async ({ page }) => {
   await expect(page.getByText('state.json is damaged')).toBeHidden();
   expect(await asked(page)).toEqual([['all-off', {}]]);
 });
+
+test('opens the internet when the service is dead and holds it', async ({ page }) => {
+  await open(page, 'held');
+  await expect(
+    page.getByText('tunnelrow does not run and holds the internet closed'),
+  ).toBeVisible();
+  await page.getByRole('button', { name: 'Open the internet again' }).click();
+  await expect(page.getByRole('button', { name: 'Install service' })).toBeVisible();
+  expect(await asked(page)).toEqual([['open-internet', {}]]);
+});

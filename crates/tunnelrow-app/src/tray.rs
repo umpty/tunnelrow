@@ -30,11 +30,22 @@ struct Item {
     condition: Condition,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Held {
+    No,
+    /// The service does not answer.
+    Dead,
+    /// The service cannot read its files, which the window explains.
+    Closed,
+}
+
 /// What the menu shows. It is only made again when this changes, because that closes an open menu.
 #[derive(Clone, PartialEq, Eq)]
 struct Shown {
     items: Vec<Item>,
     runs: bool,
+    /// Nothing gets out, and no VPN is why: the service is dead or cannot read its files.
+    held: Held,
 }
 
 impl Shown {
@@ -50,10 +61,20 @@ impl Shown {
         };
         match service::status() {
             Ok(status) => Self {
+                held: if status.closed {
+                    Held::Closed
+                } else {
+                    Held::No
+                },
                 items: status.lines.into_iter().map(item).collect(),
                 runs: true,
             },
             Err(_) => Self {
+                held: if service::holds() {
+                    Held::Dead
+                } else {
+                    Held::No
+                },
                 items: Vec::new(),
                 runs: false,
             },
@@ -76,6 +97,9 @@ impl Shown {
 
     /// In words how it is, for the first line of the menu.
     fn summary(&self) -> String {
+        if self.held != Held::No {
+            return "tunnelrow holds the internet closed".to_owned();
+        }
         if !self.runs {
             return "The service does not run".to_owned();
         }
@@ -92,6 +116,9 @@ impl Shown {
     }
 
     fn look(&self) -> Look {
+        if self.held != Held::No {
+            return Look::Lost;
+        }
         let has = |wanted| self.items.iter().any(|item| item.condition == wanted);
         let broken = [
             Condition::Lost,
@@ -141,6 +168,10 @@ fn menu(app: &AppHandle, shown: &Shown) -> tauri::Result<Menu<Wry>> {
         .enabled(false)
         .build(app)?;
     let mut menu = MenuBuilder::new(app).item(&words);
+    if shown.held == Held::Dead {
+        menu =
+            menu.item(&MenuItemBuilder::with_id("release", "Open the Internet Again").build(app)?);
+    }
     for item in shown.on() {
         menu = menu.item(&entry(app, item)?);
     }
@@ -170,6 +201,17 @@ pub(crate) fn choose(app: &AppHandle, item: &str) {
     let request = match item {
         "open" => return crate::report(crate::show(app)),
         "quit" => return app.exit(0),
+        "release" => {
+            let app = app.clone();
+            std::thread::spawn(move || {
+                // The window says what is wrong, also when this did not work.
+                if crate::calls::open_internet().is_err() {
+                    let window = app.clone();
+                    let _ = app.run_on_main_thread(move || crate::report(crate::show(&window)));
+                }
+            });
+            return;
+        }
         "off" => Request::AllOff {},
         item => {
             let Some(name): Option<Name> =
@@ -210,6 +252,7 @@ pub(crate) fn start(app: &AppHandle) -> tauri::Result<()> {
     let nothing = Shown {
         items: Vec::new(),
         runs: false,
+        held: Held::No,
     };
     let tray = TrayIconBuilder::with_id("tunnelrow")
         .icon_templated(picture(Look::Off)?)
@@ -246,6 +289,7 @@ mod tests {
         Shown {
             items: items.iter().map(item).collect(),
             runs: true,
+            held: Held::No,
         }
     }
 
@@ -265,6 +309,13 @@ mod tests {
         );
         assert!(now.look() == Look::Lost);
         assert_eq!(shown(&all[2..]).summary(), "All off");
+        let dead = Shown {
+            held: Held::Dead,
+            runs: false,
+            items: Vec::new(),
+        };
+        assert_eq!(dead.summary(), "tunnelrow holds the internet closed");
+        assert!(dead.look() == Look::Lost);
         assert!(shown(&all[..1]).look() == Look::On && shown(&all[2..]).look() == Look::Off);
     }
 }

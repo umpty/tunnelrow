@@ -44,7 +44,8 @@ function door({ kind, question }: { kind: string; question: unknown }): void {
               ]),
         ];
   const state = {
-    missing: kind === 'missing',
+    missing: kind === 'missing' || kind === 'held',
+    held: kind === 'held',
     isEmpty: false,
     settings: { rules: [], otherwise: { target: null, guard: null }, chains: [], guards: {} },
   };
@@ -69,6 +70,7 @@ function door({ kind, question }: { kind: string; question: unknown }): void {
         return {
           version: '1.0.0',
           trouble: null,
+          held: state.held,
           status: state.missing
             ? null
             : {
@@ -88,6 +90,9 @@ function door({ kind, question }: { kind: string; question: unknown }): void {
         return null;
       case 'all-off':
         state.isEmpty = true;
+        return null;
+      case 'open-internet':
+        state.held = false;
         return null;
       case 'install':
         state.missing = false;

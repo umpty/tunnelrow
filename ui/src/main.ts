@@ -57,6 +57,7 @@ const actions = {
   install: 'Install service',
   update: 'Update service',
   empty: 'Begin empty',
+  open: 'Open the internet again',
 } as const;
 
 /** The old files are kept, but nothing in the window can bring them back. */
@@ -76,7 +77,13 @@ async function empties(): Promise<void> {
 function note({ text: what, isTrouble, action }: Note): HTMLElement {
   const install =
     action &&
-    button(actions[action], () => void (action === 'empty' ? empties() : desk.act(core.install)));
+    button(
+      actions[action],
+      () =>
+        void (action === 'empty'
+          ? empties()
+          : desk.act(action === 'open' ? core.openInternet : core.install)),
+    );
   if (install) {
     install.dataset['name'] = 'install';
   }

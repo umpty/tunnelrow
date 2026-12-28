@@ -82,6 +82,8 @@ export type Status = z.infer<typeof status>;
 const news = z.object({
   version: z.string(),
   status: status.nullable(),
+  /** The service does not answer, and nothing of what belongs in a VPN gets out. */
+  held: z.boolean().default(false),
   trouble: z.string().nullable(),
 });
 export type News = z.infer<typeof news>;
@@ -168,4 +170,5 @@ export const core = {
   dropped: (paths: readonly string[]) => call(z.array(outcome), 'bring', { paths }),
   pasted: (name: string, text: string) => call(z.array(outcome), 'paste', { name, text }),
   install: () => call(nothing, 'install'),
+  openInternet: () => call(nothing, 'open-internet'),
 };
