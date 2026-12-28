@@ -18,6 +18,9 @@ const NAT: [u8; 16] = [
     0x4a, 0x13, 0x1c, 0x81, 0x07, 0x03, 0x58, 0x45, 0x5c, 0x57, 0x28, 0xf2, 0x0e, 0x95, 0x45, 0x2f,
 ];
 
+const DRAFT: [u8; 16] = [
+    0x7d, 0x94, 0x19, 0xa6, 0x53, 0x10, 0xca, 0x6f, 0x2c, 0x17, 0x9d, 0x92, 0x15, 0x52, 0x9d, 0x56,
+];
 const ALIVE: [u8; 16] = [
     0xaf, 0xca, 0xd7, 0x13, 0x68, 0xa1, 0xf1, 0xc9, 0x6b, 0x86, 0x96, 0xfc, 0x77, 0x57, 0x01, 0x00,
 ];
@@ -66,6 +69,10 @@ pub struct Gateway {
     closed: Option<u16>,
     /// How often it still refuses the right password, because it holds an old connection.
     pub busy: u8,
+    /// Speaks about NAT as it was before the RFC.
+    pub draft: bool,
+    /// Lets the keys of ESP live so many seconds.
+    pub life: Option<u32>,
     /// Only takes the usual port of the client.
     pub strict: bool,
     /// Only knows what was usual long ago.
@@ -121,6 +128,8 @@ impl Gateway {
             port: 1701,
             closed: None,
             busy: 0,
+            draft: false,
+            life: None,
             strict: false,
             old: false,
             refuses: None,
@@ -149,10 +158,11 @@ impl Gateway {
 
     /// The transform for ESP that this server knows, with its number.
     fn wanted(&self) -> (u8, Vec<(u16, u32)>) {
+        let wrap = if self.draft { 61_444 } else { 4 };
         if self.old {
-            (3, vec![(4, 4), (5, 2)])
+            (3, vec![(4, wrap), (5, 2)])
         } else {
-            (12, vec![(4, 4), (5, 2), (6, 256)])
+            (12, vec![(4, wrap), (5, 2), (6, 256)])
         }
     }
 
@@ -360,7 +370,7 @@ impl Gateway {
                     header.next = 1;
                     let payloads = [
                         (1, wire::write_proposal(&chosen?)),
-                        (13, NAT.to_vec()),
+                        (13, if self.draft { DRAFT } else { NAT }.to_vec()),
                         (13, ALIVE.to_vec()),
                     ];
                     return Some(header.message(&wire::build(&payloads)));
@@ -481,6 +491,11 @@ impl Gateway {
         let mut answer = vec![(1, wire::write_proposal(&chosen)), (10, ours.to_vec())];
         let named = payloads.iter().filter(|payload| payload.kind == 5);
         answer.extend(named.map(|payload| (5, payload.body.to_vec())));
+        if let Some(life) = self.life {
+            let attributes = wire::write_attributes(&[(1, 1), (2, life)]);
+            let head = [&DOMAIN[..], &[3, 0, 0x60, 0]].concat();
+            answer.push((11, [head, attributes].concat()));
+        }
         let answer = wire::build(&answer);
         let message = header.message.to_be_bytes();
         let check = HASH.keyed(&self.keys.prove, &[&message, &nonce, &answer]);

@@ -14,7 +14,7 @@ mod l2tp {
     use tunnelrow_core::l2tp::{Device, L2tp};
     use tunnelrow_core::packet::{self, Kind};
     use tunnelrow_core::plan::{Active, plan};
-    use tunnelrow_core::profile::{Offer, Profile, SecretText, Secrets};
+    use tunnelrow_core::profile::{Kind as VpnKind, Offer, Profile, SecretText, Secrets};
     use tunnelrow_core::settings::Settings;
     use tunnelrow_core::text::Name;
     use tunnelrow_core::wireguard;
@@ -26,6 +26,8 @@ mod l2tp {
     const WIREGUARD: &str = "203.0.113.1";
     const HOST: &str = "198.51.100.1";
     const PORT: u16 = 40_000;
+    const SERVER6: &str = "2001:db8:115::1";
+    const MACHINE6: &str = "2001:db8::2";
 
     struct Lab {
         world: World,
@@ -73,7 +75,7 @@ mod l2tp {
 
     impl Lab {
         fn new() -> Self {
-            let mut world = World::new(&[MACHINE]);
+            let mut world = World::new(&[MACHINE, MACHINE6]);
             world.server(&Setup {
                 seed: 1,
                 client_seed: 101,
@@ -173,10 +175,17 @@ mod l2tp {
                     Output::Near(packet) => near.push(packet),
                     Output::Far { tunnel, to, data } => {
                         let own = SocketAddr::new(
-                            MACHINE.parse().unwrap(),
+                            if to.is_ipv6() { MACHINE6 } else { MACHINE }
+                                .parse()
+                                .unwrap(),
                             PORT + u16::try_from(tunnel).unwrap(),
                         );
-                        assert!(data.len() + 28 <= 1500, "{} bytes on the wire", data.len());
+                        let headers = if to.is_ipv6() { 48 } else { 28 };
+                        assert!(
+                            data.len() + headers <= 1500,
+                            "{} bytes on the wire",
+                            data.len()
+                        );
                         let sent = packet::datagram(own, to, &data).unwrap();
                         for back in self.world.take(sent) {
                             let parsed = packet::parse(&back).unwrap();
@@ -514,6 +523,96 @@ mod l2tp {
         lab.change(Gateway::lets_go);
         lab.wait(Duration::from_secs(40));
         assert_eq!(lab.state(id), State::Up);
+    }
+
+    #[test]
+    fn a_server_from_before_the_rfc_works_too() {
+        let mut lab = Lab::new();
+        lab.change(|gateway| gateway.draft = true);
+        let id = lab.add(known(SECRET, PASSWORD), None);
+        assert_eq!(lab.state(id), State::Up);
+        lab.everything_through(id);
+        assert_eq!(lab.ask(b"who").unwrap(), GATEWAY.as_bytes());
+        lab.says(id, Gateway::new_keys);
+        assert_eq!(lab.ask(b"who").unwrap(), GATEWAY.as_bytes());
+    }
+
+    #[test]
+    fn a_server_that_wants_new_keys_sooner_gets_them() {
+        let mut lab = Lab::new();
+        lab.change(|gateway| gateway.life = Some(300));
+        let id = lab.add(known(SECRET, PASSWORD), None);
+        for _ in 0..10 {
+            lab.wait(Duration::from_mins(1));
+            let agreed = lab.engine.health(id, lab.now).unwrap().agreed.unwrap();
+            assert!(agreed < Duration::from_secs(300), "{agreed:?}");
+        }
+        assert_eq!(lab.state(id), State::Up);
+    }
+
+    #[test]
+    fn a_server_with_an_address_of_ipv6() {
+        let mut lab = Lab::new();
+        let (client, dns) = (Ipv4Addr::new(10, 2, 0, 3), Ipv4Addr::new(10, 2, 0, 1));
+        lab.world.gateway(SERVER6, client, dns);
+        let server = L2tp {
+            server: format!("[{SERVER6}]:500").try_into().unwrap(),
+            ..settings()
+        };
+        let texts = known(SECRET, PASSWORD);
+        let (to, from) = (SERVER6.parse().unwrap(), MACHINE6.parse().unwrap());
+        let device = Device::new(server, everything(), texts, to, from, 1500);
+        let id = lab
+            .engine
+            .add(Box::new(device), everything(), None, 1500)
+            .unwrap();
+        lab.wait(Duration::from_secs(2));
+        assert_eq!(lab.state(id), State::Up);
+        let mtu = lab.engine.mtu(id).unwrap();
+        assert!((1300..1400).contains(&mtu), "{mtu}");
+    }
+
+    #[test]
+    fn a_profile_is_the_same_after_writing_and_reading() {
+        let new = |server: &str| {
+            let kind = VpnKind::L2tp(L2tp {
+                server: server.to_owned().try_into().unwrap(),
+                local_name: Some("office".to_owned()),
+                ..settings()
+            });
+            Profile::new("it".parse().unwrap(), None, everything(), kind).unwrap()
+        };
+        for server in ["vpn.example.com:500", "203.0.113.7:500"] {
+            let profile = new(server);
+            let text = serde_json::to_string(&profile).unwrap();
+            assert_eq!(serde_json::from_str::<Profile>(&text).unwrap(), profile);
+            assert_eq!(profile.kind.name(), "l2tp");
+            assert!(!profile.kind.knows_offer());
+            assert!(profile.kind.wireguard().is_none());
+            let ports: Vec<String> = profile
+                .kind
+                .servers()
+                .into_iter()
+                .map(|(server, _)| server.to_string())
+                .collect();
+            assert_eq!(ports, [server.to_owned(), server.replace(":500", ":4500")]);
+            let texts = known(SECRET, PASSWORD);
+            assert!(profile.fits(&Secrets::Texts(BTreeMap::new())).is_ok());
+            assert!(profile.fits(&Secrets::Texts(texts.clone())).is_ok());
+            let strange = [(Purpose::Passphrase, SecretText::new("x".to_owned()))].into();
+            assert!(profile.fits(&Secrets::Texts(strange)).is_err());
+        }
+        // Hostile text does not get past this either.
+        let text = serde_json::to_string(&new("vpn.example.com:500")).unwrap();
+        for (from, to) in [
+            (":500", ":4500"),
+            ("\"eva\"", "\"\""),
+            ("0.0.0.0/0", "0.0.0.0/99"),
+            ("\"user\"", "\"script\""),
+        ] {
+            assert_ne!(text, text.replace(from, to));
+            assert!(serde_json::from_str::<Profile>(&text.replace(from, to)).is_err());
+        }
     }
 
     #[test]

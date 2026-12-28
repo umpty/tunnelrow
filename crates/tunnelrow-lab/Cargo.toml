@@ -20,6 +20,7 @@ tunnelrow-core = { workspace = true, features = ["made-up"] }
 tunnelrow-ipsec.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 proptest.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

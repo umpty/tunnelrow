@@ -1783,6 +1783,7 @@ dependencies = [
  "defguard_boringtun",
  "libc",
  "proptest",
+ "serde_json",
  "smoltcp",
  "tunnelrow-core",
  "tunnelrow-ipsec",
