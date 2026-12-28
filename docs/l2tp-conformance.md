@@ -32,7 +32,7 @@ Everything is in `crates/tunnelrow-ipsec/src/ikev1.rs`.
 | A refusal that nobody proved decides nothing \* | `agree`, `broken` in `client.rs` | `a_server_that_starts_and_knows_nothing_yet_is_not_the_end` | `one_forged_message_ends_nothing`, `a_refusal_that_is_repeated_all_the_time_decides_nothing`, `a_refusal_after_our_proof_is_not_heard` |
 | Quick mode is about our protocol and ports \* | `about` | `a_server_may_ask_for_new_keys_and_whether_we_are_there` | `a_server_with_one_thing_wrong_is_not_connected_to` (Port, Protocol, Nothing), `what_does_not_prove_to_be_from_the_server_changes_nothing` |
 | ESP in transport mode, as offered, with a number above 255 \* | `chosen` | `it_connects_and_says_what_it_was_given` | `a_server_with_one_thing_wrong_is_not_connected_to` (Mode, Number) |
-| 3DES for ESP only with permission, and then only when the server itself says "no proposal chosen", or keeps silent while IKE uses old ciphers already. It is asked for AES once more when it was only slow \* | `offer_less`, `answered`, `informed`, `asked` | `esp_gets_new_ciphers_whenever_the_server_has_them` | the same, and `a_server_with_one_thing_wrong_is_not_connected_to` (OldEsp) |
+| 3DES for ESP only with permission, and then only when the server itself says "no proposal chosen", or keeps silent while IKE uses old ciphers already, or asks for new keys with nothing else. It is asked for AES once more when it was only slow \* | `offer_less`, `answered`, `informed`, `asked` | `esp_gets_new_ciphers_whenever_the_server_has_them` | the same, and `a_server_with_one_thing_wrong_is_not_connected_to` (OldEsp) |
 | Lengths that lie are refused | `wire.rs` | `wire`: `what_is_written_is_read_again` | `wire`: `a_length_that_lies_is_refused`, `noise_does_no_harm` |
 
 ## ESP: RFC 4303
@@ -108,7 +108,7 @@ Everything is in `state.json`, for root only, and none of it is a secret.
 | What | Until | Test |
 |---|---|---|
 | The server proved the password | The VPN is added again | `what_a_server_proved_and_refused_is_known_until_the_user_says_otherwise` in `store.rs` |
-| The password was refused | It is answered and works, or the VPN is switched on again | the same |
+| The password was refused | Another one is given and works, or the VPN is switched off and on | `an_answer_that_works_takes_the_place_of_what_was_refused` in `store.rs`, `a_refusal_overtakes_an_offer_that_waits` in `service/mod.rs` |
 | The networks, and the DNS server that was named last | The VPN is added again | `a_server_that_names_no_dns_any_more_changes_nothing`, `what_ended_and_what_was_offered_is_known_after_a_restart` in `store.rs`. Real servers: "a server that names no DNS server any more changes nothing" |
 
 ## What is not tested

@@ -1600,7 +1600,9 @@ mod l2tp {
             let id = lab.add(known(&SECRET, &PASSWORD), None);
             lab.wait(Duration::from_mins(2));
             assert_eq!(lab.state(id), State::Lost);
-            assert!(lab.told("--plain-password"));
+            for part in ["switch it off", "--replace", "--plain-password"] {
+                assert!(lab.told(part), "{part}");
+            }
             assert_eq!(lab.logins(), []);
             let plain = L2tp {
                 plain_password: true,

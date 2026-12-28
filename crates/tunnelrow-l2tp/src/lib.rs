@@ -32,11 +32,11 @@ pub enum Fault {
     #[error("the server wants to check the password in a way that is not supported")]
     Method,
     #[error(
-        "the server proved before that it knows the password, and does not do that any more. If that is right, add the VPN again with --plain-password"
+        "the server proved before that it knows the password, and does not do that any more. If that is right, switch it off and add it again with --replace --plain-password"
     )]
     Unproven,
     #[error(
-        "the server does not prove that it knows the password, so everybody who has the shared secret can ask for it. To allow that, add the VPN again with --plain-password"
+        "the server does not prove that it knows the password, so everybody who has the shared secret can ask for it. To allow that, switch it off and add it again with --replace --plain-password"
     )]
     Plain,
     #[error("the server starts over again and again")]

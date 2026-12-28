@@ -24,7 +24,7 @@ const FULL: Duration = Duration::from_millis(1);
 const PATIENCE: Duration = Duration::from_millis(100);
 /// Servers besides those of the profile, for one that sends on to another.
 const MOST_OTHERS: usize = 2;
-const HELD_DNS: &str = "its server names no DNS server any more. Questions still go to the one from before, until the VPN is added again";
+const HELD_DNS: &str = "its server names no DNS server any more. Questions still go to the one from before, until the VPN is switched off and added again with --replace";
 
 /// Who speaks the protocol of a VPN.
 pub(super) enum Speaker {
@@ -480,6 +480,9 @@ impl Service {
     }
 
     fn heard(&mut self, name: &Name, news: News) {
+        if let Some(node) = self.nodes.get_mut(name) {
+            node.overtake(&news);
+        }
         match news.checked() {
             News::Packet(packet) => {
                 let mut output = Vec::new();
@@ -599,13 +602,10 @@ impl Service {
         node.asked = None;
         node.problem = held.then(|| HELD_DNS.to_owned());
         let (id, given) = (node.id, std::mem::take(&mut node.given));
-        let mut kept = Ok(());
-        for (purpose, (text, keep)) in given {
-            node.session.insert(purpose, text.clone());
-            if keep && kept.is_ok() {
-                kept = self.store.keep(name, purpose, Some(text));
-            }
+        for (purpose, (text, _)) in &given {
+            node.session.insert(*purpose, text.clone());
         }
+        let kept = self.store.worked(name, given);
         if let Some(id) = id {
             self.engine
                 .offer(id, offer.clone(), self.link.mtu)
@@ -625,7 +625,6 @@ impl Service {
         if let Err(error) = kept.and_then(|()| self.store.offered(name, offer)) {
             self.log(&error.to_string());
         }
-        self.learn(name, |known| known.refused.clear());
         self.state(name, State::Up);
         self.report(Self::arrange);
         self.start_all();

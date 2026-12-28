@@ -351,8 +351,30 @@ if [ -n "$program" ]; then
   moves 2
   has "and not again in another network or after a crash" 1 "$(counted 'sent \[CHAP Failure')"
   has "the reason stays" "refuses the password that worked before" "$(tr status)"
-  echo another | tr answer office --keep
+  echo another | tr answer office
   has "it goes on with the right one" yes "$(reach 10.255.255.0)"
+  crashes
+  has "one that was not kept does not bring the wrong one back" 1 "$(counted 'sent \[CHAP Failure')"
+  has "it is asked again" "answer with: tunnelrow answer office" "$(tr status)"
+
+  echo "== the service, and what its message says"
+  begin "$new" "$newesp" "refuse-chap refuse-mschap refuse-mschap-v2 require-pap"
+  tr off office
+  tr add l2tp office --server "$server" --user eva --network 10.255.255.0/24 --replace
+  tr on --no-wait office
+  sleep 1
+  echo "$SECRET" | tr answer office --keep 2> /dev/null
+  echo "$PASSWORD" | tr answer office --keep 2> /dev/null
+  says "--plain-password"
+  has "it names the way" "switch it off and add it again with --replace --plain-password" "$(tr status)"
+  tr off office
+  tr add l2tp office --server "$server" --user eva --network 10.255.255.0/24 --replace --plain-password
+  tr on --no-wait office
+  sleep 1
+  echo "$SECRET" | tr answer office --keep 2> /dev/null
+  echo "$PASSWORD" | tr answer office --keep 2> /dev/null
+  has "and that works" yes "$(reach 10.255.255.0)"
+  has "with a warning" "did not prove that it knows the password" "$(tr status)"
   tr off --all
   sleep 2
   has "the network is as before" "$before" "$(on home ip route; on home nft list ruleset; on home cat /etc/resolv.conf)"

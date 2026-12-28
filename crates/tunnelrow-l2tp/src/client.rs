@@ -268,6 +268,11 @@ impl Client {
         self.config.proof == Proof::Again
     }
 
+    /// The ciphers that are in use, in words.
+    pub fn ciphers(&self) -> Option<String> {
+        self.attempt.as_ref()?.ipsec.ciphers()
+    }
+
     /// When keys were last agreed on.
     pub fn agreed(&self) -> Option<Instant> {
         self.attempt.as_ref()?.ipsec.agreed()

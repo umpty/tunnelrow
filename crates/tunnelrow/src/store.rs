@@ -327,6 +327,25 @@ impl Store {
         self.save_keys(keys)
     }
 
+    /// Takes over the answers of the user that worked, each with whether it is kept.
+    pub(crate) fn worked(
+        &mut self,
+        name: &Name,
+        given: BTreeMap<Purpose, (SecretText, bool)>,
+    ) -> Result<(), StoreError> {
+        for (purpose, (text, keep)) in given {
+            let is_kept = matches!(self.secrets(name), Some(Secrets::Texts(texts)) if texts.get(&purpose) == Some(&text));
+            if keep || !is_kept {
+                // What was kept before is wrong now, and would be sent again after a restart.
+                self.keep(name, purpose, keep.then_some(text))?;
+            }
+            self.learn(name, |known| {
+                known.refused.remove(&purpose);
+            })?;
+        }
+        Ok(())
+    }
+
     fn save_keys(&mut self, keys: BTreeMap<Name, Secrets>) -> Result<(), StoreError> {
         if let Some(why) = &self.closed {
             return Err(StoreError::Closed(why.clone()));
@@ -509,6 +528,8 @@ impl Store {
 mod tests {
     use super::*;
     use tunnelrow_core::import;
+    use tunnelrow_core::l2tp::L2tp;
+    use tunnelrow_core::profile::Kind;
     use tunnelrow_core::settings::Chain;
 
     fn vpn(name: &str) -> (Profile, Secrets) {
@@ -672,6 +693,57 @@ mod tests {
         fs::create_dir(directory.path()).unwrap();
         store.add(profile, secrets, true).unwrap();
         assert_eq!(open().known(&name), Known::default());
+    }
+
+    #[test]
+    fn an_answer_that_works_takes_the_place_of_what_was_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = Store::open(directory.path().to_owned()).unwrap();
+        let kind = Kind::L2tp(L2tp {
+            server: "203.0.113.7:500".to_owned().try_into().unwrap(),
+            user: "eva".to_owned(),
+            local_name: None,
+            old_ciphers: false,
+            plain_password: false,
+        });
+        let offer = Offer {
+            networks: vec!["10.0.0.0/8".parse().unwrap()],
+            ..Offer::default()
+        };
+        let name: Name = "a".parse().unwrap();
+        let profile = Profile::new(name.clone(), None, offer, kind).unwrap();
+        let text = |text: &str| SecretText::new(text.to_owned());
+        let old = [
+            (Purpose::Password, text("old")),
+            (Purpose::SharedSecret, text("secret")),
+        ];
+        let kept = |store: &Store| match store.secrets(&name) {
+            Some(Secrets::Texts(texts)) => texts.clone(),
+            _ => panic!("texts"),
+        };
+        let refuse = |store: &mut Store| {
+            let mark = |known: &mut Known| assert!(known.refused.insert(Purpose::Password));
+            store.learn(&name, mark).unwrap();
+        };
+        store
+            .add(profile, Secrets::Texts(old.clone().into()), false)
+            .unwrap();
+        // An offer without an answer, such as one from before the refusal, says nothing about it.
+        refuse(&mut store);
+        store.worked(&name, BTreeMap::new()).unwrap();
+        assert!(store.known(&name).refused.contains(&Purpose::Password));
+        // The same text again: it was right all the time, and stays kept.
+        let given = |word: &str, keep| [(Purpose::Password, (text(word), keep))].into();
+        store.worked(&name, given("old", false)).unwrap();
+        assert_eq!(kept(&store), old.clone().into());
+        assert!(store.known(&name).refused.is_empty());
+        // Another one that is not kept: the old one is wrong, and must not be sent after a restart.
+        refuse(&mut store);
+        store.worked(&name, given("new", false)).unwrap();
+        assert_eq!(kept(&store), [old[1].clone()].into());
+        assert!(store.known(&name).refused.is_empty());
+        store.worked(&name, given("newer", true)).unwrap();
+        assert_eq!(kept(&store)[&Purpose::Password], text("newer"));
     }
 
     #[test]

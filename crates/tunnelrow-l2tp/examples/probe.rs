@@ -132,9 +132,10 @@ fn main() -> std::io::Result<()> {
             let after = start.elapsed().as_secs_f32();
             writeln!(
                 say,
-                "{:?} weak={} after {after:.1} s",
+                "{:?} weak={} {} after {after:.1} s",
                 client.state(),
-                client.weak()
+                client.weak(),
+                client.ciphers().unwrap_or_default()
             )?;
         }
         if matches!(client.state(), State::Refused(_)) {

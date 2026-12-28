@@ -60,6 +60,8 @@ The process is in a cage from `cage.rs` before it gets a secret or a byte of the
 
 A VPN that is switched off can say goodbye for another 1.5 seconds, for a server that has to answer first. It keeps its process and its sockets that long, talks only to its own servers, and carries nothing.
 
+The system counts the threads of a user over everything that runs on one kernel. Two services on it, such as one on the machine and one in a container, take the same numbers and can stop each other's processes.
+
 The cage is only for readers of our own. A program of others needs more, such as files, and has no cage yet.
 
 ## Data

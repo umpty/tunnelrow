@@ -988,6 +988,16 @@ impl Session {
         Some(&self.agreement.as_ref()?.server)
     }
 
+    /// What was agreed on, in words: the cipher, the check and the group of IKE, and the cipher and the check of ESP.
+    pub fn ciphers(&self) -> Option<String> {
+        let offer = self.agreement.as_ref()?.offer;
+        let suite = self.pairs[self.current()?].suite();
+        Some(format!(
+            "IKE {:?} {:?} {:?}, ESP {:?} {:?}",
+            offer.cipher, offer.hash, offer.group, suite.cipher, suite.check
+        ))
+    }
+
     /// True when something in use can be broken by somebody who really wants to.
     pub fn weak(&self) -> bool {
         self.agreement

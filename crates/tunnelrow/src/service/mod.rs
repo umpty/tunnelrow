@@ -25,7 +25,7 @@ use tunnelrow_core::apart::Order;
 use tunnelrow_core::control::{Answer, Condition, Line, Reply, Request, Status};
 use tunnelrow_core::dns;
 use tunnelrow_core::engine::{DNS4, DNS6, Engine, Id, Output, Resolver};
-use tunnelrow_core::kind::{Protocol, Purpose, Question, Running, Server};
+use tunnelrow_core::kind::{News, Protocol, Purpose, Question, Running, Server};
 use tunnelrow_core::plan::{Active, Table, Way, plan};
 use tunnelrow_core::profile::{Endpoint, Kind, Offer, SecretText, Secrets};
 use tunnelrow_core::settings::{Guard, Target};
@@ -89,6 +89,41 @@ struct Node {
 
 impl Node {
     /// Stops the driver and forgets everything that belonged to its start.
+    fn new(via: Option<Name>, ended: Option<String>) -> Self {
+        Self {
+            via,
+            id: None,
+            servers: Vec::new(),
+            sockets: Vec::new(),
+            alive: Arc::new(AtomicBool::new(true)),
+            state: None,
+            ended: ended.is_some(),
+            problem: ended,
+            proved: None,
+            looked: None,
+            since: None,
+            tickets: BTreeMap::new(),
+            running: None,
+            apart: None,
+            stream: None,
+            asking: false,
+            turn: 0,
+            opened: BTreeSet::new(),
+            waiting: None,
+            calm: Instant::now(),
+            asked: None,
+            given: BTreeMap::new(),
+            session: BTreeMap::new(),
+        }
+    }
+
+    /// Forgets an offer that waits when something is said after it that makes it old.
+    fn overtake(&mut self, news: &News) {
+        if matches!(news, News::Refused(_) | News::Doubted(_) | News::Ask(_)) {
+            self.waiting = None;
+        }
+    }
+
     fn let_go(&mut self) {
         self.alive.store(false, Ordering::Relaxed);
         self.running = None;
@@ -664,4 +699,27 @@ pub(crate) fn run(owner: u32) -> anyhow::Result<()> {
     let _ = std::fs::remove_file(places::socket());
     threads::log("stopped");
     left.map_err(|problem| anyhow::Error::new(io::Error::other(problem)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_overtakes_an_offer_that_waits() {
+        let question = Question::Code {
+            text: String::new(),
+        };
+        for (news, stays) in [
+            (News::Refused(Purpose::Password), false),
+            (News::Doubted(Purpose::Password), false),
+            (News::Ask(question), false),
+            (News::Mutual, true),
+        ] {
+            let mut node = Node::new(None, None);
+            node.waiting = Some(Offer::default());
+            node.overtake(&news);
+            assert_eq!(node.waiting.is_some(), stays, "{news:?}");
+        }
+    }
 }

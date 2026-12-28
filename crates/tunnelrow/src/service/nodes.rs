@@ -3,8 +3,8 @@
 use super::apart::Beginning;
 use super::drivers::Speaker;
 use super::{
-    Arc, AtomicBool, BTreeMap, BTreeSet, DNS_PORT, Endpoint, Id, Instant, IpAddr, LOOKUP_LIFE,
-    Lookup, Name, Node, Service, SocketAddr, Store, dns, socket, threads,
+    Arc, AtomicBool, DNS_PORT, Endpoint, Id, Instant, IpAddr, LOOKUP_LIFE, Lookup, Name, Node,
+    Service, SocketAddr, Store, dns, socket, threads,
 };
 use tunnelrow_core::adapter::Adapter;
 
@@ -58,31 +58,9 @@ impl Service {
         }
         for (name, via) in wanted {
             let ended = self.store.ended(&name).cloned();
-            self.nodes.entry(name).or_insert_with(|| Node {
-                via,
-                id: None,
-                servers: Vec::new(),
-                sockets: Vec::new(),
-                alive: Arc::new(AtomicBool::new(true)),
-                state: None,
-                ended: ended.is_some(),
-                problem: ended,
-                proved: None,
-                looked: None,
-                since: None,
-                tickets: BTreeMap::new(),
-                running: None,
-                apart: None,
-                stream: None,
-                asking: false,
-                turn: 0,
-                opened: BTreeSet::new(),
-                waiting: None,
-                calm: Instant::now(),
-                asked: None,
-                given: BTreeMap::new(),
-                session: BTreeMap::new(),
-            });
+            self.nodes
+                .entry(name)
+                .or_insert_with(|| Node::new(via, ended));
         }
         self.arrange()?;
         self.start_all();
