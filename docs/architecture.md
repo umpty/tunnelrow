@@ -58,6 +58,8 @@ The process is in a cage from `cage.rs` before it gets a secret or a byte of the
 | Processor | After everything else | The same |
 | Its end | With the service, and everything of its user | The next service, `repair` or `uninstall` ends what is left |
 
+A VPN that is switched off can say goodbye for another 1.5 seconds, for a server that has to answer first. It keeps its process and its sockets that long, talks only to its own servers, and carries nothing.
+
 The cage is only for readers of our own. A program of others needs more, such as files, and has no cage yet.
 
 ## Data
@@ -133,7 +135,7 @@ A private network that the machine is in does not win from the same network of a
 | Keys | Files, logs, messages | Root to user | Reading them | One file for root. The types hide themselves. Values of keys are never in a message |
 | Passwords | A server that only pretends | Server to machine | Asking for the password in the open | Only inside IPsec, after both sides proved the shared secret. With MS-CHAPv2 the server proves the password too, and once it did it cannot ask for less until the VPN is switched off. Without it `status` says so. A wrong password is never sent again by itself |
 | Traffic | An L2TP server, or somebody on the way to it | Network to machine | Making it use old ciphers | Never without `--old-ciphers`. With it they are offered only after the server refused the others or did not answer to them. Nobody on the way can take the others out of an offer, because the proof of the secret covers it. Somebody who blocks or refuses the first offer in the name of the server can still make it send the second, which then depends on what the server prefers. `status` says when they are used |
-| Traffic | An L2TP server | Server to machine | Taking the traffic or the questions of another VPN, or letting its own out | Networks and domains come only from the user. The address and the DNS server count only inside this VPN. A server that names no DNS server any more does not change where questions go |
+| Traffic | An L2TP server | Server to machine | Taking the traffic or the questions of another VPN, or letting its own out | Networks and domains come only from the user. The address and the DNS server count only inside this VPN. A server that names no DNS server any more does not change where questions go, also not after a restart of the service |
 | The program | Its own file | User to root | Replacing what root runs | `service install` copies it to a place that only root can write |
 
 Out of scope: somebody who is root already, a VPN service that looks at its own traffic, and hiding that a VPN is used.
