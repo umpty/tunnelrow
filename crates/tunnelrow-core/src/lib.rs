@@ -3,6 +3,7 @@
 //! Nothing here touches a file, a socket or the clock.
 
 pub mod adapter;
+pub mod apart;
 pub mod control;
 pub mod dns;
 pub mod engine;

@@ -1,5 +1,6 @@
 //! What waits: for packets, for requests, for changes of the network. Each has a thread and tells the one loop.
 
+use crate::backlog::{Backlog, Place};
 use std::fs::{File, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -12,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use tunnelrow_core::apart;
 use tunnelrow_core::control::{LONGEST_LINE, Reply, Request};
 use tunnelrow_core::dns;
 use tunnelrow_core::engine::Id;
@@ -25,6 +27,9 @@ const MOST_GUESTS: usize = 16;
 /// Root can always get in, also when programs of the owner hold every other place.
 const MOST_OF_ROOT: usize = 8;
 const GUEST_LIFE: Duration = Duration::from_secs(60);
+/// Bytes from one socket that wait for the loop, and what a datagram costs besides its own.
+const MOST_FAR: usize = 8 << 20;
+const SMALL: usize = 512;
 const QUIET: Duration = Duration::from_secs(5);
 const ANSWER: Duration = Duration::from_secs(2);
 const CALM: Duration = Duration::from_millis(400);
@@ -50,11 +55,27 @@ pub(crate) enum Event {
         turn: u64,
         news: News,
     },
+    /// What the process of an adapter says.
+    Did {
+        turn: u64,
+        reply: apart::Reply,
+        place: Option<Place>,
+    },
+    /// A message of a server over TCP.
+    Came {
+        turn: u64,
+        from: SocketAddr,
+        data: Vec<u8>,
+        _place: Place,
+    },
+    /// The connection over TCP is gone.
+    Broken {
+        turn: u64,
+    },
     /// A driver wants to talk to a server, or only wants to know what the network is.
     Open {
         turn: u64,
         server: Option<Server>,
-        adopted: bool,
         reply: SyncSender<Way>,
     },
     Stop,
@@ -72,6 +93,8 @@ pub(crate) struct Far {
     pub(crate) tunnel: Id,
     pub(crate) from: SocketAddr,
     pub(crate) data: Vec<u8>,
+    /// What waits for the loop has a limit for each socket.
+    pub(crate) _place: Place,
 }
 
 pub(crate) struct Lookup {
@@ -119,7 +142,7 @@ pub(crate) fn only_one(path: &Path) -> Result<Option<File>, Runs> {
     }
 }
 
-fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> io::Result<()> {
+pub(crate) fn spawn(name: &str, work: impl FnOnce() + Send + 'static) -> io::Result<()> {
     thread::Builder::new()
         .name(name.to_owned())
         .spawn(work)
@@ -160,11 +183,22 @@ pub(crate) fn listen_far(
     socket.set_read_timeout(Some(QUIET))?;
     spawn("far", move || {
         let mut buffer = vec![0; 65_535];
+        let backlog = Backlog::new(MOST_FAR);
         while alive.load(Ordering::Relaxed) {
             match socket.recv_from(&mut buffer) {
                 Ok((length, from)) => {
                     let data = buffer[..length].to_vec();
-                    if events.send(Event::Far(Far { tunnel, from, data })).is_err() {
+                    // Without room it is dropped, as every network does.
+                    let Some(place) = backlog.take(length + SMALL) else {
+                        continue;
+                    };
+                    let far = Far {
+                        tunnel,
+                        from,
+                        data,
+                        _place: place,
+                    };
+                    if events.send(Event::Far(far)).is_err() {
                         return;
                     }
                 }

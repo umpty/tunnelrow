@@ -46,6 +46,7 @@ jobs:
       - run: seq 0 3 | xargs --max-procs 4 --replace sudo live/torn target/release/tunnelrow {} 4
       - run: cargo build --locked --package tunnelrow --features made-up
       - run: sudo live/kinds target/debug/tunnelrow
+      - run: sudo live/hostile target/debug/tunnelrow
   gate:
     if: ${{ always() }}
     needs: [repo, check, live]

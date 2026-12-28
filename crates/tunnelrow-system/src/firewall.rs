@@ -52,12 +52,6 @@ pub fn pf(arrangement: &Arrangement, interface: &str, link: &Link) -> String {
     for server in &arrangement.servers {
         let (address, port) = (server.address.ip(), server.address.port());
         let family = if address.is_ipv6() { "inet6" } else { "inet" };
-        // A program that speaks a protocol for us runs as this user, and nobody else may use the hole.
-        let user = if arrangement.adopted.contains(server) {
-            "nobody".to_owned()
-        } else {
-            format!("root group {GROUP}")
-        };
         let protocol = match server.protocol {
             Protocol::Udp => "udp",
             Protocol::Tcp => "tcp",
@@ -69,7 +63,7 @@ pub fn pf(arrangement: &Arrangement, interface: &str, link: &Link) -> String {
             }
         };
         add(format_args!(
-            "pass out quick {family} proto {protocol} from any to {address} port {port} user {user} no state"
+            "pass out quick {family} proto {protocol} from any to {address} port {port} user root group {GROUP} no state"
         ));
     }
     add(format_args!(
@@ -204,7 +198,6 @@ mod tests {
                 &["192.168.1.0/24".parse().unwrap()],
             ),
             servers: vec![server("203.0.113.1:51820", Protocol::Udp)],
-            adopted: Vec::new(),
             mtu: 1420,
             dns: None,
         }
@@ -245,13 +238,12 @@ mod tests {
         ];
         let arrangement = Arrangement {
             servers,
-            adopted: vec![handed],
             ..arrangement(Guard::WhileOn)
         };
         let text = pf(&arrangement, "utun9", &Link::default());
         for line in [
             "proto tcp from any to 203.0.113.1 port 443 user root group 5290 no state",
-            "proto tcp from any to 203.0.113.2 port 443 user nobody no state",
+            "proto tcp from any to 203.0.113.2 port 443 user root group 5290 no state",
             "proto esp from any to 203.0.113.3 no state",
         ] {
             assert!(

@@ -167,7 +167,7 @@ mod router {
                             self.answers.push((ticket, data));
                             continue;
                         }
-                        Output::Hand { .. } | Output::Tell { .. } => {
+                        Output::Hand { .. } | Output::Tell { .. } | Output::Order { .. } => {
                             panic!("no VPN here has a driver")
                         }
                     };

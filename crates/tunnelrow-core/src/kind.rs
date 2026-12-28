@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const LONGEST_TEXT: usize = 2000;
+const LONGEST_REASON: usize = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -136,7 +137,7 @@ impl Question {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Answer {
     /// For a text or a code. It is only kept when the user wants that, and only after it worked.
@@ -152,7 +153,7 @@ pub enum Answer {
 }
 
 /// What a driver tells the service. In any order and as often as needed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum News {
     /// A packet came out of the VPN.
     Packet(Vec<u8>),
@@ -160,14 +161,31 @@ pub enum News {
     Offer(Offer),
     /// It connects, for the first time or again, without needing anybody.
     Connecting,
-    /// The server does not answer. The driver goes on trying.
-    Lost,
+    /// The server does not answer, or what it says cannot be used. The driver goes on trying.
+    Lost { reason: Option<String> },
     /// It waits for the user. One question at a time, a new one takes the place of the last.
     Ask(Question),
     /// The server refused this text, so it is not kept any longer. The driver asks for a new one, or ends.
     Refused(Purpose),
     /// It is over, and nothing more comes from this driver. Only the user starts it again.
     Ended { reason: String },
+}
+
+impl News {
+    /// Cuts the text of a server to a length that can be shown.
+    #[must_use]
+    pub fn checked(self) -> Self {
+        let short = |text: String| -> String { text.chars().take(LONGEST_REASON).collect() };
+        match self {
+            Self::Lost { reason } => Self::Lost {
+                reason: reason.map(short),
+            },
+            Self::Ended { reason } => Self::Ended {
+                reason: short(reason),
+            },
+            other => other,
+        }
+    }
 }
 
 /// Hands news to the service. False when nobody listens any more, and then the driver stops.
@@ -191,9 +209,6 @@ impl Teller {
 pub trait Outside: Send + Sync {
     fn udp(&self, server: SocketAddr) -> std::io::Result<UdpSocket>;
     fn tcp(&self, server: SocketAddr, patience: Duration) -> std::io::Result<TcpStream>;
-    /// Takes a socket that a library made and has not connected yet.
-    #[cfg(unix)]
-    fn adopt(&self, socket: std::os::fd::BorrowedFd<'_>, server: Server) -> std::io::Result<()>;
     /// Looks up a name in the network of this machine. For a server that sends on to another one.
     fn look_up(&self, name: &crate::text::Domain) -> std::io::Result<Vec<IpAddr>>;
 }
