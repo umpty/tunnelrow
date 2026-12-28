@@ -461,6 +461,7 @@ mod tests {
     use super::*;
     use crate::settings::Rule;
     use proptest::prelude::*;
+    use std::net::Ipv4Addr;
 
     fn name(text: &str) -> Name {
         text.parse().unwrap()
@@ -646,9 +647,7 @@ mod tests {
     #[test]
     fn many_networks_are_no_work() {
         let networks: Vec<IpNet> = (0..60_000_u32)
-            .map(|at| {
-                IpNet::new(std::net::Ipv4Addr::from(0x0b00_0000 + at * 512).into(), 24).unwrap()
-            })
+            .map(|at| IpNet::new(Ipv4Addr::from(0x0b00_0000 + at * 512).into(), 24).unwrap())
             .collect();
         let offered = Offer {
             networks,
@@ -882,7 +881,7 @@ mod tests {
             ),
             probes in proptest::collection::vec(any::<u32>(), 1..40),
         ) {
-            let net = |(address, length): &(u32, u8)| IpNet::new(std::net::Ipv4Addr::from(*address).into(), *length).unwrap().trunc();
+            let net = |(address, length): &(u32, u8)| IpNet::new(Ipv4Addr::from(*address).into(), *length).unwrap().trunc();
             let offers: Vec<Offer> = offers.iter().map(|(networks, excluded)| Offer {
                 networks: networks.iter().map(net).collect(),
                 excluded: excluded.iter().map(net).collect(),
@@ -892,7 +891,7 @@ mod tests {
             let active: Vec<Active<'_>> = names.iter().zip(&offers).map(|(name, offer)| Active { name, offer, lost: false, on: true }).collect();
             let all = plan(&Settings::default(), &active, &[]);
             let edges = offers.iter().flat_map(|offer| offer.networks.iter().chain(&offer.excluded)).flat_map(|network| [network.addr(), network.broadcast()]);
-            let probes: Vec<IpAddr> = probes.iter().map(|bits| std::net::Ipv4Addr::from(*bits).into()).chain(edges).collect();
+            let probes: Vec<IpAddr> = probes.iter().map(|bits| Ipv4Addr::from(*bits).into()).chain(edges).collect();
             for one in &active {
                 let alone = plan(&Settings::default(), std::slice::from_ref(one), &[]);
                 for probe in &probes {
