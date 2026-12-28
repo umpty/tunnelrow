@@ -180,7 +180,11 @@ fn file_counts() -> bool {
 }
 
 /// The routes in our table. A network that goes directly is thrown back to the other tables.
-fn routes(arrangement: &Arrangement, interface: &str, six: bool) -> BTreeSet<String> {
+///
+/// So is the gateway itself, whatever its network does. With a strict check of senders the system otherwise takes a
+/// question of the gateway about who has our address for a false one, stays silent, and is soon not reached any more.
+/// The firewall still stops what programs send to it.
+fn routes(arrangement: &Arrangement, interface: &str, six: bool, link: &Link) -> BTreeSet<String> {
     let table = &arrangement.table;
     let mut routes = BTreeSet::new();
     for entry in table.entries() {
@@ -192,6 +196,17 @@ fn routes(arrangement: &Arrangement, interface: &str, six: bool) -> BTreeSet<Str
             routes.insert(format!("{} dev {interface}", entry.network));
         } else if around.is_some_and(|around| *around != Way::Direct) {
             routes.insert(format!("throw {}", entry.network));
+        }
+    }
+    let gateways = [link.gateway4, link.gateway6.filter(|_| six)];
+    for gateway in gateways.into_iter().flatten() {
+        if table
+            .find(gateway)
+            .is_some_and(|entry| entry.way != Way::Direct)
+        {
+            let network = IpNet::from(gateway);
+            routes.remove(&format!("{network} dev {interface}"));
+            routes.insert(format!("throw {network}"));
         }
     }
     routes
@@ -343,7 +358,7 @@ impl System {
             )));
         }
         self.hold(arrangement, link)?;
-        self.lead(arrangement)?;
+        self.lead(arrangement, link)?;
         self.answer(arrangement.dns.as_ref())?;
         if !firewall::needed(arrangement) {
             self.guard = None;
@@ -356,10 +371,10 @@ impl System {
             .map_err(|error| SystemError::File("the journal", error))
     }
 
-    fn lead(&mut self, arrangement: &Arrangement) -> Result<(), SystemError> {
+    fn lead(&mut self, arrangement: &Arrangement, link: &Link) -> Result<(), SystemError> {
         self.address(arrangement.mtu)?;
         let six = has_six(&self.interface) && arrangement.mtu >= 1280;
-        let wanted = routes(arrangement, &self.interface, six);
+        let wanted = routes(arrangement, &self.interface, six, link);
         let mut batch = String::new();
         for route in wanted.iter().filter(|route| !self.routes.contains(*route)) {
             let _ = writeln!(batch, "route replace {route} table {OURS} proto {KEEP}");
