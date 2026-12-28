@@ -23,6 +23,8 @@ use tunnelrow_system::device::Reader;
 use tunnelrow_system::socket;
 
 const MOST_GUESTS: usize = 16;
+/// Root can always get in, also when programs of the owner hold every other place.
+const MOST_OF_ROOT: usize = 8;
 const GUEST_LIFE: Duration = Duration::from_secs(60);
 const QUIET: Duration = Duration::from_secs(5);
 const ANSWER: Duration = Duration::from_secs(2);
@@ -262,19 +264,30 @@ pub(crate) fn listen_control(
     nix::unistd::chown(&path, Some(nix::unistd::Uid::from_raw(owner)), None)?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     let events = events.clone();
-    let guests = Arc::new(AtomicUsize::new(0));
+    let (guests, of_root) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     spawn("control", move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else {
                 thread::sleep(Duration::from_millis(100));
                 continue;
             };
-            let known = socket::peer(&stream).is_ok_and(|user| user == owner || user == 0);
-            if !known || guests.load(Ordering::Relaxed) >= MOST_GUESTS {
+            let Some(user) = socket::peer(&stream)
+                .ok()
+                .filter(|user| *user == owner || *user == 0)
+            else {
+                continue;
+            };
+            let (guests, most) = if user == 0 {
+                (&of_root, MOST_OF_ROOT)
+            } else {
+                (&guests, MOST_GUESTS)
+            };
+            if guests.load(Ordering::Relaxed) >= most {
+                refuse(&stream, "too many programs ask at the same time");
                 continue;
             }
             guests.fetch_add(1, Ordering::Relaxed);
-            let (count, events) = (Arc::clone(&guests), events.clone());
+            let (count, events) = (Arc::clone(guests), events.clone());
             let started = spawn("guest", move || {
                 serve(&stream, &events);
                 count.fetch_sub(1, Ordering::Relaxed);
@@ -285,6 +298,37 @@ pub(crate) fn listen_control(
         }
     })?;
     Ok(())
+}
+
+fn refuse(mut stream: &UnixStream, reason: &str) {
+    let reason = reason.to_owned();
+    if let Ok(mut text) = serde_json::to_vec(&Reply::Refused { reason }) {
+        text.push(b'\n');
+        // Whoever asked may be gone, and nobody waits for them.
+        let _ = stream
+            .set_nonblocking(true)
+            .and_then(|()| stream.write_all(&text));
+    }
+}
+
+/// Tells systemd that the guard is in place, so that the network can come. Other systems do not ask.
+pub(crate) fn tell_ready() {
+    #[cfg(target_os = "linux")]
+    if let Some(place) = std::env::var_os("NOTIFY_SOCKET") {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::net::{SocketAddr, UnixDatagram};
+        let place = place.as_bytes();
+        let address = match place.strip_prefix(b"@") {
+            Some(name) => SocketAddr::from_abstract_name(name),
+            None => SocketAddr::from_pathname(std::ffi::OsStr::from_bytes(place)),
+        };
+        let told =
+            address.and_then(|address| UnixDatagram::unbound()?.send_to_addr(b"READY=1", &address));
+        if let Err(error) = told {
+            log(&format!("systemd was not told: {error}"));
+        }
+    }
 }
 
 fn serve(stream: &UnixStream, events: &SyncSender<Event>) {

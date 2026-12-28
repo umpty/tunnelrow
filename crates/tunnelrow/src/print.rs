@@ -192,6 +192,15 @@ impl Printer {
                 "questions for the DNS go directly: the VPN for everything names no DNS server",
             );
         }
+        if status.disturbed {
+            complain("another program took the guard away in the meantime. It was put back");
+        }
+        for line in status.lines.iter().filter(|line| line.unasked) {
+            complain(&format!(
+                "{}: its DNS servers are not asked, because it does not carry everything and names no domain",
+                line.name
+            ));
+        }
         if status.network.is_none() {
             complain("this machine has no network");
         }

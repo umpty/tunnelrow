@@ -26,6 +26,8 @@ pub struct System {
     interface: String,
     journal: Journal,
     routes: BTreeSet<String>,
+    /// The table of the firewall as the system shows it right after it was made.
+    guard: Option<String>,
     rules: BTreeSet<Vec<String>>,
     dns: Option<Dns>,
 }
@@ -39,9 +41,14 @@ fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key)?.as_str()
 }
 
-fn has_six() -> bool {
-    Path::new("/proc/net/if_inet6").exists()
+/// The owner can have switched IPv6 off, for the whole machine or for new interfaces.
+fn has_six(interface: &str) -> bool {
+    let off = format!("/proc/sys/net/ipv6/conf/{interface}/disable_ipv6");
+    fs::read_to_string(off).is_ok_and(|off| off.trim() == "0")
 }
+
+/// More of them take too long to make.
+const MOST_ROUTES: usize = 50_000;
 
 /// What the network of this machine looks like now, apart from our own interface.
 pub fn link(own: Option<&str>) -> Link {
@@ -53,6 +60,11 @@ pub fn link(own: Option<&str>) -> Link {
             .filter(|route| text(route, "dev") != own)
             .min_by_key(metric)
     };
+    let astray = own.is_some()
+        && FAMILIES.iter().any(|family| {
+            let routes = json(&["-j", family, "route", "show", "table", "main", "default"]);
+            routes.iter().any(|route| text(route, "dev") == own)
+        });
     let (four, six) = (default("-4"), default("-6"));
     let gateway = |route: &Option<Value>| text(route.as_ref()?, "gateway")?.parse().ok();
     let interface = [&four, &six]
@@ -66,6 +78,7 @@ pub fn link(own: Option<&str>) -> Link {
         mtu: USUAL_MTU,
         resolvers: resolvers(),
         interface,
+        astray,
         ..Link::default()
     };
     for found in json(&["-j", "-d", "address", "show"]) {
@@ -114,11 +127,14 @@ pub fn link(own: Option<&str>) -> Link {
 fn resolvers() -> Vec<IpAddr> {
     // Behind systemd-resolved the usual file only names its own address.
     let files = ["/run/systemd/resolve/resolv.conf", RESOLV];
-    let text = files
+    let mut found: Vec<IpAddr> = files
         .iter()
-        .find_map(|file| fs::read_to_string(file).ok())
-        .unwrap_or_default();
-    named(&text)
+        .filter_map(|file| fs::read_to_string(file).ok())
+        .flat_map(|text| named(&text))
+        .collect();
+    let mut seen = BTreeSet::new();
+    found.retain(|server| seen.insert(*server));
+    found
 }
 
 fn named(text: &str) -> Vec<IpAddr> {
@@ -133,6 +149,21 @@ fn named(text: &str) -> Vec<IpAddr> {
 
 fn resolved() -> bool {
     Path::new("/run/systemd/resolve/stub-resolv.conf").exists() && find("resolvectl").is_some()
+}
+
+/// True when programs that read the usual file do not come to systemd-resolved by that.
+fn file_counts() -> bool {
+    !resolved()
+        || !fs::canonicalize(RESOLV).is_ok_and(|path| path.starts_with("/run/systemd/resolve"))
+            && !fs::read_to_string(RESOLV).is_ok_and(|text| {
+                text.lines().any(|line| {
+                    line.trim()
+                        .strip_prefix("nameserver")
+                        .is_some_and(|address| {
+                            ["127.0.0.53", "127.0.0.54"].contains(&address.trim())
+                        })
+                })
+            })
 }
 
 /// The routes in our table. A network that goes directly is thrown back to the other tables.
@@ -206,6 +237,7 @@ impl System {
             interface: interface.to_owned(),
             journal,
             routes: BTreeSet::new(),
+            guard: None,
             rules: BTreeSet::new(),
             dns: None,
         }
@@ -244,7 +276,7 @@ impl System {
             ],
             None,
         )?;
-        if has_six() && mtu >= 1280 {
+        if has_six(&self.interface) && mtu >= 1280 {
             run(
                 "ip",
                 &[
@@ -265,6 +297,11 @@ impl System {
     /// Makes the system look like this. The guard is first, so that nothing leaves in between.
     pub fn apply(&mut self, arrangement: &Arrangement, _: &Link) -> Result<(), SystemError> {
         let file = |error| SystemError::File("the journal", error);
+        if arrangement.table.entries().len() > MOST_ROUTES {
+            return Err(SystemError::Unable(format!(
+                "more than {MOST_ROUTES} networks at once"
+            )));
+        }
         self.journal
             .update(|changes| changes.firewall = true)
             .map_err(file)?;
@@ -274,9 +311,10 @@ impl System {
                 &["-f", "-"],
                 Some(&firewall::nft(arrangement, &self.interface)),
             )?;
+            self.guard = listed();
         }
         self.address(arrangement.mtu)?;
-        let six = has_six() && arrangement.mtu >= 1280;
+        let six = has_six(&self.interface) && arrangement.mtu >= 1280;
         let wanted = routes(arrangement, &self.interface, six);
         let mut batch = String::new();
         for route in wanted.iter().filter(|route| !self.routes.contains(*route)) {
@@ -303,6 +341,7 @@ impl System {
         self.point(&rules(arrangement, six))?;
         self.answer(arrangement.dns.as_ref())?;
         if !firewall::needed(arrangement) {
+            self.guard = None;
             clear_firewall()?;
         }
         Ok(())
@@ -314,16 +353,25 @@ impl System {
             arguments.extend(rule[1..].iter().map(String::as_str));
             run("ip", &arguments, None)
         };
+        let both = wanted.union(&self.rules).cloned().collect();
+        self.journal
+            .update(|changes| changes.rules = both)
+            .map_err(|error| SystemError::File("the journal", error))?;
         // Each is remembered at once, so that a second try after a failure does not add it twice.
         for rule in wanted.difference(&self.rules).cloned().collect::<Vec<_>>() {
+            // One that is there already would be a second one.
+            let _ = act("delete", &rule);
             act("add", &rule)?;
             self.rules.insert(rule);
         }
         for rule in self.rules.difference(wanted).cloned().collect::<Vec<_>>() {
-            act("delete", &rule)?;
+            let _ = act("delete", &rule);
             self.rules.remove(&rule);
         }
-        Ok(())
+        let left = self.rules.iter().cloned().collect();
+        self.journal
+            .update(|changes| changes.rules = left)
+            .map_err(|error| SystemError::File("the journal", error))
     }
 
     fn answer(&mut self, dns: Option<&Dns>) -> Result<(), SystemError> {
@@ -356,7 +404,8 @@ impl System {
                     run("resolvectl", &["default-route", &self.interface, all], None)?;
                 }
             }
-        } else {
+        }
+        if self.journal.changes.resolv.is_some() || file_counts() {
             match dns.filter(|dns| dns.questions == Questions::All) {
                 Some(dns) => self.take_resolv(dns)?,
                 None => give_back_resolv(&mut self.journal)?,
@@ -407,6 +456,25 @@ impl System {
         resolved()
     }
 
+    /// False when another program took something of it away. The next arrangement puts it back.
+    pub fn holds(&mut self) -> bool {
+        let holds = self.guard.is_none() || self.guard == listed();
+        let rules = FAMILIES
+            .iter()
+            .filter(|family| self.rules.iter().any(|rule| rule[0] == **family))
+            .all(|family| {
+                json(&["-j", family, "rule", "show"]).iter().any(|rule| {
+                    rule.get("priority")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|pref| pref.to_string() == OURS)
+                })
+            });
+        if !rules {
+            self.rules.clear();
+        }
+        holds && rules && self.holds_resolv()
+    }
+
     /// The rules and routes name no address of this machine.
     #[expect(clippy::unused_self, reason = "other systems have something to do")]
     pub fn renew(&mut self) {}
@@ -420,14 +488,29 @@ impl System {
         true
     }
 
-    /// Puts everything back.
-    pub fn restore(self) -> Result<(), SystemError> {
+    /// Puts everything back. `guard` leaves the firewall, for whoever comes after this.
+    pub fn restore(self, guard: bool) -> Result<(), SystemError> {
         if resolved() && self.dns.is_some() {
             // Goes away with the interface as well.
             let _ = run("resolvectl", &["revert", &self.interface], None);
         }
-        recover(self.journal, false).map(drop)
+        recover(self.journal, guard).map(drop)
     }
+}
+
+/// The table of the firewall as it is now.
+fn listed() -> Option<String> {
+    run(
+        "nft",
+        &["--stateless", "list", "table", "inet", TABLE],
+        None,
+    )
+    .ok()
+}
+
+/// True when a firewall of ours is there, whoever knows of it.
+pub fn has_guard() -> bool {
+    listed().is_some()
 }
 
 fn clear_firewall() -> Result<(), SystemError> {
@@ -457,28 +540,33 @@ fn give_back_resolv(journal: &mut Journal) -> Result<(), SystemError> {
 /// Takes back what an earlier run left behind. `guard` keeps the firewall until a new one replaces it.
 pub fn recover(mut journal: Journal, guard: bool) -> Result<Journal, SystemError> {
     let mut first = give_back_resolv(&mut journal);
-    for family in FAMILIES {
-        for pref in [SERVERS, OURS] {
-            // Until there is none left: a crash can leave more than one.
-            while run("ip", &[family, "rule", "delete", "pref", pref], None).is_ok() {}
-        }
-        let _ = run("ip", &[family, "route", "flush", "table", OURS], None);
+    // Only rules that are known to be ours: another program can use the same place.
+    let rules = std::mem::take(&mut journal.changes.rules);
+    for rule in &rules {
+        let mut arguments = vec![rule[0].as_str(), "rule", "delete"];
+        arguments.extend(rule[1..].iter().map(String::as_str));
+        // Until there is none left: a crash can leave more than one.
+        while run("ip", &arguments, None).is_ok() {}
     }
-    for family in FAMILIES {
-        let left = json(&["-j", family, "rule", "show"]);
-        let ours = |rule: &Value| {
-            let pref = rule
-                .get("priority")
-                .and_then(Value::as_u64)
-                .map(|pref| pref.to_string());
-            pref.is_some_and(|pref| pref == SERVERS || pref == OURS)
-        };
-        if left.iter().any(ours) && first.is_ok() {
+    if !rules.is_empty() {
+        for family in FAMILIES {
+            let _ = run("ip", &[family, "route", "flush", "table", OURS], None);
+        }
+        let left = FAMILIES.iter().any(|family| {
+            json(&["-j", family, "rule", "show"])
+                .iter()
+                .any(|rule| text(rule, "table") == Some(OURS))
+        });
+        if left && first.is_ok() {
             first = Err(SystemError::Unable(
                 "routing rules of tunnelrow could not be removed".to_owned(),
             ));
         }
     }
+    let saved = journal
+        .save()
+        .map_err(|error| SystemError::File("the journal", error));
+    first = first.and(saved);
     if !guard {
         clear_firewall()?;
         journal

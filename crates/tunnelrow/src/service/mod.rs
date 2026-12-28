@@ -26,7 +26,7 @@ use tunnelrow_core::control::{Answer, Condition, Line, Reply, Request, Status};
 use tunnelrow_core::dns;
 use tunnelrow_core::engine::{DNS4, DNS6, Engine, Id, Output, Resolver};
 use tunnelrow_core::kind::{Protocol, Purpose, Question, Running, Server};
-use tunnelrow_core::plan::{Active, Table, Way, all4, plan};
+use tunnelrow_core::plan::{Active, Table, Way, plan};
 use tunnelrow_core::profile::{Endpoint, Kind, Offer, SecretText, Secrets};
 use tunnelrow_core::settings::{Guard, Target};
 use tunnelrow_core::text::Name;
@@ -41,6 +41,8 @@ use tunnelrow_system::socket;
 
 const TICK: Duration = Duration::from_millis(200);
 const LOOK: Duration = Duration::from_secs(1);
+/// How often somebody looks whether the guard is still there.
+const CHECK: Duration = Duration::from_secs(4);
 const AGAIN: Duration = Duration::from_secs(5);
 /// A machine that slept longer than this has lost its place with every server.
 const SLEPT: Duration = Duration::from_secs(5);
@@ -98,6 +100,10 @@ impl Drop for Node {
     }
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each says one thing about the whole that is shown"
+)]
 pub(crate) struct Service {
     store: Store,
     engine: Engine,
@@ -114,7 +120,14 @@ pub(crate) struct Service {
     problem: Option<String>,
     failed: Option<Instant>,
     dns_outside: bool,
+    /// VPNs that are on and name DNS servers which are not asked.
+    unasked: Vec<Name>,
     guarded: bool,
+    /// The guard was there when this service came. Only of interest while the store cannot be read.
+    held: bool,
+    /// Another program took the guard away since it was switched on.
+    disturbed: bool,
+    checked: Instant,
     events: SyncSender<Event>,
     index: u32,
     /// Counts the starts of drivers and the questions.
@@ -152,7 +165,11 @@ impl Service {
             problem: None,
             failed: None,
             dns_outside: false,
+            unasked: Vec::new(),
             guarded: false,
+            held: false,
+            disturbed: false,
+            checked: Instant::now(),
             events,
             index: 0,
             turn: 0,
@@ -213,6 +230,7 @@ impl Service {
             return;
         }
         self.looked = now;
+        self.look_after();
         self.forget_exits(now);
         let wall = SystemTime::now();
         let passed = wall.duration_since(self.clock.1).unwrap_or_default();
@@ -364,6 +382,12 @@ impl Service {
                     ),
                 }
             }
+            Request::AllOff {} if self.store.why_closed().is_some() => {
+                self.store.begin_anew().map_err(failed).and_then(|()| {
+                    self.held = false;
+                    self.refresh()
+                })
+            }
             Request::AllOff {} => self.switch(Vec::new()),
             Request::Arrange { version, .. } if version != self.store.changes => Err(
                 "the settings were changed by somebody else in the meantime. Try again".to_owned(),
@@ -446,7 +470,10 @@ impl Service {
         let mut stop = false;
         let mut ticked = Instant::now();
         while !stop {
-            let idle = self.nodes.is_empty() && self.leaving.is_empty() && self.failed.is_none();
+            let idle = self.nodes.is_empty()
+                && self.leaving.is_empty()
+                && self.failed.is_none()
+                && !self.guarded;
             let wait = if idle {
                 Duration::from_secs(3600)
             } else {
@@ -498,10 +525,19 @@ pub(crate) fn run(owner: u32) -> anyhow::Result<()> {
     let _lock = threads::only_one(&state.join("lock"))?;
     // First of all: whatever an earlier run left behind is taken back, also when the rest fails.
     let journal = Journal::open(journal_path())?;
-    let store = Store::open(state);
-    let guard = store.as_ref().is_ok_and(keeps_guard) && journal.changes.firewall;
+    // Without the store nobody knows what may leave. Then the guard stays, and says why.
+    let store = Store::open(state.clone()).unwrap_or_else(|error| {
+        threads::log(&error.to_string());
+        Store::closed(state, error.to_string())
+    });
+    // The journal can be gone as well, so the firewall itself is asked too.
+    let held = journal.changes.firewall || platform::has_guard();
+    let guard = if store.why_closed().is_some() {
+        held
+    } else {
+        keeps_guard(&store)
+    };
     platform::recover(journal, guard)?;
-    let store = store?;
     let missing = System::missing();
     anyhow::ensure!(
         missing.is_empty(),
@@ -510,18 +546,26 @@ pub(crate) fn run(owner: u32) -> anyhow::Result<()> {
     );
     let (sender, events) = sync_channel(QUEUE);
     let mut service = Service::new(store, sender.clone());
+    service.held = held;
     threads::listen_control(&places::run(), owner, &sender)?;
     threads::watch_network(&sender);
     threads::watch_signals(&sender)?;
     threads::log("started");
     service.report(Service::refresh);
+    threads::tell_ready();
     service.work(&events);
     for name in service.nodes.keys().cloned().collect::<Vec<_>>() {
         service.close(&name);
     }
     service.nodes.clear();
     service.farewell(&events);
-    let left = service.leave();
+    // The machine shuts down, or a new version takes over. Nothing of a VPN that is on may leave in between.
+    let guard = if service.store.why_closed().is_some() {
+        service.held
+    } else {
+        keeps_guard(&service.store)
+    };
+    let left = service.leave(guard);
     let _ = std::fs::remove_file(places::socket());
     threads::log("stopped");
     left.map_err(|problem| anyhow::Error::new(io::Error::other(problem)))

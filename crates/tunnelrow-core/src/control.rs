@@ -128,6 +128,9 @@ pub struct Line {
     /// It is connected with ciphers that can be broken, because its server knows nothing better.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub weak: bool,
+    /// It names DNS servers, and questions go elsewhere.
+    #[serde(default)]
+    pub unasked: bool,
     /// Why it does not work, when that is known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
@@ -143,6 +146,9 @@ pub struct Status {
     pub guarded: bool,
     /// Questions for the DNS go around the VPN that takes everything, because it names no server for them.
     pub dns_outside: bool,
+    /// Another program took the guard away since it was switched on. It is back.
+    #[serde(default)]
+    pub disturbed: bool,
     /// The system could not be arranged as asked.
     pub problem: Option<String>,
 }
