@@ -6,3 +6,7 @@ ede = "ede"
 
 [default.extend-identifiers]
 msg_controllen = "msg_controllen"
+
+[files]
+# The words of others, which have to stay as they are.
+extend-exclude = ["openconnect/musl-COPYRIGHT"]
