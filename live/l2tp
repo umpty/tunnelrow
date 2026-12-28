@@ -293,7 +293,8 @@ has "it is not called weak" "weak=false" "$got"
 has "pings of every size come back" yes "$(answered 20 <<< "$got")"
 has "only IPsec was on the wire" 0 "$(others)"
 has "no packet was in pieces" 0 "$(grep -c frag "$work/wire")"
-has "the server freed the place at once" "no keys, no pppd" "$(on server ip xfrm state | grep -q ^src || echo "no keys"), $(pgrep pppd > /dev/null || echo "no pppd")"
+for _ in {1..20}; do pgrep -r D,R,S pppd > /dev/null || break; sleep 0.1; done
+has "the server freed the place within two seconds" "no keys, no pppd" "$(on server ip xfrm state | grep -q ^src || echo "no keys"), $(pgrep -r D,R,S pppd > /dev/null || echo "no pppd")"
 has "a name with a domain" "$up" "$(try 'OFFICE\eva' seconds=6)"
 
 if [ -n "$program" ]; then

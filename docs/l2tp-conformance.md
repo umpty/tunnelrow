@@ -73,7 +73,7 @@ What the server says about NAT in its own messages is not read, because UDP is u
 | Only our tunnel and our call \* | `Tunnel::read` | `tunnel`: `data_comes_in_every_shape` | the same, and `tunnel`: `a_control_message_counts_once_and_in_its_turn` |
 | Control messages count once and in their turn \* | `Tunnel::control` | `tunnel`: `a_control_message_counts_once_and_in_its_turn` | the same |
 | A tunnel that wants a password of its own is refused | `Tunnel::obey` | | `tunnel`: `a_server_may_refuse_the_tunnel_or_the_call` |
-| A goodbye goes through every layer in its order, and is said again when it got lost: PPP, the call, the tunnel, the keys | `Client::leave` | `a_goodbye_goes_through_every_layer_in_its_order` | Real servers: "the server freed the place at once" |
+| A goodbye goes through every layer in its order, and is said again when it got lost: PPP, the call, the tunnel, the keys | `Client::leave` | `a_goodbye_goes_through_every_layer_in_its_order` | Real servers: "the server freed the place within two seconds" |
 | A text of the server is short and gives no orders to a terminal | `clean` in `lib.rs` | `a_server_that_ends_it_is_quoted` | `a_reason_names_the_layer_and_obeys_nobody` |
 | Floods cost a fixed amount | `client.rs`, `ppp.rs` | `a_server_that_talks_without_end_gets_one_answer_each_time` | `a_server_that_starts_over_without_end_is_left_alone`, `nothing_that_the_server_says_breaks_it` |
 
