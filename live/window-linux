@@ -12,10 +12,12 @@ is() {
 }
 count() { xdotool search --onlyvisible --name '^tunnelrow$' 2> /dev/null | wc -l; }
 
+openbox > /dev/null 2>&1 &
+# A window that is there before what manages it goes away for a moment.
+for _ in {1..50}; do ! xdotool get_num_desktops > /dev/null 2>&1 || break; sleep 0.1; done
 sudo apt-get install -y "$package" > /dev/null
 is "both programs are installed" "/usr/bin/tunnelrow /usr/bin/tunnelrow-app" "$(command -v tunnelrow tunnelrow-app | xargs)"
 is "the command line runs" 0 "$(tunnelrow --version > /dev/null; echo $?)"
-openbox > /dev/null 2>&1 &
 tunnelrow-app > "$out/log.txt" 2>&1 &
 for _ in {1..60}; do [ "$(count)" = 0 ] || break; sleep 0.5; done
 is "a window is there" 1 "$(count)"
