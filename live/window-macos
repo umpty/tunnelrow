@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# Uses the package on a Mac the way a person does: window, menu in the bar, closing and quitting. It takes over the
+# screen, so it is only for a virtual Mac or a worker. Pictures and measurements end up in <out>.
+set -uo pipefail
+
+package=${1:?usage: live/window-macos <dmg> <internet> <out> [minutes]}
+internet=$2
+out=$3
+minutes=${4:-1}
+failed=0
+app=/Applications/tunnelrow.app
+tr() { "$app/Contents/MacOS/tunnelrow" "$@"; }
+mkdir -p "$out"
+
+is() {
+  if [ "$2" = "$3" ]; then
+    echo "ok    $1"
+  else
+    echo "WRONG $1: expected \"$2\", got \"$3\""
+    failed=1
+  fi
+}
+
+ask() { osascript -e "tell application \"System Events\" to tell process \"tunnelrow-app\" to $1" 2>&1; }
+picture() { screencapture -x "$out/$1.png"; }
+usage() { ps -axo rss=,time=,command= | grep -E '[t]unnelrow(-app| service)|[W]ebKit' | awk '{ print $1 " kB", $2, $3 }'; }
+
+# A small internet behind a network card that does not exist, so that the VPNs work and carry something.
+work=$(mktemp -d)
+sudo ifconfig feth0 create
+sudo ifconfig feth1 create
+sudo ifconfig feth0 peer feth1
+sudo ifconfig feth0 inet 10.77.0.2/24 up
+sudo ifconfig feth1 up
+mkfifo "$work/orders"
+sudo "$internet" feth1 < "$work/orders" > "$work/wire" 2>&1 &
+exec 3> "$work/orders"
+sudo route -qn delete default > /dev/null
+sudo route -qn add default 10.77.0.1 > /dev/null
+
+mount=$(mktemp -d)
+hdiutil attach -quiet -nobrowse -mountpoint "$mount" "$package"
+cp -R "$mount/tunnelrow.app" /Applications/
+hdiutil detach -quiet "$mount"
+codesign --verify --strict "$app"
+is "the program has both parts" "tunnelrow tunnelrow-app" "$(ls "$app/Contents/MacOS" | xargs)"
+
+# The first picture can make the system ask whether pictures are allowed, over everything else. A person clicks Allow.
+picture first
+sleep 3
+osascript -e 'tell application "System Events" to tell process "UserNotificationCenter" to click button "Allow" of window 1' > /dev/null || true
+open "$app"
+sleep 8
+picture empty
+is "a window is there without the service" 1 "$(ask 'count windows')"
+sudo "$app/Contents/MacOS/tunnelrow" service install
+for name in amsterdam-3 oslo-2 office; do
+  seed=1
+  [ "$name" = amsterdam-3 ] || seed=2
+  printf '[Interface]\nPrivateKey = %s\nAddress = 10.2.0.2/32\nDNS = 10.2.0.1\n[Peer]\nPublicKey = %s\nEndpoint = %s:51820\nAllowedIPs = 0.0.0.0/0\n' \
+    "$("$internet" key private $((100 + seed)))" "$("$internet" key public "$seed")" "203.0.11$((2 + seed)).1" > "$work/$name.conf"
+done
+tr import --group Finch "$work/amsterdam-3.conf" "$work/oslo-2.conf" > /dev/null
+tr import --group Northwind "$work/office.conf" > /dev/null
+tr chain add quiet amsterdam-3 oslo-2
+tr rule add 192.0.2.7 --to office
+tr rule add 10.9.0.0/16 --to direct
+tr on quiet
+sleep 3
+is "nothing is wrong" null "$(tr --json status | python3 -c 'import json, sys; print(json.dumps(json.load(sys.stdin)["problem"]))')"
+is "a program goes out at the last VPN" 203.0.114.1 "$(curl --silent --max-time 5 http://198.51.100.1/)"
+picture window
+# The menu opens at a click of the mouse and not at one of System Events.
+click_menu() {
+  osascript -l JavaScript - << 'END' > /dev/null
+ObjC.import("CoreGraphics");
+const item = Application("System Events").processes.byName("tunnelrow-app").menuBars[1].menuBarItems[0];
+const [x, y] = item.position(), [width, height] = item.size();
+const at = $.CGPointMake(x + width / 2, y + height / 2);
+for (const kind of [$.kCGEventMouseMoved, $.kCGEventLeftMouseDown, $.kCGEventLeftMouseUp]) {
+  $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent($(), kind, at, $.kCGMouseButtonLeft));
+  delay(0.2);
+}
+END
+}
+click_menu
+sleep 2
+picture menu
+names=$(ask 'get name of every menu item of menu 1 of menu bar item 1 of menu bar 2')
+echo "menu: $names"
+is "the menu has what is on first" "1 on, quiet" "$(echo "$names" | cut -d, -f1-2 | sed 's/^ *//')"
+ask 'key code 53' > /dev/null
+
+osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to true'
+sleep 2
+picture dark
+printf 'client\nremote 192.0.2.1\nauth-user-pass\n<ca>\n%s\n</ca>\n' "$(openssl req -x509 -newkey rsa:2048 -nodes -keyout /dev/null -subj /CN=Test 2> /dev/null)" > "$work/signs-in.ovpn"
+if tr import "$work/signs-in.ovpn" > /dev/null 2>&1; then
+  tr on signs-in < /dev/null > /dev/null 2>&1
+  sleep 2
+  picture question
+  ask 'key code 53' > /dev/null
+  tr off signs-in
+fi
+usage | tee "$out/start.txt"
+for _ in $(seq $((minutes * 2))); do
+  curl --silent --max-time 20 --output /dev/null http://198.51.100.1/size/2000000
+  sleep 30
+done
+usage | tee "$out/end.txt"
+ask 'click button 1 of window 1' > /dev/null
+sleep 2
+is "closing the window leaves the program" 1 "$(pgrep -x tunnelrow-app | wc -l | awk '{ print $1 }')"
+is "and no window" 0 "$(ask 'count windows')"
+open "$app"
+sleep 2
+is "opening it again shows one" 1 "$(ask 'count windows')"
+is "there is one program" 1 "$(pgrep -x tunnelrow-app | wc -l | awk '{ print $1 }')"
+picture again
+ask 'keystroke "q" using command down' > /dev/null
+sleep 2
+is "quit ends it" 0 "$(pgrep -x tunnelrow-app | wc -l | awk '{ print $1 }')"
+is "the VPN stays on without the window" 1 "$(tr --json status | python3 -c 'import json, sys; print(sum(line["condition"] == "on" for line in json.load(sys.stdin)["lines"] if line["hops"]))')"
+[ "$failed" = 0 ] || { tr --json status; tail -20 /Library/Logs/tunnelrow.log; }
+sudo pkill -STOP -f 'tunnelrow service run'
+open "$app"
+sleep 12
+picture held
+click_menu
+sleep 2
+picture held-menu
+is "the menu has a way out" 1 "$(ask 'get name of every menu item of menu 1 of menu bar item 1 of menu bar 2' | grep -c 'Open the Internet Again')"
+ask 'key code 53' > /dev/null
+sudo "$app/Contents/MacOS/tunnelrow" service open
+is "and there is a way out when the service hangs" 10.77.0.2 "$(curl --silent --max-time 5 http://198.51.100.1/)"
+sudo "$app/Contents/MacOS/tunnelrow" service install
+tr on quiet
+is "traffic still goes through it" 203.0.114.1 "$(curl --silent --max-time 5 http://198.51.100.1/)"
+sudo "$app/Contents/MacOS/tunnelrow" service uninstall --forget
+sudo pkill -9 -f "$internet"
+ls "$HOME/Library/Logs/DiagnosticReports" 2> /dev/null | grep -i tunnelrow && failed=1
+exit "$failed"

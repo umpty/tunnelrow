@@ -3,3 +3,5 @@
 /NOTICES
 dist/
 target/
+crates/tunnelrow-app/gen/
+crates/tunnelrow-app/permissions/

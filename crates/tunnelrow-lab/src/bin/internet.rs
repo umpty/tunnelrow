@@ -1,4 +1,4 @@
-//! Is the internet for a Mac: `internet <interface>`. Or writes a key of the tests: `internet key public 1`. Reads orders from standard input, and writes every pair of
+//! Is the internet for a Mac: `internet <interface> [<file for a client of OpenVPN>]`. Or writes a key of the tests: `internet key public 1`. Reads orders from standard input, and writes every pair of
 //! addresses that it sees for the first time since the last `clear`.
 
 #[cfg(target_os = "macos")]
@@ -117,6 +117,11 @@ mod mac {
                 addresses: &addresses,
                 clients: &["10.2.0.2"],
             });
+        }
+        let push = "PUSH_REPLY,redirect-gateway def1,dhcp-option DNS 10.8.0.1,ifconfig 10.8.0.2 255.255.255.0,peer-id 0,cipher AES-256-GCM,ping 3,ping-restart 9";
+        let file = world.openvpn("203.0.115.1", "10.8.0.2", push);
+        if let Some(place) = arguments.get(1) {
+            std::fs::write(place, file)?;
         }
         let given = Ipv4Addr::new(10, 2, 0, 2);
         world.gateway("203.0.116.1", given, Ipv4Addr::new(10, 2, 0, 1));

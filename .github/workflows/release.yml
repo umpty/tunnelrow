@@ -19,8 +19,13 @@ jobs:
     with:
       os: ${{ needs.repo.outputs.os }}
       packages: ${{ needs.repo.outputs.packages }}
+  interface:
+    needs: repo
+    uses: umpty/.github/.github/workflows/web.yml@main
+    with:
+      directory: ui
   build:
-    needs: [repo, check]
+    needs: [repo, check, interface]
     strategy:
       fail-fast: false
       matrix:

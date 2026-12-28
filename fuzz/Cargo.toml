@@ -1,0 +1,46 @@
+[package]
+name = "tunnelrow-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tunnelrow-core = { path = "../crates/tunnelrow-core" }
+tunnelrow-openvpn = { path = "../crates/tunnelrow-openvpn", features = ["lab"] }
+
+[[bin]]
+name = "file"
+path = "fuzz_targets/file.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "options"
+path = "fuzz_targets/options.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "lzo"
+path = "fuzz_targets/lzo.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "greeting"
+path = "fuzz_targets/greeting.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "server"
+path = "fuzz_targets/server.rs"
+test = false
+doc = false
+
+[workspace]

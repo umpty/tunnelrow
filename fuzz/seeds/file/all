@@ -1,0 +1,52 @@
+client
+dev tun
+proto udp
+remote a.example 1194
+<connection>
+remote b.example 443 tcp
+</connection>
+remote-cert-tls server
+verify-x509-name "O=Test, CN=a" subject
+tls-version-min 1.2
+cipher AES-256-CBC
+auth SHA256
+data-ciphers AES-256-GCM:AES-256-CBC
+comp-lzo no
+setenv opt block-outside-dns
+pull-filter ignore "route"
+redirect-gateway def1
+auth-user-pass
+key-direction 1
+reneg-sec 0
+<ca>
+-----BEGIN CERTIFICATE-----
+MIIBVjCB/qADAgECAhQGKPS4dde3U9Y3zMJKIvnt9qqL2TAKBggqhkjOPQQDAjAR
+MQ8wDQYDVQQDDAZOb2JvZHkwIBcNMjYxMjI3MjI1MTMzWhgPMjEyNjEyMDMyMjUx
+MzNaMBExDzANBgNVBAMMBk5vYm9keTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IA
+BKjBjws+bxrvbUd19L5ZfSklAL7mTU2hoI0F0KjGb2P76LOWMcUWub0V+SCTQhFo
+/qzKxKmPDE4fYfiGn8se6zejMjAwMB0GA1UdDgQWBBT2u+lLmJW2iGajPVBvj4bs
+QBFF1zAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQCIBgVuI9yKA6Z
+xpWBoYhaRvrc328fVT201ZGwqdjxe17ZAiBYdNUM1K1vpExNIdJAyOvM63XLLVMW
+tYWUWlv/4XUljg==
+-----END CERTIFICATE-----
+</ca>
+<tls-auth>
+-----BEGIN OpenVPN Static key V1-----
+0123456789abcdef0123456789abcdef
+0123456789abcdef0123456789abcdef
+0123456789abcdef0123456789abcdef
+0123456789abcdef0123456789abcdef
+0123456789abcdef0123456789abcdef
+0123456789abcdef0123456789abcdef
+0123456789abcdef0123456789abcdef
+0123456789abcdef0123456789abcdef
+0123456789abcdef0123456789abcdef
+0123456789abcdef0123456789abcdef
+0123456789abcdef0123456789abcdef
+0123456789abcdef0123456789abcdef
+0123456789abcdef0123456789abcdef
+0123456789abcdef0123456789abcdef
+0123456789abcdef0123456789abcdef
+0123456789abcdef0123456789abcdef
+-----END OpenVPN Static key V1-----
+</tls-auth>

@@ -61,6 +61,19 @@ impl Service {
         }
     }
 
+    fn asked_by(&self, hop: &Name) -> Option<Asked> {
+        let node = self.nodes.get(hop)?;
+        let (number, question) = node.asked.clone().or_else(|| {
+            let (number, change) = node.change.as_ref()?;
+            Some((*number, change.question()))
+        })?;
+        Some(Asked {
+            name: hop.clone(),
+            number,
+            question,
+        })
+    }
+
     pub(super) fn line(&self, name: &Name, hops: Vec<Name>) -> Line {
         let on = self.store.on().contains(name);
         let way = if hops.is_empty() {
@@ -129,21 +142,19 @@ impl Service {
                 .map(|agreed| agreed.as_secs()),
             received: traffic.map_or(0, |traffic| traffic.received),
             sent: traffic.map_or(0, |traffic| traffic.sent),
-            asked: way.iter().filter(|_| on).find_map(|hop| {
-                let (number, question) = self.nodes.get(hop)?.asked.clone()?;
-                Some(Asked {
-                    name: hop.clone(),
-                    number,
-                    question,
-                })
-            }),
+            asked: way.iter().filter(|_| on).find_map(|hop| self.asked_by(hop)),
             proved: last.and_then(|node| node.proved.clone()),
             warnings: self.warnings(way.iter().filter(|_| on)),
             unasked: on && self.unasked.contains(name),
             problem: way
                 .iter()
                 .filter(|_| on)
-                .find_map(|hop| self.nodes.get(hop)?.problem.clone())
+                .find_map(|hop| {
+                    let node = self.nodes.get(hop)?;
+                    let why = node.asked.as_ref().and_then(|(_, asked)| asked.reason());
+                    why.or(node.problem.as_deref()).map(str::to_owned)
+                })
+                .or_else(|| self.refused_names(way.last()?).filter(|_| on))
                 .or_else(|| {
                     let (arrangement, link) = self.applied.as_ref()?;
                     let (router, _) = link

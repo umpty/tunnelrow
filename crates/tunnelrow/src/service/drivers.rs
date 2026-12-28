@@ -24,8 +24,6 @@ const FULL: Duration = Duration::from_millis(1);
 const PATIENCE: Duration = Duration::from_millis(100);
 /// Servers besides those of the profile, for one that sends on to another.
 const MOST_OTHERS: usize = 2;
-const HELD_DNS: &str = "its server names no DNS server any more. Questions still go to the one from before, until the VPN is switched off and added again with --replace";
-
 /// Who speaks the protocol of a VPN.
 pub(super) enum Speaker {
     /// The router itself. For protocols that are only datagrams to servers, which also run through another VPN.
@@ -36,7 +34,7 @@ pub(super) enum Speaker {
     )]
     Driver(Box<dyn Driver>),
     /// An adapter like the first, in a process without rights. For everything that is not `WireGuard`.
-    Apart { secrets: Secrets, over_tcp: bool },
+    Apart { secrets: Secrets },
 }
 
 /// The hands of one start of a driver. They let go when `alive` is false, so the loop never waits for a driver
@@ -167,17 +165,16 @@ impl Service {
                     index,
                 ))))
             }
+            (Kind::OpenVpn(_), Some(secrets @ Secrets::Texts(_))) => Ok(Speaker::Apart { secrets }),
             (Kind::L2tp(_), secrets) => Ok(Speaker::Apart {
                 secrets: secrets.unwrap_or_else(|| Secrets::Texts(BTreeMap::new())),
-                over_tcp: false,
             }),
-            (Kind::WireGuard(_), _) => Err("its keys are gone. Import it again".to_owned()),
+            (Kind::WireGuard(_) | Kind::OpenVpn(_), _) => {
+                Err("its keys are gone. Import it again".to_owned())
+            }
             #[cfg(feature = "made-up")]
             (Kind::MadeUp(made_up), Some(secrets)) if made_up.user.starts_with("hostile") => {
-                Ok(Speaker::Apart {
-                    secrets,
-                    over_tcp: false,
-                })
+                Ok(Speaker::Apart { secrets })
             }
             #[cfg(feature = "made-up")]
             (Kind::MadeUp(_), _) => Ok(Speaker::Driver(Box::new(tunnelrow_lab::made_up::MadeUp))),
@@ -259,18 +256,29 @@ impl Service {
     pub(super) fn part(
         &mut self,
         name: &Name,
-        beginning: Beginning,
-        over_tcp: bool,
+        mut beginning: Beginning,
         via: Option<Id>,
     ) -> Result<(), String> {
-        if over_tcp && via.is_some() {
-            return Err("a VPN over TCP cannot run through another one yet".to_owned());
+        if via.is_some() {
+            let udp = |(_, protocol): &(SocketAddr, Protocol)| *protocol != Protocol::Tcp;
+            beginning.servers.retain(udp);
+            if beginning.servers.is_empty() && self.has_servers(name) {
+                return Err("a VPN over TCP cannot run through another one yet".to_owned());
+            }
         }
+        let (tcp, udp): (Vec<_>, Vec<_>) = beginning
+            .servers
+            .iter()
+            .partition(|(_, protocol)| *protocol == Protocol::Tcp);
+        let bare = |servers: Vec<(SocketAddr, Protocol)>| -> Vec<SocketAddr> {
+            servers.into_iter().map(|(server, _)| server).collect()
+        };
+        let (tcp, udp) = (bare(tcp), bare(udp));
         let failed = |error: io::Error| {
             format!("the part that speaks with the server does not start: {error}")
         };
-        let adapter = Apart::new(beginning.servers.clone(), Instant::now());
-        self.connect(name, &beginning.servers, via, Box::new(adapter), over_tcp)?;
+        let adapter = Apart::new(bare(beginning.servers.clone()), Instant::now());
+        self.connect(name, &udp, via, Box::new(adapter))?;
         self.turn += 1;
         let Some(node) = self.nodes.get_mut(name) else {
             return Ok(());
@@ -281,13 +289,18 @@ impl Service {
             alive: Arc::clone(&node.alive),
             events: self.events.clone(),
         };
-        let stream = over_tcp
-            .then(|| Stream::start(hands()))
+        let stream = (!tcp.is_empty())
+            .then(|| Stream::start(hands(), tcp))
             .transpose()
             .map_err(failed)?;
         let apart = Process::start(beginning, hands()).map_err(failed)?;
         (node.stream, node.apart) = (stream, Some(apart));
         Ok(())
+    }
+
+    fn has_servers(&self, name: &Name) -> bool {
+        let profile = self.store.profile(name);
+        profile.is_some_and(|profile| !profile.kind.servers().is_empty())
     }
 
     /// Takes what the process of an adapter says.
@@ -589,18 +602,20 @@ impl Service {
         }
     }
 
-    fn offered(&mut self, name: &Name, mut offer: Offer) -> Result<(), String> {
-        let held = self
-            .store
-            .offer(name)
-            .is_some_and(|before| offer.hold_dns(before));
+    pub(super) fn offered(&mut self, name: &Name, raw: Offer) -> Result<(), String> {
+        raw.check().map_err(|error| error.to_string())?;
+        let before = self.store.offer(name).cloned().unwrap_or_default();
+        let waiting = self.wanted.get(name).map_or(&[][..], Vec::as_slice);
+        let (offer, opens) = super::agree::keep(&before, &raw, waiting);
         offer.check().map_err(|error| error.to_string())?;
         let same = self.store.offer(name) == Some(&offer);
         let Some(node) = self.nodes.get_mut(name) else {
             return Ok(());
         };
         node.asked = None;
-        node.problem = held.then(|| HELD_DNS.to_owned());
+        node.problem = None;
+        node.raw = Some(raw);
+        node.opens = opens;
         let (id, given) = (node.id, std::mem::take(&mut node.given));
         for (purpose, (text, _)) in &given {
             node.session.insert(*purpose, text.clone());
@@ -640,6 +655,13 @@ impl Service {
     ) -> Result<(), String> {
         let gone = || "this is not asked any more".to_owned();
         let node = self.nodes.get_mut(name).ok_or_else(gone)?;
+        if matches!(&node.change, Some((asked, _)) if *asked == number) {
+            return match answer {
+                Answer::Agree {} => self.change(name, true),
+                Answer::Cancel {} => self.change(name, false),
+                _ => Err("this is no answer to that question".to_owned()),
+            };
+        }
         let question = match node.asked.take() {
             Some((asked, question)) if asked == number => question,
             other => {

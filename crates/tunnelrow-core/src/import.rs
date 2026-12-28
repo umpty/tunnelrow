@@ -33,6 +33,10 @@ pub enum Why {
     Script,
     /// It arranges what is arranged here in another way.
     Elsewhere,
+    /// Nobody here knows it.
+    Unknown,
+    /// Nothing is left out. It is a warning about the whole file, or about a part that is not done.
+    Warning,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +72,14 @@ pub enum Problem {
         setting: &'static str,
         reason: String,
     },
+    #[error("{0} is in another file. Put it into this one")]
+    OtherFile(&'static str),
+    #[error("{0} is not supported")]
+    Unsupported(String),
+    #[error(
+        "{0} starts a program that looks at the server, and none is started here. Put verify-x509-name with the name of the server in its place"
+    )]
+    Program(&'static str),
     #[error("this VPN cannot work: {0}")]
     Profile(#[from] BadProfile),
 }

@@ -4,9 +4,9 @@
 
 tunnelrow talks to:
 
-- VPN servers, over UDP;
+- VPN servers, over UDP or TCP;
 - the network of the machine: one interface, routes, a firewall and the DNS setting, through the tools of the system;
-- the user, by a command line;
+- the user, by a window, a menu in the bar and a command line;
 - a public DNS server, only when somebody asks for the exit address of a VPN.
 
 It connects to nothing else.
@@ -24,11 +24,14 @@ It connects to nothing else.
 | `l2tp` | L2TP over IPsec as an adapter | `tunnelrow-l2tp` |
 | `engine` | The router between the interface and all VPNs | All of the above |
 | `apart` | What the service and the process of an adapter say to each other | `adapter`, `kind` |
+| `crates/tunnelrow-openvpn` | OpenVPN from the side of the client, and its files. No files, sockets or threads | The core, `rustls`, `ring` |
 | `crates/tunnelrow-ipsec` | IKE and ESP for one server. No sockets and no clock. For every kind that uses IPsec | RustCrypto |
 | `crates/tunnelrow-l2tp` | L2TP and PPP inside it, and connecting again | `tunnelrow-ipsec` |
 | `crates/tunnelrow-system` | The interface, routes, firewall, DNS, sockets around our own routes, and the journal | The core |
 | `crates/tunnelrow-client` | Finding files, and talking to the service | The core |
 | `crates/tunnelrow` | The command line and the service in one program | All of the above |
+| `crates/tunnelrow-app` | The window and the menu in the bar. It never needs root | `tunnelrow-client`, the core |
+| `ui` | What the window shows. It reaches one command of the app and nothing else | Nothing |
 | `crates/tunnelrow-lab` | A small internet for the tests. Never in a package | The core |
 
 `tunnelrow-system` holds the only code of the program that is not safe Rust, in `device.rs` and `cage.rs`. The lab has some of its own in `card.rs`.
@@ -45,6 +48,7 @@ What that process says is as hostile as the server that it listens to:
 - What waits has a limit in bytes in every direction: 1 MB from the process, 4 MB to it, 4 MB to a server over TCP. Above it packets are dropped, or the process waits.
 - What makes the service look at the whole, such as an offer, may come 32 times at once and then twice a second. Taking offers gets a tenth of the time.
 - An error of ours in what one VPN said ends that VPN, and not the service.
+- A later offer cannot take away what an earlier one held. `agree.rs` keeps it and asks the user, and it decides which names a VPN may answer next to one that carries everything.
 
 The process is in a cage from `cage.rs` before it gets a secret or a byte of the server. It says `Ready`, and then the service sends the rest.
 

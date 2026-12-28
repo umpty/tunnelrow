@@ -1,0 +1,424 @@
+#!/usr/bin/env bash
+# What the program accepts of a server, next to what OpenVPN itself does with the same file, and what a server cannot
+# change by itself. On Linux and as root, in network namespaces.
+# live/openvpn-checks <tunnelrow>
+set -euo pipefail
+
+program=$(realpath "$1")
+work=$(mktemp -d)
+failed=0
+server=
+service=
+is() {
+  if [ "$2" = "$3" ]; then echo "ok    $1"; else echo "WRONG $1: expected \"$2\", got \"$3\""; failed=1; fi
+}
+far() { ip netns exec tv-far "$@"; }
+home() { ip netns exec tv-home "$@"; }
+tr() { home "$program" "$@"; }
+get() { home curl --silent --max-time "${2:-3}" "http://$1/" || echo nothing; }
+finish() {
+  code=$?
+  [ "$code$failed" = 00 ] || { tail -n 30 "$work"/*.log; tr --json status; } || true
+  [ -z "$service" ] || kill "$service" || true
+  wait "$service" 2> /dev/null || true
+  for space in tv-far tv-home; do
+    ip netns pids "$space" 2> /dev/null | xargs -r kill -9 || true
+    ip netns delete "$space" 2> /dev/null || true
+  done
+  rm -rf "$work" /var/lib/tunnelrow
+}
+trap finish EXIT
+
+[ ! -e /var/lib/tunnelrow ] || { echo "/var/lib/tunnelrow is there already"; exit 2; }
+ip netns add tv-home
+ip netns add tv-far
+ip link add home netns tv-home type veth peer name far netns tv-far
+home ip address add 192.0.2.2/24 dev home
+# As at home: the local network can be reached, and somebody there answers names.
+home ip address add 10.99.0.2/24 dev home
+far ip address add 10.99.0.1/24 dev far
+far ip address add 192.0.2.1/24 dev far
+far ip address add 192.0.2.3/24 dev far
+far ip address add 198.51.100.7/32 dev lo
+for space in home far; do $space ip link set lo up; $space ip link set "$space" up; done
+home ip route add default via 192.0.2.1
+far sysctl -qw net.ipv4.ip_forward=1
+far python3 - << 'END' > /dev/null 2>&1 &
+import http.server
+class Who(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(self.client_address[0].encode())
+    def log_message(self, *_):
+        pass
+http.server.ThreadingHTTPServer(("0.0.0.0", 80), Who).serve_forever()
+END
+
+cd "$work"
+# A stand-in for systemd-resolved, which cannot run in a namespace. It notes what it is told.
+cp -a /usr/sbin sbin
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> %s/names.log\n' "$work" > sbin/resolvectl
+chmod 755 "$work" sbin/resolvectl
+: > names.log
+run() {
+  home sh -c "mount --bind sbin /usr/sbin && mount -t tmpfs tmpfs /run/systemd 2> /dev/null || { mkdir -p /run/systemd && mount -t tmpfs tmpfs /run/systemd; }
+    mkdir -p /run/systemd/resolve && : > /run/systemd/resolve/stub-resolv.conf && echo \$\$ > service.pid && exec '$program' service run --owner 0" 2>> service.log &
+  service=$!
+  for _ in {1..50}; do ! tr status > /dev/null 2>&1 || break; sleep 0.1; done
+}
+run
+
+exec 3>&1 > made.log 2>&1
+now=(-days 30)
+past=(20200101000000Z 20210101000000Z)
+# name, issuer or - for itself, extensions, then options
+sign() {
+  local name=$1 issuer=$2 more=$3 bits=${BITS:-2048}
+  shift 3
+  [ -e "$name.key" ] || openssl genrsa -out "$name.key" "$bits"
+  openssl req -new -key "$name.key" -subj "${SUBJECT:-/O=Test/CN=$name}" -out "$name.csr"
+  local by=(-CA "$issuer.crt" -CAkey "$issuer.key" -CAcreateserial)
+  [ "$issuer" != - ] || by=(-signkey "$name.key")
+  openssl x509 -req -in "$name.csr" "${by[@]}" -out "$name.crt" "$@" -extfile <(printf '%b' "$more")
+}
+# name, authority, extensions, two dates: one that does not count today
+dated() {
+  [ -e "$1.key" ] || openssl genrsa -out "$1.key" 2048
+  openssl req -new -key "$1.key" -subj "${SUBJECT:-/O=Test/CN=$1}" -out "$1.csr"
+  rm -rf ca
+  mkdir ca
+  : > ca/index.txt
+  printf '[ca]\ndefault_ca=d\n[d]\ndatabase=ca/index.txt\nnew_certs_dir=ca\nrand_serial=yes\ndefault_md=sha256\npolicy=p\n[p]\norganizationName=optional\ncommonName=optional\n' > ca/config
+  local by=(-cert "$2.crt" -keyfile "$2.key")
+  [ "$2" != - ] || by=(-selfsign -keyfile "$1.key")
+  openssl ca -batch -notext -config ca/config "${by[@]}" -in "$1.csr" -out "$1.crt" -startdate "$4" \
+    -enddate "$5" -extfile <(printf '%b' "$3")
+}
+top='basicConstraints=critical,CA:TRUE\nkeyUsage=keyCertSign,cRLSign\n'
+serves='basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n'
+sign top - "$top" "${now[@]}"
+sign other - "$top" "${now[@]}"
+cp top.key topold.key
+SUBJECT=/O=Test/CN=top dated topold - "$top" "${past[@]}"
+sign between top "$top" "${now[@]}"
+sign client top 'basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n' "${now[@]}"
+sign good top "$serves" "${now[@]}"
+dated expired top "$serves" "${past[@]}"
+dated early top "$serves" 20480101000000Z 20490101000000Z
+sign below between "$serves" "${now[@]}"
+sign usage top 'basicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n' "${now[@]}"
+sign purpose top 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\n' "${now[@]}"
+sign clients top 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\n' "${now[@]}"
+SUBJECT=/O=Test/CN=good/CN=last sign names top "$serves" "${now[@]}"
+SUBJECT=/O=Test/CN=mail/emailAddress=a@example.org sign mail top "$serves" "${now[@]}"
+BITS=1024 sign short top "$serves" "${now[@]}"
+sign sha1 top "$serves" "${now[@]}" -sha1
+sign md5 top "$serves" "${now[@]}" -md5
+cat below.crt between.crt > chain.crt
+cp below.key chain.key
+# authority, certificate to revoke or -, days that it counts
+list() {
+  rm -rf ca
+  mkdir ca
+  : > ca/index.txt
+  echo 01 > ca/number
+  printf '[ca]\ndefault_ca=d\n[d]\ndatabase=ca/index.txt\ndefault_md=sha256\ndefault_crl_days=30\ncrlnumber=ca/number\n' > ca/config
+  local by=(openssl ca -config ca/config -keyfile "$1.key" -cert "$1.crt")
+  [ "$2" = - ] || "${by[@]}" -revoke "$2.crt"
+  "${by[@]}" -gencrl "${@:3}"
+}
+list top - > top.none
+list top between > top.between
+list between - > between.none
+list between below > between.below
+list top - -crl_lastupdate 20200101000000Z -crl_nextupdate 20210101000000Z > top.old
+exec 1>&3 2>&1
+
+# port, certificate, then options
+serve() {
+  local port=$1 certificate=$2
+  shift 2
+  ip netns exec tv-far openvpn --dev "tun$port" --port "$port" --server "10.$((port - 1190)).0.0" 255.255.255.0 --topology subnet --ca top.crt \
+    --cert "$certificate.crt" --key "$certificate.key" --dh none --keepalive 1 4 --verb 3 --tls-cert-profile insecure \
+    --duplicate-cn "$@" > "server$port.log" 2>&1 &
+  server=$!
+  for _ in {1..50}; do ! grep -q "Initialization Sequence Completed" "server$port.log" || return 0; sleep 0.1; done
+  echo "WRONG the server with $certificate does not start"
+  failed=1
+}
+stop() { kill -9 "$server"; wait "$server" 2> /dev/null || true; }
+block() { printf '<%s>\n%s\n</%s>\n' "$1" "$(cat "${@:2}")" "$1"; }
+# name, lines
+file() {
+  printf 'client\ndev tun\nproto udp\nnobind\n%b\n' "$2" > "$1.ovpn"
+  { grep -q '<ca>' "$1.ovpn" || block ca "${AUTHORITY:-top}.crt"; block cert client.crt; block key client.key; } >> "$1.ovpn"
+}
+condition() { tr --json status | jq -r --arg name "$1" '.lines[] | select(.name == $name) | .condition'; }
+asks() { tr --json status | jq -c --arg name "$1" '.lines[] | select(.name == $name) | .asked.question.change'; }
+problem() { tr --json status | jq -r --arg name "$1" '.lines[] | select(.name == $name) | .problem'; }
+until_on() { for _ in {1..450}; do [ "$(condition "$1")" != on ] || break; sleep 0.1; done; }
+turn_on() {
+  [ -n "$(condition "$1")" ] || tr import "$1.ovpn" > "import.$1.log" 2>&1 || { cat "import.$1.log"; return 0; }
+  tr on "$1" < /dev/null > "on.$1.log" 2>&1 &
+  for _ in {1..80}; do
+    [ "$(condition "$1")" != on ] || break
+    [ "$(problem "$1")" = null ] || break
+    sleep 0.1
+  done
+}
+
+count=0
+# what it is about, certificate, lines, what OpenVPN does, what we do, and why not
+both() {
+  local what=$1 certificate=$2 lines=$3 theirs=$4 ours=$5 why=${6:-null} name client
+  count=$((count + 1))
+  name="case$count"
+  serve 1200 "$certificate"
+  file "$name" "remote 192.0.2.1 1200\n$lines"
+  ip netns exec tv-home openvpn --config "$name.ovpn" --dev tunx --ifconfig-noexec --route-noexec --verb 3 > "$name.log" 2>&1 &
+  client=$!
+  for _ in {1..80}; do ! grep -q 'Initialization Sequence Completed\|VERIFY ERROR\|VERIFY [A-Z0-9 ]*ERROR\|TLS Error\|Exiting' "$name.log" || break; sleep 0.1; done
+  is "OpenVPN, $what" "$theirs" "$(grep -q 'Initialization Sequence Completed' "$name.log" && echo on || echo no)"
+  kill -9 "$client"
+  wait "$client" 2> /dev/null || true
+  turn_on "$name"
+  is "we,      $what" "$ours $why" "$([ "$(condition "$name")" = on ] && echo on || echo no) $(problem "$name")"
+  tr off --all > /dev/null
+  tr remove "$name" > /dev/null 2>&1 || true
+  stop
+}
+tls='remote-cert-tls server'
+crl() { block crl-verify "$@"; }
+
+echo "== who the server is"
+both "a certificate that is right" good "$tls" on on
+both "one that has expired" expired "$tls" no no "the certificate of the server has expired"
+both "one that does not count yet" early "$tls" no no "the certificate of the server is not valid yet. Is the clock of this machine right?"
+AUTHORITY=topold both "an authority that has expired" good "$tls" no no "the certificate of who vouches for the server has expired, or does not count yet"
+AUTHORITY=other both "another authority" good "$tls" no no "the certificate of the server is not from who should vouch for it"
+both "one through an authority in between" chain "$tls" on on
+both "one without a use of its key" usage "$tls" no no "the certificate of the server does not say what its key is for"
+both "one that does not say it is a server" purpose "$tls" no no "the certificate is not one for servers"
+both "the same without that check" purpose "" on on
+both "one for clients" clients "$tls" no no "the certificate is not one for servers"
+both "the last of two names" names "verify-x509-name last name" on on
+both "the first of two names" names "verify-x509-name good name" no no 'the server is "last" and not "good"'
+both "the whole name with an address of mail" mail 'verify-x509-name "O=Test, CN=mail, emailAddress=a@example.org"' on on
+both "a signature with SHA-1" sha1 "$tls" no no "the certificate of the server is signed with SHA-1 or MD5, which is not safe any more"
+both "a signature with MD5" md5 "$tls" no no "the certificate of the server is signed with SHA-1 or MD5, which is not safe any more"
+both "a key of 1024 bits" short "$tls" on no "the key of the server has 1024 bits, and less than 2048 is not safe"
+
+print=$(openssl x509 -in good.crt -noout -fingerprint -sha256 | cut -d= -f2)
+both "the fingerprint of the file" good "peer-fingerprint $print" on on
+both "another fingerprint" good "peer-fingerprint ${print//[1-9]/0}" no no "the certificate of the server is not the one that the file names"
+
+echo "== how options are written"
+# Each has a network of its own. OpenVPN says in its environment which it took.
+spellings=('route %s' ' route %s' '"route" %s' "'route' %s" '"route"%s' 'route "%s"' 'rou"te" %s' '"route %s"'
+  'Route %s' 'ROUTE %s' '--route %s' '#route %s' ' ;route %s' 'route %s # more' 'route %s;more' 'route#%s' '"route %s' 'route\ %s' 'rou\te %s'
+  '\"route %s' 'route \ %s' "route '%s'" '  "" route %s' 'route  %s  ' 'route %s"' "ro'ute %s")
+printf '#!/bin/sh\nenv | sed -n "s/^route_network_[0-9]*=//p" > %s/theirs\n' "$work" > took
+chmod 755 took
+spelled() {
+  for at in "${!spellings[@]}"; do
+    line=${spellings[at]/\%s/10.77.$at.0}
+    line=${line//\\/\\\\}
+    printf 'push "%s 255.255.255.0"\n' "${line//\"/\\\"}"
+  done > pushes
+  serve 1200 good --config pushes
+  file spelled "remote 192.0.2.1 1200\n$tls\n$1"
+  : > theirs
+  home openvpn --config spelled.ovpn --dev tunx --ifconfig-noexec --route-noexec --script-security 2 --route-up ./took --verb 3 > spelled.log 2>&1 &
+  for _ in {1..80}; do ! grep -q 'Initialization Sequence Completed\|Exiting' spelled.log || break; sleep 0.1; done
+  home pkill -9 -f spelled.ovpn || true
+  turn_on spelled
+  until_on spelled
+  tr --json status | jq -r '.lines[] | select(.name == "spelled").networks[]' | sed -n 's/^\(10\.77\..*\)\/.*/\1/p' | sort > ours
+  sort -o theirs theirs
+  tr off --all
+  tr remove spelled > /dev/null
+  stop
+}
+spelled ""
+is "every spelling is read as OpenVPN reads it" "$(cat theirs)" "$(cat ours)"
+is "and some were taken" yes "$([ "$(wc -l < ours)" -gt 8 ] && echo yes)"
+echo "      $(wc -l < ours) of ${#spellings[@]} are taken"
+spelled 'pull-filter ignore "route "'
+is "OpenVPN lets these around its filter" "10.77.2.0 10.77.3.0 10.77.4.0" "$(xargs < theirs)"
+is "we let none" "" "$(cat ours)"
+spellings=($'\troute %s' 'route %s')
+spelled ""
+is "neither takes a list with a tab in it" "" "$(cat theirs ours)"
+spellings=($'\xc2\xa0route %s')
+spelled ""
+is "or a space that is none" "" "$(cat theirs ours)"
+
+echo "== lists of what was revoked"
+both "nothing revoked" good "$(crl top.none)" on on
+both "a list that is too old" good "$(crl top.old)" no no "the list of revoked certificates is too old"
+both "lists for both levels" chain "$(crl top.none between.none)" on on
+both "the one in between was revoked" chain "$(crl top.between between.none)" no no "the certificate of the server was revoked"
+both "the lowest was revoked" chain "$(crl top.none between.below)" no no "the certificate of the server was revoked"
+both "no list of the one in between" chain "$(crl top.none)" on no "there is no list of revoked certificates from everybody who vouches for the server"
+both "no list of the top" chain "$(crl between.none)" on no "there is no list of revoked certificates from everybody who vouches for the server"
+
+echo "== more than one server"
+wrong="remote 192.0.2.3 1201\nremote 192.0.2.1 1200\n$tls"
+serve 1201 clients --local 192.0.2.3
+bad=$server
+serve 1200 good --local 192.0.2.1 --push "route 198.51.100.0 255.255.255.0"
+file second "$wrong"
+turn_on second
+until_on second
+is "after one with a wrong certificate comes the next" on "$(condition second)"
+is "and it carries" 10.10.0.2 "$(get 198.51.100.7)"
+tr off --all
+stop
+serve 1200 good --local 192.0.2.1 --proto tcp-server --push "route 198.51.100.0 255.255.255.0"
+file blocks "<connection>\nremote 192.0.2.3 1203 udp\n</connection>\n<connection>\nremote 192.0.2.1 1200 tcp-client\n</connection>\n$tls"
+turn_on blocks
+until_on blocks
+is "a block with TCP after one with UDP that is silent" on "$(condition blocks)"
+is "and it carries as well" 10.10.0.2 "$(get 198.51.100.7)"
+tr off --all
+stop
+kill -9 "$bad"
+
+echo "== what was held stays held"
+file all "remote 192.0.2.1 1200\n$tls\nredirect-gateway def1"
+tr import all.ovpn > /dev/null 2>&1
+far tcpdump -nn -i far --immediate-mode -w first.pcap '(src host 192.0.2.2 or src host 10.99.0.2) and not port 1200 and not arp' 2> /dev/null &
+sleep 0.5
+tr on all < /dev/null > on.all.log 2>&1 &
+for _ in {1..50}; do [ "$(condition all)" != connecting ] || break; sleep 0.1; done
+is "a file that names everything holds before its server answers" nothing "$(get 198.51.100.7 1)"
+home python3 -c 'import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+for port in (53, 853, 9):
+    for to in ("198.51.100.7", "10.99.0.1"):
+        try: port == 9 and to != "198.51.100.7" or s.sendto(b"x", (to, port))
+        except OSError: pass'
+is "also questions for names" nothing "$(get 198.51.100.53 1)"
+sleep 0.5
+far pkill tcpdump
+sleep 0.5
+is "nothing of it was on the wire" "" "$(tcpdump -nn -r first.pcap 2> /dev/null)"
+serve 1200 good --push "redirect-gateway def1" --push "dhcp-option DNS 10.10.0.1"
+for _ in {1..20}; do [ "$(condition all)" != on ] || break; sleep 1; done
+is "then its server carries everything" 10.10.0.2 "$(get 198.51.100.7)"
+tr off --all
+tr remove all > /dev/null
+stop
+file all "remote 192.0.2.1 1200\n$tls"
+serve 1200 good --push "redirect-gateway def1" --push "dhcp-option DNS 10.10.0.1"
+turn_on all
+is "one that says so itself carries everything too" 10.10.0.2 "$(get 198.51.100.7)"
+is "nothing is asked" null "$(asks all)"
+stop
+serve 1200 good --push "route 203.0.113.0 255.255.255.0"
+for _ in {1..30}; do [ "$(asks all)" = null ] || break; sleep 1; done
+is "a server that comes back with less changes nothing by itself" 10.10.0.2 "$(get 198.51.100.7)"
+is "it is asked, with the names" true "$(asks all | jq .names)"
+echo n | tr answer all > /dev/null 2>&1 || true
+is "no is no" "10.10.0.2 null" "$(get 198.51.100.7) $(asks all)"
+tr off --all
+is "off is off" 192.0.2.2 "$(get 198.51.100.7)"
+turn_on all
+for _ in {1..30}; do [ "$(asks all)" = null ] || break; sleep 1; done
+is "after a new start it is still held" 10.10.0.2 "$(get 198.51.100.7)"
+echo y | tr answer all > /dev/null 2>&1 || true
+sleep 1
+is "and yes lets it go directly" "192.0.2.2 null" "$(get 198.51.100.7) $(asks all)"
+tr off --all
+stop
+
+echo "== names that a server wants"
+serve 1201 good --local 192.0.2.1 --push "redirect-gateway def1" --push "dhcp-option DNS 10.11.0.1"
+first=$server
+serve 1200 good --local 192.0.2.3 --push "route 10.77.0.0 255.255.0.0" --push "dhcp-option DNS 10.10.0.1" \
+  --push "dhcp-option DOMAIN corp.example" --push "dhcp-option DOMAIN-SEARCH com"
+file whole "remote 192.0.2.1 1201\n$tls"
+file office "remote 192.0.2.3 1200\n$tls"
+turn_on whole
+turn_on office
+until_on office
+sleep 1
+told() { grep -c "^domain .*$1" names.log || true; }
+is "next to one that carries everything it is asked first" '["corp.example"]' "$(asks office | jq -c .domains)"
+number() { tr --json status | jq --arg name "$1" '.lines[] | select(.name == $name).asked.number'; }
+is "until then nobody looks there" 0 "$(told corp.example)"
+is "all of com is refused" 1 "$(problem office | grep -c 'under com, which belongs to everybody')"
+echo y | tr answer office > /dev/null 2>&1 || true
+sleep 1
+is "after yes it is asked no more" null "$(asks office)"
+cat > names.py << 'END'
+# Answers each question with the number of the server that was asked: 10, 11, or 0 for the one of the network itself.
+import select, socket
+socks = {}
+for address in ("10.10.0.1", "10.11.0.1", "192.0.2.1"):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_IP, 15, 1)
+    s.bind((address, 53))
+    socks[s] = int(address.split(".")[1])
+while True:
+    for s in select.select(list(socks), [], [])[0]:
+        data, to = s.recvfrom(999)
+        question = data[12:data.index(b"\0", 12) + 5]
+        answer = b"\xc0\x0c\0\1\0\1\0\0\0\1\0\4" + bytes([192, 0, 2, socks[s]])
+        s.sendto(data[:2] + b"\x81\x80\0\1\0\1\0\0\0\0" + question + answer, to)
+END
+far python3 names.py > names.out 2>&1 &
+who() {
+  home python3 -c 'import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(3)
+name = b"".join(bytes([len(part)]) + part.encode() for part in sys.argv[1].split("."))
+s.sendto(b"\1\2\1\0\0\1\0\0\0\0\0\0" + name + b"\0\0\1\0\1", ("198.18.53.53", 53))
+try: print(s.recv(999)[-1])
+except OSError: print("nobody")' "$1"
+}
+sleep 0.5
+is "and those names go to it, and others to the first" "10 11 11" "$(who a.corp.example) $(who example.net) $(who example.com)"
+stop
+serve 1200 good --local 192.0.2.3 --push "route 10.77.0.0 255.255.0.0" --push "dhcp-option DNS 10.10.0.1"
+for _ in {1..30}; do [ "$(asks office)" = null ] || break; sleep 1; done
+is "a server that names a domain no more is asked about" '["corp.example"]' "$(asks office | jq -c .gone)"
+is "until then those names go to it" 10 "$(who b.corp.example)"
+kill -9 "$(cat service.pid)"
+wait "$service" 2> /dev/null || true
+run
+for _ in {1..30}; do [ "$(asks office)" = null ] || break; sleep 1; done
+is "also after a crash" '10 ["corp.example"]' "$(who c.corp.example) $(asks office | jq -c .gone)"
+echo y | tr answer office > /dev/null 2>&1 || true
+sleep 1
+is "after yes they do not" "11 null" "$(who d.corp.example) $(asks office)"
+stop
+routes() { for at in $(seq 1 "$1"); do printf -- '--push\0route 203.0.113.%s 255.255.255.255\0' "$((at * 2))"; done; }
+mapfile -d '' -t many < <(routes 60)
+serve 1200 good --local 192.0.2.3 "${many[@]}" --push "route 10.77.0.0 255.255.0.0" --push "dhcp-option DNS 10.10.0.1"
+for _ in {1..30}; do [ "$(tr --json status | jq '.lines[] | select(.name == "office").networks_in_all')" -lt 60 ] || break; sleep 1; done
+stop
+serve 1200 good --local 192.0.2.3 --push "route 203.0.113.120 255.255.255.255" --push "route 10.77.0.0 255.255.0.0" \
+  --push "dhcp-option DNS 10.10.0.1"
+for _ in {1..30}; do [ "$(asks office)" = null ] || break; sleep 1; done
+is "a long list says how long it is" "50 59" "$(asks office | jq -r '"\(.networks | length) \(.in_all)"')"
+before=$(number office)
+stop
+serve 1200 good --local 192.0.2.3 --push "route 10.77.0.0 255.255.0.0" --push "dhcp-option DNS 10.10.0.1"
+for _ in {1..30}; do [ "$(asks office | jq .in_all)" = 59 ] || break; sleep 1; done
+is "one more is another question" "60 yes" "$(asks office | jq .in_all) $([ "$(number office)" != "$before" ] && echo yes)"
+old=$(home python3 -c 'import json, socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.connect("/run/tunnelrow/control")
+s.sendall(json.dumps({"answer": {"name": "office", "number": int(sys.argv[1]), "answer": {"agree": {}}}}).encode() + b"\n")
+print(s.makefile().readline(), end="")' "$before")
+is "a yes to the one before does nothing" "1 60" "$(grep -c 'not asked any more' <<< "$old" || true) $(asks office | jq .in_all)"
+echo y | tr answer office > answered.log 2>&1 || true
+sleep 1
+is "a yes to this one does" "null 1" "$(asks office) $(grep -c 'and 52 more, 60 in all' answered.log || true)"
+is "and com never was" 0 "$(grep -c '^domain .*[ ~.]com\( \|$\)' names.log || true)"
+tr off --all
+kill -9 "$first"
+stop
+exit "$failed"

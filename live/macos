@@ -88,7 +88,7 @@ sudo ifconfig feth0 inet 10.77.0.2/24 up
 sudo ifconfig feth0 inet6 2001:db8::2 prefixlen 64
 sudo ifconfig feth1 up
 mkfifo "$work/orders"
-sudo env SECRET="$SECRET" PASSWORD="$PASSWORD" "$internet" feth1 < "$work/orders" > "$work/wire" 2>&1 &
+sudo env SECRET="$SECRET" PASSWORD="$PASSWORD" "$internet" feth1 "$work/open.ovpn" < "$work/orders" > "$work/wire" 2>&1 &
 exec 3> "$work/orders"
 sudo route -qn delete default > /dev/null
 sudo route -qn add default 10.77.0.1 > /dev/null
@@ -221,6 +221,31 @@ watch_wire
 is "it stops when the first is gone" nothing "$(get 198.51.100.1 2)"
 is "nothing leaked" 0 "$(leaked '> 203.0.113.1 17')"
 order "on 203.0.113.1"
+tr off --all
+
+echo "== OpenVPN"
+tr import "$work/open.ovpn" > "$work/said" 2>&1
+is "a script in the file is named" 1 "$(grep -c 'a script, never run: up' "$work/said")"
+tr on open
+is "goes out at its server" 203.0.115.1 "$(get 198.51.100.1)"
+is "names are looked up inside" 203.0.115.1 "$(get web.example.com)"
+is "a large file comes through" 5000000 "$(size 198.51.100.1/size/5000000)"
+is "what the server says is read by a user of its own" yes "$(ps -axo uid=,command= | awk '/service [s]peak/ && $1 >= 1952000000 { print "yes" }')"
+order "off 203.0.115.1"
+watch_wire
+sleep 12
+is "traffic stops when its server is gone" nothing "$(get 198.51.100.1 2)"
+sudo pkill -9 -f 'service speak'
+sleep 1
+is "also when its process dies" nothing "$(get 198.51.100.1 2)"
+is "nothing leaked" 0 "$(leaked '> 203.0.115.1 17')"
+order "on 203.0.115.1"
+tr on open
+is "until somebody starts it again" 203.0.115.1 "$(get 198.51.100.1)"
+tr off --all
+tr chain add mixed one open
+tr on mixed
+is "it goes through another one" 203.0.115.1 "$(get 198.51.100.1)"
 tr off --all
 
 echo "== L2TP over IPsec"
