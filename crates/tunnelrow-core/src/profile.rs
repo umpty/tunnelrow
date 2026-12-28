@@ -245,13 +245,38 @@ pub struct ServerName {
     pub by: By,
 }
 
+/// One server of several, and how it is reached.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Remote {
+    pub endpoint: Endpoint,
+    pub protocol: Protocol,
+}
+
+/// What happens to an option of the server that begins with a text. The first that fits decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Verdict {
+    Accept,
+    /// It is not taken over.
+    Ignore,
+    /// Nobody connects to a server that says this.
+    Reject,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Filter {
+    pub verdict: Verdict,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[expect(clippy::struct_excessive_bools, reason = "each is one line of a file")]
 pub struct OpenVpn {
     /// Servers that lead to the same VPN, in the order in which they are tried.
-    pub remotes: Vec<Endpoint>,
-    pub protocol: Protocol,
+    pub remotes: Vec<Remote>,
     /// Who vouches for the server, as PEM.
     pub authorities: String,
     /// Fingerprints of the server instead of somebody who vouches for it.
@@ -272,6 +297,9 @@ pub struct OpenVpn {
     /// The certificate has to say that it is one for servers.
     #[serde(default)]
     pub server_only: bool,
+    /// It also has to say what its key is for.
+    #[serde(default)]
+    pub names_usage: bool,
     /// Whether the server wants a user name and password.
     #[serde(default)]
     pub signs_in: bool,
@@ -295,9 +323,8 @@ pub struct OpenVpn {
     /// Networks and DNS servers of the server are not taken over.
     #[serde(default)]
     pub own_routes: bool,
-    /// Options of the server that begin like this are not taken over.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ignored: Vec<String>,
+    pub filters: Vec<Filter>,
 }
 
 impl OpenVpn {
@@ -308,7 +335,7 @@ impl OpenVpn {
         if self.remotes.len() > MOST_PEERS || self.fingerprints.len() > MOST_PEERS {
             return Err(BadProfile::ManyPeers);
         }
-        if self.options.len() > MOST_NETWORKS {
+        if self.options.len() > MOST_NETWORKS || self.filters.len() > MOST_NETWORKS {
             return Err(BadProfile::ManyNetworks);
         }
         if self.authorities.is_empty() && self.fingerprints.is_empty() {
@@ -352,7 +379,7 @@ impl Kind {
                 .map(|peer| (peer.endpoint.clone(), Protocol::Udp))
                 .collect(),
             Self::OpenVpn(openvpn) => {
-                let with = |remote: &Endpoint| (remote.clone(), openvpn.protocol);
+                let with = |remote: &Remote| (remote.endpoint.clone(), remote.protocol);
                 openvpn.remotes.iter().map(with).collect()
             }
             #[cfg(feature = "made-up")]
@@ -362,7 +389,7 @@ impl Kind {
 
     /// True when it cannot run through another VPN, so in a chain it can only be the first.
     pub fn only_first(&self) -> bool {
-        matches!(self, Self::OpenVpn(openvpn) if openvpn.protocol == Protocol::Tcp)
+        matches!(self, Self::OpenVpn(openvpn) if openvpn.remotes.iter().all(|remote| remote.protocol == Protocol::Tcp))
     }
 
     /// True when one server is enough, because each of them leads to the same VPN.
@@ -399,6 +426,11 @@ impl Offer {
         if self.addresses.is_empty() {
             return Err(BadProfile::NoAddress);
         }
+        self.check_file()
+    }
+
+    /// The same for what a file says. The address of its own can come from the server.
+    fn check_file(&self) -> Result<(), BadProfile> {
         if [self.addresses.len(), self.dns.len(), self.domains.len()]
             .iter()
             .any(|count| *count > MOST_ADDRESSES)
@@ -545,8 +577,10 @@ impl Profile {
         offer: Offer,
         kind: Kind,
     ) -> Result<Self, BadProfile> {
-        if kind.knows_offer() || offer != Offer::default() {
+        if kind.knows_offer() {
             offer.check()?;
+        } else {
+            offer.check_file()?;
         }
         match &kind {
             Kind::WireGuard(wireguard) => wireguard.check()?,

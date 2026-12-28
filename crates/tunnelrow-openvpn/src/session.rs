@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tunnelrow_core::adapter::{Action, Adapter, Health, State};
 use tunnelrow_core::kind::{Answer, News, Protocol, Purpose, Question};
-use tunnelrow_core::profile::{OpenVpn, SecretText};
+use tunnelrow_core::profile::{OpenVpn, SecretText, Verdict};
 use zeroize::Zeroizing;
 
 pub(crate) const PING: [u8; 16] = [
@@ -44,11 +44,12 @@ const ABLE: u32 = 1 << 1 | 1 << 2 | 1 << 3 | 1 << 4 | 1 << 6 | 1 << 11;
 pub struct Start<'a> {
     pub profile: &'a OpenVpn,
     pub texts: &'a BTreeMap<Purpose, SecretText>,
-    pub servers: Vec<SocketAddr>,
+    pub servers: Vec<(SocketAddr, Protocol)>,
 }
 
 struct Connection {
     server: SocketAddr,
+    over_tcp: bool,
     wrap: Wrap,
     seconds: u32,
     own: [u8; 8],
@@ -89,7 +90,7 @@ pub struct Session {
     private_key: Option<SecretText>,
     passphrase: Option<SecretText>,
     tunnel_key: Option<SecretText>,
-    servers: Vec<SocketAddr>,
+    servers: Vec<(SocketAddr, Protocol)>,
     at: usize,
     failures: u32,
     user: Option<String>,
@@ -108,6 +109,8 @@ pub struct Session {
 enum Trouble {
     /// The next server, or the same one after a while.
     Again,
+    /// The same, and the user can see why. Somebody on the way can cause any of these, so none of them is the end.
+    Next(String),
     /// Nothing but the user helps.
     Over(String),
     /// The server did not take the user.
@@ -251,7 +254,7 @@ impl Session {
     fn connect(&self, now: Instant) -> Result<Connection, String> {
         let config = self.config.as_ref().ok_or("its certificates are gone")?;
         let server = self.servers.get(self.at % self.servers.len().max(1));
-        let server = *server.ok_or("it has no server")?;
+        let (server, protocol) = *server.ok_or("it has no server")?;
         let hidden = self
             .profile
             .hidden
@@ -269,6 +272,7 @@ impl Session {
         let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
         Ok(Connection {
             server,
+            over_tcp: protocol == Protocol::Tcp,
             wrap,
             seconds: u32::try_from(since.unwrap_or_default().as_secs()).unwrap_or(u32::MAX),
             own,
@@ -296,6 +300,10 @@ impl Session {
             .collect()
     }
 
+    fn is_over_tcp(&self) -> bool {
+        matches!(&self.stage, Stage::Tries(connection) if connection.over_tcp)
+    }
+
     fn told(&self) -> (String, String) {
         let ciphers: Vec<&str> = self.ciphers().iter().map(|cipher| cipher.name()).collect();
         let first = ciphers.first().copied().unwrap_or("AES-256-GCM");
@@ -304,7 +312,7 @@ impl Session {
             .skip(4)
             .take_while(char::is_ascii_digit)
             .collect();
-        let protocol = if self.profile.protocol == Protocol::Tcp {
+        let protocol = if self.is_over_tcp() {
             "TCPv4_CLIENT"
         } else {
             "UDPv4"
@@ -423,7 +431,7 @@ impl Session {
         let agreed = channel.is_agreed();
         let texts = channel
             .take(message.kind, &message.body, own, &hello)
-            .map_err(Trouble::Over)?;
+            .map_err(Trouble::Next)?;
         let newly = !agreed && channel.is_agreed();
         connection.heard = now;
         if channel.is_answered()
@@ -461,7 +469,7 @@ impl Session {
             (Some(_), Some(cipher)) if ciphers.contains(&cipher) => cipher,
             (Some(name), _) => {
                 let name = tunnelrow_core::text::shown(name);
-                return Err(Trouble::Over(format!(
+                return Err(Trouble::Next(format!(
                     "the server wants {name}, which the file does not allow"
                 )));
             }
@@ -475,7 +483,7 @@ impl Session {
                     .and_then(Cipher::named)
                     .filter(|cipher| ciphers.contains(cipher));
                 found.or_else(|| ciphers.first().copied()).ok_or_else(|| {
-                    Trouble::Over("no way of encrypting is left that both sides know".to_owned())
+                    Trouble::Next("no way of encrypting is left that both sides know".to_owned())
                 })?
             }
         };
@@ -565,13 +573,18 @@ impl Session {
                 word,
                 "route" | "route-ipv6" | "redirect-gateway" | "dhcp-option" | "dns"
             );
-            let ignored = self
-                .profile
-                .ignored
-                .iter()
-                .any(|begin| option.starts_with(begin.as_str()));
-            if !(ignored || about_routes && self.profile.own_routes) {
-                connection.got.take(option);
+            let mut filters = self.profile.filters.iter();
+            let filter = filters.find(|filter| option.starts_with(filter.text.as_str()));
+            match filter.map(|filter| filter.verdict) {
+                Some(Verdict::Ignore) => {}
+                Some(Verdict::Reject) => {
+                    return Err(Trouble::Next(format!(
+                        "the server says \"{}\", which the file refuses",
+                        tunnelrow_core::text::shown(word)
+                    )));
+                }
+                _ if about_routes && self.profile.own_routes => {}
+                _ => connection.got.take(option),
             }
         }
         if more {
@@ -584,10 +597,10 @@ impl Session {
         pushed.framing = pushed.framing.or(self.profile.framing);
         pushed.finish();
         if let Some(problem) = &pushed.problem {
-            return Err(Trouble::Over(problem.clone()));
+            return Err(Trouble::Next(problem.clone()));
         }
         if let Some(token) = pushed.token.take() {
-            self.token = Some(SecretText::new(token));
+            self.token = Some(token);
         }
         let offer = pushed.offer.clone();
         connection.pushed = Some(pushed);
@@ -607,13 +620,14 @@ impl Session {
     fn handle(&mut self, trouble: Trouble, now: Instant, actions: &mut Vec<Action>) {
         match trouble {
             Trouble::Over(reason) => self.end(reason, actions),
-            Trouble::Again => self.again(now, actions),
+            Trouble::Again => self.again(None, now, actions),
+            Trouble::Next(reason) => self.again(Some(reason), now, actions),
             Trouble::Refused(told) => self.refused(&told, now, actions),
         }
     }
 
     /// Goes on with the next server, at first at once and then slower.
-    fn again(&mut self, now: Instant, actions: &mut Vec<Action>) {
+    fn again(&mut self, reason: Option<String>, now: Instant, actions: &mut Vec<Action>) {
         if matches!(&self.stage, Stage::Tries(connection) if connection.signed) {
             // A code works once, and nobody knows whether this one was used.
             self.code = None;
@@ -628,8 +642,8 @@ impl Session {
             rounds => LONGEST_PAUSE.min(Duration::from_secs(1 << rounds.min(6))),
         };
         self.stage = Stage::Pauses(now + pause);
-        actions.push(Action::Tell(if self.worked {
-            News::Lost { reason: None }
+        actions.push(Action::Tell(if self.worked || reason.is_some() {
+            News::Lost { reason }
         } else {
             News::Connecting
         }));
@@ -857,7 +871,7 @@ impl Adapter for Session {
     }
 
     fn servers(&self) -> Vec<SocketAddr> {
-        self.servers.clone()
+        self.servers.iter().map(|(server, _)| *server).collect()
     }
 
     fn answer(&mut self, answer: Answer, now: Instant, actions: &mut Vec<Action>) {
@@ -892,8 +906,9 @@ impl Adapter for Session {
     }
 
     fn broken(&mut self, now: Instant, actions: &mut Vec<Action>) {
-        if matches!(self.stage, Stage::Tries(_)) {
-            self.again(now, actions);
+        // One over UDP does not break. What is said here is about an earlier one then.
+        if self.is_over_tcp() {
+            self.again(None, now, actions);
         }
     }
 
@@ -902,6 +917,26 @@ impl Adapter for Session {
             connection.send(&BYE, now, actions);
         }
         self.stage = Stage::Over;
+    }
+}
+
+#[cfg(feature = "lab")]
+impl Session {
+    /// As after so many packets that new keys are needed.
+    pub fn wear_out(&mut self) {
+        if let Stage::Tries(connection) = &mut self.stage {
+            for (_, keys) in &mut connection.keys {
+                keys.wear_out(0xf000_0000);
+            }
+        }
+    }
+
+    /// How many agreements on keys there are now.
+    pub fn agreements(&self) -> usize {
+        match &self.stage {
+            Stage::Tries(connection) => connection.channels.len(),
+            _ => 0,
+        }
     }
 }
 

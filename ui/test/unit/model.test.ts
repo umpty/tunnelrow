@@ -140,24 +140,27 @@ describe('notes', () => {
 });
 
 test('tells about problems, scripts and what has no effect', () => {
-  const left = (key: string, script: boolean, unknown = false) => ({
+  const left = (key: string, script: boolean, unknown = false, warning = '') => ({
     line: 3,
     key,
+    value: warning,
     script,
     unknown,
+    warning: warning !== '',
   });
   expect(
     report([
       {
         file: 'a',
         added: { name: 'a' },
-        left_out: [left('PostUp', true), left('Table', false), left('x', false, true)],
+        left_out: [left('PostUp', true), left('Table', false), left('x', false, true), left('remote', false, false, 'nobody checks the server')],
       },
       { file: 'b', left_out: [], problem: 'line 1: no' },
     ]),
   ).toEqual([
     'a: script left out, line 3 (PostUp)',
     'a: no effect here, line 3 (x)',
+    'a: remote: nobody checks the server',
     'b: line 1: no',
   ]);
 });

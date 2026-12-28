@@ -79,9 +79,11 @@ fn random<const N: usize>() -> Option<[u8; N]> {
     Some(bytes)
 }
 
-fn string(text: &str) -> Vec<u8> {
+fn string(text: &str) -> Zeroizing<Vec<u8>> {
     let length = u16::try_from(text.len() + 1).unwrap_or(0);
-    let mut bytes = length.to_be_bytes().to_vec();
+    // As much room as it needs, so that no copy of it stays behind.
+    let mut bytes = Zeroizing::new(Vec::with_capacity(text.len() + 3));
+    bytes.extend(length.to_be_bytes());
     if length > 0 {
         bytes.extend_from_slice(text.as_bytes());
         bytes.push(0);

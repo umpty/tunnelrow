@@ -16,18 +16,47 @@ use zeroize::Zeroizing;
 
 const SESSION: [u8; 8] = *b"a server";
 const PIECE: usize = 1100;
+const OLD: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
 
 /// Somebody who vouches, and a server that is vouched for. Made anew each time.
 pub struct Papers {
     pub authority: String,
+    /// With the one in between behind it, if there is one.
     pub certificate: String,
     pub key: String,
-    /// A list of revoked certificates without this one, and one with it.
+    /// A list of revoked certificates without the server, and one with it.
     pub lists: [String; 2],
+    /// The same two about the one in between, from the top.
+    pub above: [String; 2],
+}
+
+/// How the papers differ from those that are in order.
+#[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each is one thing that is odd"
+)]
+pub struct Odd<'a> {
+    /// Another authority signs the server.
+    pub between: bool,
+    /// The one at the top does not count any more.
+    pub old_top: bool,
+    /// The certificate does not say what it is for.
+    pub no_purpose: bool,
+    pub no_usage: bool,
+    /// A second common name after the first.
+    pub second_name: Option<&'a str>,
+    pub mail: Option<&'a str>,
+    /// The lists are from long ago.
+    pub old_lists: bool,
 }
 
 impl Papers {
     pub fn new(server: &str) -> Self {
+        Self::odd(server, &Odd::default())
+    }
+
+    pub fn odd(server: &str, odd: &Odd<'_>) -> Self {
         use rcgen::{
             BasicConstraints, CertificateParams, CertifiedIssuer, DnType, ExtendedKeyUsagePurpose,
             IsCa, KeyPair, KeyUsagePurpose, SerialNumber,
@@ -37,41 +66,55 @@ impl Papers {
             params.distinguished_name.push(DnType::CommonName, name);
             params
         };
-        let mut above = named("Nobody");
-        above.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-        above.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-        let key = || KeyPair::generate().expect("a key");
-        let issuer = CertifiedIssuer::self_signed(above, key()).expect("an authority");
-        let mut below = named(server);
-        let serial = SerialNumber::from(vec![1, 2, 3]);
-        below.serial_number = Some(serial.clone());
-        below.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        let key = key();
-        let certificate = below.signed_by(&key, &issuer).expect("a certificate");
-        let list = |revoked: Vec<rcgen::RevokedCertParams>| {
-            let list = rcgen::CertificateRevocationListParams {
-                this_update: rcgen::date_time_ymd(2020, 1, 1),
-                next_update: rcgen::date_time_ymd(2120, 1, 1),
-                crl_number: SerialNumber::from(vec![1]),
-                issuing_distribution_point: None,
-                revoked_certs: revoked,
-                key_identifier_method: rcgen::KeyIdMethod::Sha256,
-            };
-            list.signed_by(&issuer)
-                .and_then(|list| list.pem())
-                .expect("a list")
+        let vouches = |name: &str| {
+            let mut above = named(name);
+            above.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+            above.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            above
         };
-        let revoked = rcgen::RevokedCertParams {
-            serial_number: serial,
-            revocation_time: rcgen::date_time_ymd(2021, 1, 1),
-            reason_code: None,
-            invalidity_date: None,
+        let key = || KeyPair::generate().expect("a key");
+        let mut top = vouches("Nobody");
+        if odd.old_top {
+            top.not_before = rcgen::date_time_ymd(2000, 1, 1);
+            top.not_after = rcgen::date_time_ymd(2001, 1, 1);
+        }
+        let top = CertifiedIssuer::self_signed(top, key()).expect("an authority");
+        let serial = |number: u8| SerialNumber::from(vec![1, 2, number]);
+        let mut below = named(server);
+        if let Some(second) = odd.second_name {
+            let name = DnType::CustomDnType(vec![2, 5, 4, 3]);
+            below.distinguished_name.push(name, second);
+        }
+        if let Some(mail) = odd.mail {
+            let name = DnType::CustomDnType(vec![1, 2, 840, 113_549, 1, 9, 1]);
+            below.distinguished_name.push(name, mail);
+        }
+        below.serial_number = Some(serial(3));
+        if !odd.no_purpose {
+            below.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        }
+        if !odd.no_usage {
+            below.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        }
+        let own = key();
+        let above = lists(&top, &serial(2), odd.old_lists);
+        let (certificate, lists) = if odd.between {
+            let mut middle = vouches("Somebody");
+            middle.serial_number = Some(serial(2));
+            let middle = CertifiedIssuer::signed_by(middle, key(), &top).expect("an authority");
+            let certificate = below.signed_by(&own, &middle).expect("a certificate");
+            let lists = lists(&middle, &serial(3), odd.old_lists);
+            (format!("{}{}", certificate.pem(), middle.pem()), lists)
+        } else {
+            let certificate = below.signed_by(&own, &top).expect("a certificate");
+            (certificate.pem(), lists(&top, &serial(3), odd.old_lists))
         };
         Self {
-            lists: [list(Vec::new()), list(vec![revoked])],
-            authority: issuer.pem(),
-            certificate: certificate.pem(),
-            key: key.serialize_pem(),
+            authority: top.pem(),
+            certificate,
+            key: own.serialize_pem(),
+            lists,
+            above,
         }
     }
 }
@@ -83,6 +126,8 @@ pub struct Setup<'a> {
     pub hidden: Option<(Hidden, &'a str)>,
     /// What it answers to a client that asks for its options.
     pub push: &'a str,
+    /// It knows nothing newer than TLS 1.2.
+    pub old: bool,
 }
 
 pub struct Server {
@@ -135,7 +180,11 @@ impl Server {
         #[expect(deprecated, reason = "the client has the same one")]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let config = ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(if setup.old {
+                OLD
+            } else {
+                rustls::DEFAULT_VERSIONS
+            })
             .expect("versions")
             .with_no_client_auth()
             .with_single_cert(chain, key)
@@ -245,6 +294,11 @@ impl Server {
         client.flush()
     }
 
+    /// Says that the messages of another session arrived.
+    pub fn confuse(&mut self) -> Option<Vec<u8>> {
+        Some(self.client.as_mut()?.confuse())
+    }
+
     /// Sends a packet into the tunnel.
     pub fn send(&mut self, packet: &[u8]) -> Option<Vec<u8>> {
         self.client.as_mut()?.keys.as_mut()?.seal(packet)
@@ -252,6 +306,20 @@ impl Server {
 }
 
 impl Client {
+    /// Says that everything of another session arrived.
+    fn confuse(&mut self) -> Vec<u8> {
+        let mut head = [0; HEAD];
+        head[0] = ACK << 3;
+        head[1..].copy_from_slice(&SESSION);
+        let mut body = vec![4];
+        for number in 0..4_u32 {
+            body.extend(number.to_be_bytes());
+        }
+        body.extend(b"other one");
+        body.truncate(1 + 16 + 8);
+        self.wrap.seal(head, &body, 1)
+    }
+
     fn send(&mut self, kind: u8, payload: &[u8], acknowledges: Option<u32>) -> Vec<u8> {
         let mut head = [0; HEAD];
         head[0] = kind << 3;
@@ -334,4 +402,30 @@ impl Client {
         let length = u16::try_from(options.len()).ok()?.to_be_bytes();
         Some([&[0, 0, 0, 0, 2][..], &mine[0], &mine[1], &length, options].concat())
     }
+}
+
+fn lists<S: rcgen::SigningKey>(
+    issuer: &rcgen::Issuer<'_, S>,
+    serial: &rcgen::SerialNumber,
+    old: bool,
+) -> [String; 2] {
+    let revoked = rcgen::RevokedCertParams {
+        serial_number: serial.clone(),
+        revocation_time: rcgen::date_time_ymd(2020, 1, 1),
+        reason_code: None,
+        invalidity_date: None,
+    };
+    [Vec::new(), vec![revoked]].map(|revoked_certs| {
+        let list = rcgen::CertificateRevocationListParams {
+            this_update: rcgen::date_time_ymd(2020, 1, 1),
+            next_update: rcgen::date_time_ymd(if old { 2021 } else { 2120 }, 1, 1),
+            crl_number: rcgen::SerialNumber::from(vec![1]),
+            issuing_distribution_point: None,
+            revoked_certs,
+            key_identifier_method: rcgen::KeyIdMethod::Sha256,
+        };
+        list.signed_by(issuer)
+            .and_then(|list| list.pem())
+            .expect("a list")
+    })
 }

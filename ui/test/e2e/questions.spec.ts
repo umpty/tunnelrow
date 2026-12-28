@@ -65,3 +65,26 @@ test('names the place that the browser goes to', async ({ page }) => {
       ['answer', { name: 'office', number: 7, answer: { opened: {} } }],
     ]);
 });
+
+test('shows what a server wants to change, and agrees to nothing by itself', async ({ page }) => {
+  const change = { domains: ['example.org'], networks: ['0.0.0.0/0'], names: true };
+  await open(page, 'full', { change });
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toContainText('The server of office wants a change');
+  await expect(dialog).toContainText('example.org');
+  await expect(dialog).toContainText('0.0.0.0/0');
+  await expect(dialog).toContainText('Looked up in the open');
+  await accessible(page);
+  await page.keyboard.press('Enter');
+  expect(await asked(page)).toEqual([]);
+  await expect(dialog).toBeHidden();
+  await page
+    .getByRole('navigation')
+    .getByRole('button', { name: /^office/ })
+    .click();
+  await page.getByRole('button', { name: 'Look at the change' }).click();
+  await dialog.getByRole('button', { name: 'Allow' }).click();
+  await expect
+    .poll(() => asked(page))
+    .toEqual([['answer', { name: 'office', number: 7, answer: { agree: {} } }]]);
+});

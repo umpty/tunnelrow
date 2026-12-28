@@ -1,6 +1,7 @@
 //! Asking the user what a VPN wants to know.
 
 use crate::print::ask;
+use std::fmt::Write as _;
 use std::io::{self, BufRead, IsTerminal};
 use tunnelrow_client::service as client;
 use tunnelrow_core::control::{Asked, Request};
@@ -56,6 +57,14 @@ fn text(prompt: &str, shown: bool) -> anyhow::Result<Option<SecretText>> {
 }
 
 /// Puts a question to the user and gives the answer to the service. An empty line cancels.
+fn listed(all: &[impl ToString]) -> String {
+    let mut texts: Vec<String> = all.iter().take(8).map(ToString::to_string).collect();
+    if all.len() > texts.len() {
+        texts.push("and more".to_owned());
+    }
+    texts.join(", ")
+}
+
 pub(crate) fn answer(asked: Asked, keep: bool) -> anyhow::Result<()> {
     let name = &asked.name;
     let answer = match &asked.question {
@@ -97,6 +106,34 @@ pub(crate) fn answer(asked: Asked, keep: bool) -> anyhow::Result<()> {
             ))?;
             if yes("Is this the right fingerprint?")? {
                 Answer::Trust {}
+            } else {
+                Answer::Cancel {}
+            }
+        }
+        Question::Change {
+            domains,
+            networks,
+            names,
+        } => {
+            let mut text = format!("{name}: its server wants a change.\n");
+            if !domains.is_empty() {
+                let _ = writeln!(text, "  To look up all names under: {}", listed(domains));
+            }
+            if !networks.is_empty() {
+                let _ = writeln!(
+                    text,
+                    "  To carry these no longer, so that they go directly: {}",
+                    listed(networks)
+                );
+            }
+            if *names {
+                text.push_str(
+                    "  To look up no names any more, so that everybody on the way sees them.\n",
+                );
+            }
+            ask(&text)?;
+            if yes("Is that all right?")? {
+                Answer::Agree {}
             } else {
                 Answer::Cancel {}
             }

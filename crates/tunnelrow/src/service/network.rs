@@ -1,10 +1,11 @@
 //! Making the network of this machine fit what is switched on.
 
 use super::CHECK;
+use super::agree::waits_for_names;
 use super::{
-    Active, Arrangement, DNS_PORT, DNS4, DNS6, Device, Dns, Endpoint, Guard, Holds, Id, Instant,
-    IpAddr, Journal, Name, Offer, Protocol, Questions, Resolver, Server, Service, SocketAddr,
-    State, System, Table, Way, down, plan, platform, threads,
+    Active, Arrangement, BTreeMap, DNS_PORT, DNS4, DNS6, Device, Dns, Endpoint, Guard, Holds, Id,
+    Instant, IpAddr, Journal, Name, Offer, Protocol, Questions, Resolver, Server, Service,
+    SocketAddr, State, System, Table, Way, down, plan, platform, threads,
 };
 use tunnelrow_client::places;
 use tunnelrow_core::plan::closed;
@@ -66,16 +67,32 @@ impl Service {
         let mut servers: Vec<IpAddr> = Vec::new();
         self.dns_outside = false;
         let mut unasked = Vec::new();
+        let (mut wanted, mut refused) = (BTreeMap::new(), BTreeMap::new());
         let mut all = false;
         let mut six = [false; 2];
         for name in self.store.on().to_vec() {
-            let (Some((_, offer)), id) = (self.last(&name), self.id(&name)) else {
+            let (Some((last, offer)), id) = (self.last(&name), self.id(&name)) else {
                 continue;
             };
             let default = whole == Some(Way::Through(name.clone()));
-            all |= default && !offer.dns.is_empty();
-            let outside = default && offer.dns.is_empty();
-            let useful = default || !offer.domains.is_empty() && System::splits_dns();
+            let is_beside = !default && matches!(whole, Some(Way::Through(_)));
+            let wishes = self.wishes(&last, offer, is_beside && System::splits_dns());
+            let domains_now = wishes.taken;
+            for (list, wishes) in [(&mut wanted, wishes.asked), (&mut refused, wishes.refused)] {
+                if !wishes.is_empty() && !offer.dns.is_empty() && !default {
+                    list.insert(last.clone(), wishes);
+                }
+            }
+            let known = self
+                .store
+                .profile(&last)
+                .is_some_and(|profile| profile.kind.knows_offer());
+            let waits = default && waits_for_names(offer, known || self.store.has_connected(&last));
+            // Nobody answers then.
+            six[0] |= waits;
+            all |= waits || default && !offer.dns.is_empty();
+            let outside = default && offer.dns.is_empty() && !waits;
+            let useful = default || !domains_now.is_empty() && System::splits_dns();
             if !useful && !offer.dns.is_empty() {
                 unasked.push(name.clone());
             }
@@ -84,12 +101,12 @@ impl Service {
                     six[usize::from(server.is_ipv6())] = true;
                 }
                 if !offer.dns.is_empty() {
-                    domains.extend(offer.domains.iter().cloned());
+                    domains.extend(domains_now.iter().cloned());
                 }
             }
             if let Some(tunnel) = id.filter(|_| useful) {
                 for server in &offer.dns {
-                    let mine = offer.domains.iter().cloned().map(Some);
+                    let mine = domains_now.iter().cloned().map(Some);
                     for domain in mine.chain(default.then_some(None)) {
                         resolvers.push(Resolver {
                             domain,
@@ -102,6 +119,7 @@ impl Service {
             self.dns_outside |= outside;
         }
         self.unasked = unasked;
+        (self.wanted, self.refused) = (wanted, refused);
         if six[0] {
             servers.push(DNS4.into());
         }
@@ -171,6 +189,7 @@ impl Service {
             .filter_map(|name| Some((name.clone(), self.id(name)?)))
             .collect();
         let (resolvers, dns) = self.resolvers(&table);
+        self.ask_changes();
         self.engine.arrange(table.clone(), names, resolvers);
         if table.entries().iter().all(|entry| entry.way == Way::Direct) && self.nodes.is_empty() {
             self.disturbed = false;

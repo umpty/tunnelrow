@@ -8,7 +8,7 @@ mod hostile {
     use tunnelrow_core::adapter::{Action, Adapter, State};
     use tunnelrow_core::import::{Problem, Why};
     use tunnelrow_core::kind::{Answer, News, Protocol, Purpose, Question};
-    use tunnelrow_core::profile::{Kind, OpenVpn, SecretText, Secrets};
+    use tunnelrow_core::profile::{Kind, Offer, OpenVpn, Remote, SecretText, Secrets};
     use tunnelrow_openvpn::import::read;
     use tunnelrow_openvpn::{Session, Start};
 
@@ -42,7 +42,7 @@ mod hostile {
     #[test]
     fn a_file_runs_nothing_and_opens_nothing() {
         let (_, _, left) = openvpn(&file(
-            "up /bin/evil\nroute-up \"/bin/sh -c x\"\nplugin x.so\nfrobnicate 1\nlog /etc/passwd\n# up x",
+            "up /bin/evil\nroute-up \"/bin/sh -c x\"\nclient-connect x.so\nfrobnicate 1\nlog /etc/passwd\n# up x",
         ));
         let whys: Vec<Why> = left.iter().map(|(_, why)| *why).collect();
         assert_eq!(
@@ -52,7 +52,8 @@ mod hostile {
                 Why::Script,
                 Why::Script,
                 Why::Unknown,
-                Why::Elsewhere
+                Why::Elsewhere,
+                Why::Warning
             ]
         );
         assert_eq!(problem("key /etc/shadow"), Problem::OtherFile("key"));
@@ -64,6 +65,24 @@ mod hostile {
             "auth MD5",
             "pkcs12 x",
             "data-ciphers BF-CBC:DES-CBC",
+            // Checks of the server that nobody would do.
+            "tls-verify \"/etc/openvpn/verify-cn server.example\"",
+            "tls-export-cert /tmp",
+            "plugin x.so",
+            "remote-cert-tls client",
+            "remote-cert-tls",
+            "remote-cert-eku 1.3.6.1.5.5.7.3.2",
+            "remote-cert-eku \"TLS Web Client Authentication\"",
+            "remote-cert-ku a0",
+            "verify-hash 00",
+            "capath /etc/ssl",
+            "x509-username-field ext:subjectAltName",
+            "tls-remote server",
+            "ns-cert-type client",
+            "setenv opt tls-verify x",
+            "setenv opt remote-cert-tls client",
+            // Keys that would be shown line by line.
+            "-----BEGIN OpenVPN Static key V1-----\n0123456789abcdef",
         ] {
             assert!(matches!(problem(bad), Problem::Unsupported(_)), "{bad}");
         }
@@ -75,6 +94,13 @@ mod hostile {
             "<cert>\nx\n</cert>",
             "<key>",
             "<evil>\n</evil>",
+            "<connection>\nremote b.example",
+            "<connection>\n</connection>",
+            "</connection>",
+            "crl-verify /etc/list dir",
+            "pull-filter drop x",
+            "verify-x509-name x other",
+            "tls-version-min 1.4",
         ] {
             problem(bad);
         }
@@ -85,26 +111,89 @@ mod hostile {
         let (openvpn, texts, _) = openvpn(&file(
             "remote b.example\nremote c.example 443 tcp\nauth-user-pass\ncipher AES-256-CBC\nauth SHA512\nroute 10.0.0.0 255.0.0.0\npull-filter ignore \"redirect-gateway\"\n<auth-user-pass>\neva\nsecret\n</auth-user-pass>",
         ));
-        assert_eq!(
-            (openvpn.remotes.len(), openvpn.protocol),
-            (2, Protocol::Udp)
-        );
+        assert_eq!(openvpn.remotes.len(), 3);
         assert_eq!(openvpn.user.as_deref(), Some("eva"));
         assert_eq!(texts[&Purpose::Password].text(), "secret");
         assert_eq!(openvpn.ciphers.last().unwrap(), "AES-256-CBC");
-        assert_eq!((openvpn.options.len(), openvpn.ignored.len()), (1, 1));
+        assert_eq!((openvpn.options.len(), openvpn.filters.len()), (1, 1));
         assert!(!format!("{texts:?}").contains("secret"));
+    }
+
+    #[test]
+    fn each_connection_has_its_own_way_and_the_rest_from_the_file() {
+        let servers = |more: &str| -> Vec<String> {
+            let text = format!("client\n{more}\n<ca>\n{CA}\n</ca>\n");
+            let (openvpn, _, _) = openvpn(&text);
+            let show = |remote: &Remote| format!("{:?} {}", remote.protocol, remote.endpoint);
+            openvpn.remotes.iter().map(show).collect()
+        };
+        assert_eq!(
+            servers(
+                "<connection>\nremote a.example 1194\nproto tcp\n</connection>\n<connection>\nproto udp\nport 53\nremote b.example\n</connection>\n<connection>\nremote c.example 443 tcp-client\nproto udp\n</connection>\nremote d.example\nproto tcp\nport 99"
+            ),
+            [
+                "Tcp a.example:1194",
+                "Udp b.example:53",
+                "Udp c.example:443",
+                "Tcp d.example:99"
+            ]
+        );
+        assert_eq!(
+            servers("remote a.example\nremote a.example 1194 udp"),
+            ["Udp a.example:1194"]
+        );
+        let (openvpn, _, left) =
+            openvpn(&file("remote 192.0.2.1 1194 tcp\nremote-cert-tls server"));
+        assert_eq!(openvpn.remotes.len(), 1);
+        assert_eq!(left, [("remote 192.0.2.1:1194".to_owned(), Why::Warning)]);
+    }
+
+    #[test]
+    fn a_file_is_warned_about_when_any_server_would_do() {
+        let warns = |more: &str| {
+            let (_, _, left) = openvpn(&file(more));
+            left.iter().filter(|(_, why)| *why == Why::Warning).count()
+        };
+        assert_eq!(warns(""), 1);
+        for more in [
+            "remote-cert-tls server",
+            "verify-x509-name a name",
+            "setenv opt verify-x509-name a name",
+        ] {
+            assert_eq!(warns(more), 0, "{more}");
+        }
+        assert_eq!(
+            warns("remote-cert-tls server\nredirect-gateway def1 block-local"),
+            1
+        );
+        let (_, _, left) = openvpn(&file(
+            "setenv UV_ID 1\nsetenv opt frobnicate\nremote-cert-tls server",
+        ));
+        assert_eq!(left, [("frobnicate".to_owned(), Why::Unknown)]);
+    }
+
+    #[test]
+    fn a_file_says_what_it_holds_before_anybody_connects() {
+        let offer = |more: &str| {
+            let read = read("a".parse().unwrap(), None, file(more).as_bytes(), &|_| None);
+            read.unwrap().profile.offer
+        };
+        assert_eq!(offer(""), Offer::default());
+        let got =
+            offer("redirect-gateway def1\nroute 10.0.0.0 255.0.0.0\ndhcp-option DNS 10.0.0.1");
+        assert_eq!(
+            (got.networks.len(), got.dns.len(), got.addresses.len()),
+            (2, 1, 0)
+        );
     }
 
     fn session(more: &str) -> Session {
         let (openvpn, texts, _) = openvpn(&file(more));
+        let server = |text: &str| (text.parse().unwrap(), Protocol::Udp);
         Session::new(Start {
             profile: &openvpn,
             texts: &texts,
-            servers: vec![
-                "192.0.2.1:1194".parse().unwrap(),
-                "192.0.2.2:1194".parse().unwrap(),
-            ],
+            servers: vec![server("192.0.2.1:1194"), server("192.0.2.2:1194")],
         })
         .unwrap()
     }

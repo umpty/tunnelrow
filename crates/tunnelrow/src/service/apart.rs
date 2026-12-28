@@ -15,7 +15,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, s
 use std::time::{Duration, Instant};
 use tunnelrow_core::adapter::{Adapter, State};
 use tunnelrow_core::apart::{About, Order, Reply, read_value, write_value};
-use tunnelrow_core::kind::{News, Outside};
+use tunnelrow_core::kind::{News, Outside, Protocol};
 use tunnelrow_core::profile::{Kind, Profile, Secrets};
 use tunnelrow_system::cage::{self, Caged, User};
 
@@ -40,7 +40,7 @@ const COST: usize = 2048;
 pub(super) struct Beginning {
     pub(super) profile: Profile,
     pub(super) secrets: Secrets,
-    pub(super) servers: Vec<SocketAddr>,
+    pub(super) servers: Vec<(SocketAddr, Protocol)>,
     pub(super) local: Option<IpAddr>,
 }
 
@@ -371,15 +371,23 @@ pub(super) struct Stream {
     messages: Sender<Message>,
     backlog: Backlog,
     count: Arc<AtomicU64>,
+    servers: Vec<SocketAddr>,
 }
 
 impl Stream {
-    pub(super) fn start(hands: Hands) -> io::Result<Self> {
-        Self::with(Arc::new(hands), |hands, server| hands.tcp(server, PATIENCE))
+    pub(super) fn start(hands: Hands, servers: Vec<SocketAddr>) -> io::Result<Self> {
+        let hands = Arc::new(hands);
+        Self::with(hands, servers, |hands, server| hands.tcp(server, PATIENCE))
+    }
+
+    /// Whether this server is reached over TCP. Others of the same VPN can be reached in the other way.
+    pub(super) fn serves(&self, server: SocketAddr) -> bool {
+        self.servers.contains(&server)
     }
 
     fn with(
         hands: Arc<Hands>,
+        servers: Vec<SocketAddr>,
         connect: impl Fn(&Hands, SocketAddr) -> io::Result<TcpStream> + Send + 'static,
     ) -> io::Result<Self> {
         let (messages, heard) = channel();
@@ -395,6 +403,7 @@ impl Stream {
             messages,
             backlog,
             count,
+            servers,
         })
     }
 
@@ -590,7 +599,10 @@ mod tests {
             .map(|server| server.local_addr().unwrap());
         let (events, asked) = sync_channel(100);
         let hands = Arc::new(Hands::new(1, &events));
-        let stream = Stream::with(hands, |_, server| TcpStream::connect(server)).unwrap();
+        let stream = Stream::with(hands, vec![one, two], |_, server| {
+            TcpStream::connect(server)
+        })
+        .unwrap();
         let mut held = Vec::new();
         for (server, to) in servers.iter().zip([one, two]) {
             stream.send(to, vec![1, 2, 3]);
@@ -619,7 +631,10 @@ mod tests {
     fn a_server_that_takes_nothing_costs_little() {
         // Nobody answers the question for a connection, so nothing goes on to the server.
         let (events, _asked) = sync_channel(4);
-        let stream = Stream::start(Hands::new(1, &events)).unwrap();
+        let stream = {
+            let to = "203.0.113.1:443".parse().unwrap();
+            Stream::start(Hands::new(1, &events), vec![to]).unwrap()
+        };
         let to = "203.0.113.1:443".parse().unwrap();
         for _ in 0..1000 {
             stream.send(to, vec![0; 60_000]);

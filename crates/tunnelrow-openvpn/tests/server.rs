@@ -8,19 +8,24 @@ mod server {
     use std::time::{Duration, Instant};
     use tunnelrow_core::adapter::{Action, Adapter, State};
     use tunnelrow_core::apart::{About, Apart, Order, Reply};
-    use tunnelrow_core::kind::{Answer, News, Purpose, Question};
+    use tunnelrow_core::kind::{Answer, News, Protocol, Purpose, Question};
     use tunnelrow_core::packet;
-    use tunnelrow_core::profile::{Hidden, Kind, Offer, SecretText, Secrets};
+    use tunnelrow_core::profile::{Endpoint, Hidden, Kind, Offer, SecretText, Secrets};
     use tunnelrow_openvpn::import::read;
-    use tunnelrow_openvpn::lab::{Papers, Server, Setup};
+    use tunnelrow_openvpn::lab::{Odd, Papers, Server, Setup};
     use tunnelrow_openvpn::{Session, Start};
 
     const PUSH: &str = "PUSH_REPLY,route 10.20.0.0 255.255.0.0,ifconfig 10.8.0.2 255.255.255.0,peer-id 0,cipher AES-256-GCM,ping 10,ping-restart 60";
     const PLACE: &str = "192.0.2.1:1194";
 
+    /// A second server for the same VPN.
+    const OTHER: &str = "192.0.2.2:1195";
+
     struct Lab {
         session: Session,
         server: Server,
+        /// It is in order when the first one is not.
+        other: Server,
         now: Instant,
         told: Vec<News>,
         packets: Vec<Vec<u8>>,
@@ -33,53 +38,86 @@ mod server {
 
     impl Lab {
         fn new(push: &str, more: &str) -> Self {
-            let (papers, key) = (Papers::new("server"), shared());
-            let ca = &papers.authority;
+            Self::odd(push, more, &Odd::default(), false)
+        }
+
+        fn odd(push: &str, more: &str, odd: &Odd<'_>, old: bool) -> Self {
+            let (papers, key) = (Papers::odd("server", odd), shared());
+            let good = Papers::new("server");
             let more = more
+                .replace("ABOVE-REVOKED", &papers.above[1])
+                .replace("ABOVE", &papers.above[0])
                 .replace("NOT-REVOKED", &papers.lists[0])
-                .replace("REVOKED", &papers.lists[1]);
+                .replace("REVOKED", &papers.lists[1])
+                .replace("GOOD", &good.authority);
             let file = format!(
-                "client\nremote {}\n<ca>\n{ca}\n</ca>\n<tls-crypt>\n{key}\n</tls-crypt>\n{more}",
-                PLACE.replace(':', " ")
+                "client\nremote {}\n<ca>\n{}\n</ca>\n<tls-crypt>\n{key}\n</tls-crypt>\n{more}",
+                PLACE.replace(':', " "),
+                papers.authority
             );
             let read = read("a".parse().unwrap(), None, file.as_bytes(), &|_| None).unwrap();
+            let servers = read.profile.kind.servers();
             let (Kind::OpenVpn(openvpn), Secrets::Texts(texts)) = (read.profile.kind, read.secrets)
             else {
                 panic!("another kind")
             };
+            let at = |endpoint: &Endpoint| endpoint.to_string().parse().unwrap();
             let session = Session::new(Start {
                 profile: &openvpn,
                 texts: &texts,
-                servers: vec![PLACE.parse().unwrap()],
+                servers: servers
+                    .iter()
+                    .map(|(endpoint, protocol)| (at(endpoint), *protocol))
+                    .collect(),
             })
             .unwrap();
-            let server = Server::new(&Setup {
-                certificate: &papers.certificate,
-                key: &papers.key,
-                hidden: Some((Hidden::Encrypted, &key)),
-                push,
-            });
+            let server = |papers: &Papers, old| {
+                Server::new(&Setup {
+                    certificate: &papers.certificate,
+                    key: &papers.key,
+                    hidden: Some((Hidden::Encrypted, &key)),
+                    push,
+                    old,
+                })
+            };
             Self {
                 session,
-                server,
+                server: server(&papers, old),
+                other: server(&good, false),
                 now: Instant::now() + Duration::from_secs(1),
                 told: Vec::new(),
                 packets: Vec::new(),
             }
         }
 
+        /// Why it does not go on, as the user sees it.
+        fn reason(&self) -> &str {
+            let mut told = self.told.iter().rev();
+            told.find_map(|news| match news {
+                News::Lost { reason } => reason.as_deref(),
+                News::Ended { reason } => Some(reason),
+                _ => None,
+            })
+            .unwrap_or_default()
+        }
+
         /// Carries datagrams to and fro until nobody has anything to say.
         fn settle(&mut self) {
-            let from: SocketAddr = PLACE.parse().unwrap();
+            let first: SocketAddr = PLACE.parse().unwrap();
             let mut actions = Vec::new();
             self.session.tick(self.now, &mut actions);
             for _ in 0..200 {
                 let mut next = Vec::new();
                 for action in actions {
                     match action {
-                        Action::Send { data, .. } => {
-                            for back in self.server.take(&data) {
-                                self.session.inbound(&back, from, self.now, &mut next);
+                        Action::Send { to, data } => {
+                            let server = if to == first {
+                                &mut self.server
+                            } else {
+                                &mut self.other
+                            };
+                            for back in server.take(&data) {
+                                self.session.inbound(&back, to, self.now, &mut next);
                             }
                         }
                         Action::Receive(packet) => self.packets.push(packet),
@@ -249,7 +287,7 @@ mod server {
     }
 
     #[test]
-    fn what_the_file_does_not_allow_ends_it() {
+    fn what_the_file_does_not_allow_does_not_connect() {
         for (push, more) in [
             (
                 "PUSH_REPLY,ifconfig 10.8.0.2 255.255.255.0,cipher AES-128-GCM",
@@ -268,33 +306,342 @@ mod server {
         ] {
             let mut lab = Lab::new(push, more);
             lab.settle();
-            assert!(
-                matches!(lab.told.last(), Some(News::Ended { .. })),
-                "{more}: {:?}",
-                lab.told
-            );
+            lab.pass(30);
+            assert!(!lab.reason().is_empty(), "{more}: {:?}", lab.told);
+            assert_eq!(lab.state(), State::Connecting);
             assert!(offer(&lab.told).is_none());
         }
-        Lab::new(
-            PUSH,
-            "verify-x509-name serv name-prefix\nremote-cert-tls server",
-        )
-        .settle();
     }
 
     fn block(name: &str, content: &str) -> String {
         format!("<{name}>\n{content}\n</{name}>\n")
     }
 
+    /// Connects with odd papers or an old server. Gives whether it is on, and why not.
+    fn meets(more: &str, odd: &Odd<'_>, old: bool) -> Option<String> {
+        let mut lab = Lab::odd(PUSH, more, odd, old);
+        lab.settle();
+        if lab.state() == State::Up {
+            None
+        } else {
+            assert!(offer(&lab.told).is_none() && lab.server.said.is_empty());
+            Some(lab.reason().to_owned())
+        }
+    }
+
+    fn refuses(more: &str, odd: &Odd<'_>, reason: &str) {
+        let told = meets(more, odd, false).expect("a refusal");
+        assert!(told.contains(reason), "{more}: {told}");
+    }
+
     #[test]
-    fn a_revoked_server_is_not_taken() {
-        let mut lab = Lab::new(PUSH, &block("crl-verify", "NOT-REVOKED"));
+    fn a_certificate_has_to_be_one_for_servers_when_the_file_says_so() {
+        let fine = Odd::default;
+        let no_purpose = Odd {
+            no_purpose: true,
+            ..fine()
+        };
+        let no_usage = Odd {
+            no_usage: true,
+            ..fine()
+        };
+        let between = Odd {
+            between: true,
+            ..fine()
+        };
+        for more in [
+            "remote-cert-tls server",
+            "remote-cert-eku \"TLS Web Server Authentication\"",
+            "ns-cert-type server",
+            "setenv opt remote-cert-tls server",
+        ] {
+            assert_eq!(meets(more, &fine(), false), None);
+            // The one in between says nothing about a purpose, as is usual.
+            assert_eq!(meets(more, &between, false), None);
+            refuses(more, &no_purpose, "not one for servers");
+        }
+        refuses("remote-cert-tls server", &no_usage, "what its key is for");
+        assert_eq!(
+            meets("remote-cert-eku 1.3.6.1.5.5.7.3.1", &no_usage, false),
+            None
+        );
+        assert_eq!(meets("", &no_purpose, false), None);
+    }
+
+    #[test]
+    fn the_name_of_the_server_is_compared_as_the_file_says() {
+        let fine = Odd::default;
+        let two = Odd {
+            second_name: Some("mallory"),
+            ..fine()
+        };
+        let mail = Odd {
+            mail: Some("root@example.com"),
+            ..fine()
+        };
+        for (more, odd) in [
+            ("verify-x509-name server name", fine()),
+            ("verify-x509-name serv name-prefix", fine()),
+            ("verify-x509-name CN=server", fine()),
+            (
+                "verify-x509-name mallory name",
+                Odd {
+                    second_name: Some("mallory"),
+                    ..fine()
+                },
+            ),
+            (
+                "verify-x509-name \"CN=server, emailAddress=root@example.com\" subject",
+                mail,
+            ),
+        ] {
+            assert_eq!(meets(more, &odd, false), None, "{more}");
+        }
+        for (more, odd) in [
+            ("verify-x509-name serv name", fine()),
+            ("verify-x509-name erver name-prefix", fine()),
+            ("verify-x509-name Server name-prefix", fine()),
+            ("verify-x509-name server subject", fine()),
+            ("setenv opt verify-x509-name other name", fine()),
+            // The last name counts, or somebody could put one in front.
+            ("verify-x509-name server name", two),
+        ] {
+            refuses(more, &odd, "the server is");
+        }
+    }
+
+    #[test]
+    fn only_the_newest_tls_when_the_file_says_so() {
+        for more in ["tls-version-min 1.3", "setenv opt tls-version-min 1.3"] {
+            assert_eq!(meets(more, &Odd::default(), false), None);
+            assert!(meets(more, &Odd::default(), true).is_some());
+        }
+        assert_eq!(meets("tls-version-min 1.2", &Odd::default(), true), None);
+    }
+
+    #[test]
+    fn nobody_on_the_way_to_the_top_may_be_revoked_or_unknown_to_a_list() {
+        let fine = Odd::default;
+        let between = || Odd {
+            between: true,
+            ..fine()
+        };
+        let both = |one: &str, two: &str| block("crl-verify", &format!("{one}\n{two}"));
+        assert_eq!(
+            meets(&block("crl-verify", "NOT-REVOKED"), &fine(), false),
+            None
+        );
+        assert_eq!(
+            meets(&both("NOT-REVOKED", "ABOVE"), &between(), false),
+            None
+        );
+        refuses(&block("crl-verify", "REVOKED"), &fine(), "was revoked");
+        refuses(&both("REVOKED", "ABOVE"), &between(), "was revoked");
+        refuses(
+            &both("NOT-REVOKED", "ABOVE-REVOKED"),
+            &between(),
+            "was revoked",
+        );
+        refuses(&block("crl-verify", "NOT-REVOKED"), &between(), "no list");
+        let old = Odd {
+            old_lists: true,
+            ..fine()
+        };
+        refuses(&block("crl-verify", "NOT-REVOKED"), &old, "too old");
+    }
+
+    #[test]
+    fn who_vouches_for_the_server_has_to_count_today() {
+        refuses(
+            "",
+            &Odd {
+                old_top: true,
+                ..Odd::default()
+            },
+            "has expired",
+        );
+    }
+
+    #[test]
+    fn a_server_that_cannot_be_taken_makes_room_for_the_next() {
+        let odd = Odd {
+            no_purpose: true,
+            ..Odd::default()
+        };
+        let next = OTHER.replace(':', " ");
+        for more in [
+            format!("remote-cert-tls server\nremote {next}\n<ca>\nTOP\nGOOD\n</ca>"),
+            format!(
+                "remote-cert-tls server\n<connection>\nremote {next}\n</connection>\n<ca>\nTOP\nGOOD\n</ca>"
+            ),
+        ] {
+            // Both authorities are in the file.
+            let mut lab = Lab::odd(PUSH, &more.replace("TOP\n", ""), &odd, false);
+            lab.settle();
+            lab.pass(1);
+            assert_eq!(lab.state(), State::Up, "{:?}", lab.told);
+            assert!(lab.server.said.is_empty() && !lab.other.said.is_empty());
+        }
+    }
+
+    #[test]
+    fn one_forged_message_is_not_the_end() {
+        let place: SocketAddr = PLACE.parse().unwrap();
+        for forged in [
+            &b"\x16\x03\x03\x00\x05hello"[..],
+            b"\x15\x03\x03\x00\x02\x02\x28",
+            b"\x17\x03\x03\x00\x20broken",
+        ] {
+            // Nothing hides or signs the messages here.
+            let papers = Papers::new("server");
+            let file = format!(
+                "client\nremote 192.0.2.1 1194\n<ca>\n{}\n</ca>",
+                papers.authority
+            );
+            let read = read("a".parse().unwrap(), None, file.as_bytes(), &|_| None).unwrap();
+            let (Kind::OpenVpn(profile), Secrets::Texts(texts)) = (read.profile.kind, read.secrets)
+            else {
+                panic!("another kind")
+            };
+            let servers = vec![(place, Protocol::Udp)];
+            let mut session = Session::new(Start {
+                profile: &profile,
+                texts: &texts,
+                servers,
+            })
+            .unwrap();
+            let mut server = Server::new(&Setup {
+                certificate: &papers.certificate,
+                key: &papers.key,
+                hidden: None,
+                push: PUSH,
+                old: false,
+            });
+            let mut now = Instant::now() + Duration::from_secs(1);
+            let (mut actions, mut told) = (Vec::new(), Vec::new());
+            session.tick(now, &mut actions);
+            let mut round = |session: &mut Session, actions: &mut Vec<Action>, now, forge: bool| {
+                for _ in 0..100 {
+                    let mut next = Vec::new();
+                    for action in std::mem::take(actions) {
+                        match action {
+                            Action::Send { data, .. } => {
+                                for back in server.take(&data) {
+                                    if forge && back[0] >> 3 == 8 {
+                                        // The answer to the first message, and somebody on the way who is faster after it.
+                                        session.inbound(&back, place, now, &mut next);
+                                        let message =
+                                            [&[4 << 3][..], &back[1..9], &[0, 0, 0, 0, 1], forged]
+                                                .concat();
+                                        session.inbound(&message, place, now, &mut next);
+                                    } else if !forge {
+                                        session.inbound(&back, place, now, &mut next);
+                                    }
+                                }
+                            }
+                            Action::Tell(news) => told.push(news),
+                            _ => {}
+                        }
+                    }
+                    *actions = next;
+                }
+            };
+            round(&mut session, &mut actions, now, true);
+            assert_ne!(session.health(now).state, State::Up);
+            for _ in 0..30 {
+                now += Duration::from_secs(1);
+                session.tick(now, &mut actions);
+                round(&mut session, &mut actions, now, false);
+            }
+            assert_eq!(session.health(now).state, State::Up, "{told:?}");
+            assert!(!told.iter().any(|news| matches!(news, News::Ended { .. })));
+        }
+    }
+
+    #[test]
+    fn only_its_server_is_heard_and_only_about_this_session() {
+        let mut lab = Lab::new(PUSH, "");
         lab.settle();
-        assert_eq!(lab.state(), State::Up, "{:?}", lab.told);
-        let mut lab = Lab::new(PUSH, &block("crl-verify", "REVOKED"));
+        let packet = lab.server.send(b"hello, this is a packet").unwrap();
+        let mut actions = Vec::new();
+        lab.session
+            .inbound(&packet, OTHER.parse().unwrap(), lab.now, &mut actions);
+        assert_eq!(actions, []);
+        lab.session
+            .inbound(&packet, PLACE.parse().unwrap(), lab.now, &mut actions);
+        assert!(matches!(actions[..], [Action::Receive(_)]));
+
+        // Told that messages of another session arrived, it still sends its own again.
+        let mut lab = Lab::new(PUSH, "");
+        actions.clear();
+        lab.session.tick(lab.now, &mut actions);
+        let Some(Action::Send { data, .. }) = actions.pop() else {
+            panic!("a first message")
+        };
+        let back = lab.server.take(&data);
+        lab.server.asleep = true;
+        lab.hear(back);
+        lab.pass(1);
+        let confused = lab.server.confuse().unwrap();
+        lab.hear(vec![confused]);
+        actions.clear();
+        lab.session
+            .tick(lab.now + Duration::from_secs(9), &mut actions);
+        assert!(
+            actions
+                .iter()
+                .any(|action| matches!(action, Action::Send { data, .. } if data[0] >> 3 == 4))
+        );
+    }
+
+    #[test]
+    fn new_keys_come_before_the_numbers_of_packets_run_out() {
+        let mut lab = Lab::new(PUSH, "");
         lab.settle();
-        let reason = "the certificate of the server was revoked".to_owned();
-        assert_eq!(lab.told.last(), Some(&News::Ended { reason }));
+        lab.pass(1);
+        assert_eq!(lab.session.agreements(), 1);
+        lab.session.wear_out();
+        lab.pass(1);
+        assert_eq!(lab.session.agreements(), 2);
+    }
+
+    #[test]
+    fn a_filter_of_the_file_decides_about_what_the_server_says() {
+        let push = PUSH.replace(",ifconfig", ",dhcp-option DNS 10.8.0.1,ifconfig");
+        let dns = |more: &str| {
+            let mut lab = Lab::new(&push, more);
+            lab.settle();
+            (
+                lab.state(),
+                offer(&lab.told).map(|offer| offer.dns.len()),
+                lab.reason().to_owned(),
+            )
+        };
+        assert_eq!(dns(""), (State::Up, Some(1), String::new()));
+        assert_eq!(dns("pull-filter ignore dhcp-option").1, Some(0));
+        assert_eq!(
+            dns("pull-filter accept dhcp-option\npull-filter ignore dhcp").1,
+            Some(1)
+        );
+        let (state, offer, reason) = dns("pull-filter reject \"dhcp-option DNS\"");
+        assert_eq!((state, offer), (State::Connecting, None));
+        assert!(reason.contains("which the file refuses"), "{reason}");
+    }
+
+    #[test]
+    fn a_number_that_is_too_large_breaks_nothing() {
+        for number in [
+            "18446744073709551615",
+            "18446744073709551616",
+            "9223372036854775807",
+        ] {
+            let push =
+                format!("{PUSH},ping {number},ping-restart {number},keepalive {number} {number}");
+            let mut lab = Lab::new(&push, "");
+            lab.settle();
+            lab.pass(20);
+            assert_eq!(lab.state(), State::Up, "{number}");
+        }
     }
 
     #[test]
@@ -392,6 +739,12 @@ mod server {
         lab.settle();
         assert_eq!(lab.state(), State::Up);
         let mut actions = Vec::new();
+        // One over UDP cannot break, so this is about a connection of before.
+        lab.session.broken(lab.now, &mut actions);
+        assert_eq!(lab.state(), State::Up);
+        let mut lab = Lab::new(PUSH, "proto tcp");
+        lab.settle();
+        assert_eq!(lab.state(), State::Up);
         lab.session.broken(lab.now, &mut actions);
         assert_eq!(lab.state(), State::Lost);
         lab.pass(3);

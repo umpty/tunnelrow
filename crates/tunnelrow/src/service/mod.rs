@@ -1,5 +1,6 @@
 //! The part that runs as root: one loop that owns the router, the store and what the system was changed into.
 
+mod agree;
 mod apart;
 mod drivers;
 mod exit;
@@ -11,6 +12,7 @@ pub(crate) use apart::speak;
 
 use crate::store::{Store, StoreError};
 use crate::threads::{self, Event, Lookup, Way as Out};
+use ipnet::IpNet;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -29,7 +31,7 @@ use tunnelrow_core::kind::{Protocol, Purpose, Question, Running, Server};
 use tunnelrow_core::plan::{Active, Table, Way, plan};
 use tunnelrow_core::profile::{Endpoint, Kind, Offer, SecretText, Secrets};
 use tunnelrow_core::settings::{Guard, Target};
-use tunnelrow_core::text::Name;
+use tunnelrow_core::text::{Domain, Name};
 use tunnelrow_core::wireguard::Device as WireGuard;
 use tunnelrow_system::arrange::{Arrangement, Dns, Holds, Questions};
 use tunnelrow_system::device::Device;
@@ -77,6 +79,14 @@ struct Node {
     waiting: Option<Offer>,
     calm: Instant,
     asked: Option<(u64, Question)>,
+    /// What the server handed out the last time, before anything was kept of what it did earlier.
+    raw: Option<Offer>,
+    /// Networks that are still held although the server does not carry them any more, and whether the same is so for
+    /// who is asked for names.
+    opens: (Vec<IpNet>, bool),
+    /// What the user has to agree to, and what they did not agree to.
+    change: Option<(u64, Question)>,
+    declined: Option<Question>,
     /// Texts of the user that did not work yet, and whether they are kept once they do.
     given: BTreeMap<Purpose, (SecretText, bool)>,
     /// Those that worked, for as long as it is switched on.
@@ -126,6 +136,9 @@ pub(crate) struct Service {
     dns_outside: bool,
     /// VPNs that are on and name DNS servers which are not asked.
     unasked: Vec<Name>,
+    /// Domains that servers want and that the user has to agree to, and those that nobody gets.
+    wanted: BTreeMap<Name, Vec<Domain>>,
+    refused: BTreeMap<Name, Vec<Domain>>,
     guarded: bool,
     /// The guard was there when this service came. Only of interest while the store cannot be read.
     held: bool,
@@ -169,6 +182,8 @@ impl Service {
             failed: None,
             dns_outside: false,
             unasked: Vec::new(),
+            wanted: BTreeMap::new(),
+            refused: BTreeMap::new(),
             guarded: false,
             held: false,
             disturbed: false,
@@ -193,7 +208,8 @@ impl Service {
                 }
                 Output::Far { tunnel, to, data } => {
                     let node = self.nodes.values().find(|node| node.id == Some(tunnel));
-                    if let Some(stream) = node.and_then(|node| node.stream.as_ref()) {
+                    let stream = node.and_then(|node| node.stream.as_ref());
+                    if let Some(stream) = stream.filter(|stream| stream.serves(to)) {
                         stream.send(to, data);
                         continue;
                     }

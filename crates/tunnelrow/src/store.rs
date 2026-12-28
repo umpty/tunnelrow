@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use tunnelrow_core::kind::{Fingerprint, Purpose};
 use tunnelrow_core::profile::{MOST_VPNS, Offer, Profile, SecretText, Secrets};
 use tunnelrow_core::settings::{BadSettings, Settings, Target, What};
-use tunnelrow_core::text::Name;
+use tunnelrow_core::text::{Domain, Name};
 use tunnelrow_system::journal::write_whole;
 use zeroize::Zeroizing;
 
@@ -26,6 +26,9 @@ struct Kept {
     /// What a VPN handed out the last time, for kinds that only tell it once connected. The guard needs it before.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     offers: BTreeMap<Name, Offer>,
+    /// Domains that a VPN may answer for although another one carries everything.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    agreed: BTreeMap<Name, Vec<Domain>>,
     /// VPNs that ended, and why. Only the user starts them again.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     ended: BTreeMap<Name, String>,
@@ -258,6 +261,24 @@ impl Store {
         Some(self.kept.offers.get(name).unwrap_or(&profile.offer))
     }
 
+    /// Whether a server said what it hands out before.
+    pub(crate) fn has_connected(&self, name: &Name) -> bool {
+        self.kept.offers.contains_key(name)
+    }
+
+    pub(crate) fn agreed(&self, name: &Name) -> &[Domain] {
+        self.kept.agreed.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn agree(&mut self, name: &Name, domains: Vec<Domain>) -> Result<(), StoreError> {
+        self.note(|kept| {
+            let all = kept.agreed.entry(name.clone()).or_default();
+            all.extend(domains);
+            all.sort_unstable();
+            all.dedup();
+        })
+    }
+
     pub(crate) fn offered(&mut self, name: &Name, offer: Offer) -> Result<(), StoreError> {
         if self.offer(name) == Some(&offer) {
             return Ok(());
@@ -406,6 +427,7 @@ impl Store {
         let mut keys = self.keys.clone();
         keys.insert(profile.name.clone(), secrets);
         kept.offers.remove(&profile.name);
+        kept.agreed.remove(&profile.name);
         kept.ended.remove(&profile.name);
         match same {
             Some(at) => kept.profiles[at] = profile,
@@ -455,6 +477,7 @@ impl Store {
         kept.profiles.remove(at);
         kept.settings.guards.remove(name);
         kept.offers.remove(name);
+        kept.agreed.remove(name);
         kept.ended.remove(name);
         self.save(kept)?;
         let mut keys = self.keys.clone();

@@ -129,7 +129,8 @@ impl Service {
             received: traffic.map_or(0, |traffic| traffic.received),
             sent: traffic.map_or(0, |traffic| traffic.sent),
             asked: way.iter().filter(|_| on).find_map(|hop| {
-                let (number, question) = self.nodes.get(hop)?.asked.clone()?;
+                let node = self.nodes.get(hop)?;
+                let (number, question) = node.asked.clone().or_else(|| node.change.clone())?;
                 Some(Asked {
                     name: hop.clone(),
                     number,
@@ -141,6 +142,7 @@ impl Service {
                 .iter()
                 .filter(|_| on)
                 .find_map(|hop| self.nodes.get(hop)?.problem.clone())
+                .or_else(|| self.refused_names(way.last()?).filter(|_| on))
                 .or_else(|| {
                     let (arrangement, link) = self.applied.as_ref()?;
                     let (router, _) = link

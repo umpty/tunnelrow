@@ -9,6 +9,7 @@ use aes::{Aes128, Aes192, Aes256};
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::{aead, hmac};
 use tunnelrow_core::profile::{Digest, Framing};
+use zeroize::Zeroizing;
 
 const DATA: u8 = 6;
 const DATA_WITH_PEER: u8 = 9;
@@ -70,8 +71,8 @@ struct Sealed {
 
 struct Old {
     cipher: Cipher,
-    out: Vec<u8>,
-    back: Vec<u8>,
+    out: Zeroizing<Vec<u8>>,
+    back: Zeroizing<Vec<u8>>,
     signs: hmac::Key,
     checks: hmac::Key,
 }
@@ -154,8 +155,8 @@ impl Keys {
             Cipher::ChaCha => sealed(&aead::CHACHA20_POLY1305)?,
             Cipher::Cbc128 | Cipher::Cbc192 | Cipher::Cbc256 => How::Old(Box::new(Old {
                 cipher,
-                out: keys::part(block, 0, false).to_vec(),
-                back: keys::part(block, 1, false).to_vec(),
+                out: Zeroizing::new(keys::part(block, 0, false).to_vec()),
+                back: Zeroizing::new(keys::part(block, 1, false).to_vec()),
                 signs: signer(digest, keys::part(block, 0, true)),
                 checks: signer(digest, keys::part(block, 1, true)),
             })),
@@ -172,6 +173,12 @@ impl Keys {
             number: 0,
             window: Window::default(),
         })
+    }
+
+    /// As after that many packets, for tests.
+    #[cfg(any(test, feature = "lab"))]
+    pub(crate) fn wear_out(&mut self, number: u32) {
+        self.number = number;
     }
 
     pub(crate) fn is_used_up(&self) -> bool {

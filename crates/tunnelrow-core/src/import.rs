@@ -35,6 +35,8 @@ pub enum Why {
     Elsewhere,
     /// Nobody here knows it.
     Unknown,
+    /// Nothing is left out. It is a warning about the whole file, or about a part that is not done.
+    Warning,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,14 +1,15 @@
 //! Reading an `.ovpn` file. It is written by a stranger: nothing in it is run, and no other file is opened for it.
 
 use crate::data::Cipher;
+use crate::push::Pushed;
 use crate::session;
 use std::collections::BTreeMap;
 use std::fmt;
 use tunnelrow_core::import::{ImportError, Imported, LARGEST_FILE, LeftOut, Problem, Why};
 use tunnelrow_core::kind::{Fingerprint, Protocol, Purpose};
 use tunnelrow_core::profile::{
-    By, Digest, Endpoint, Framing, Hidden, Kind, Offer, OpenVpn, Profile, SecretText, Secrets,
-    ServerName,
+    By, Digest, Endpoint, Filter, Framing, Hidden, Kind, OpenVpn, Profile, Remote, SecretText,
+    Secrets, ServerName, Verdict,
 };
 use tunnelrow_core::text::{Name, shown};
 use zeroize::Zeroizing;
@@ -64,6 +65,7 @@ const NOTHING: &[&str] = &[
     "route-delay",
     "route-method",
     "server-poll-timeout",
+    "setenv",
     "setenv-safe",
     "sndbuf",
     "socket-flags",
@@ -90,12 +92,10 @@ const SCRIPTS: &[&str] = &[
     "ipchange",
     "iproute",
     "learn-address",
-    "plugin",
     "route-pre-down",
     "route-up",
     "script-security",
     "tls-crypt-v2-verify",
-    "tls-verify",
     "up",
     "up-delay",
     "up-restart",
@@ -142,7 +142,13 @@ const OPTIONS: &[&str] = &[
     "tun-mtu",
 ];
 
+/// What cannot be done and must not be passed over in silence. Most of these look at the server, and without them the
+/// wrong one would be taken.
 const IMPOSSIBLE: &[&str] = &[
+    "plugin",
+    "tls-export-cert",
+    "tls-verify",
+    "x509-track",
     "capath",
     "ns-cert-type",
     "remote-cert-ku",
@@ -161,10 +167,21 @@ const IMPOSSIBLE: &[&str] = &[
     "tls-server",
 ];
 
+/// A server as the file says it. What is not said comes from the rest of the file.
+#[derive(Debug, Clone, Default)]
+struct Place {
+    host: String,
+    port: Option<String>,
+    protocol: Option<String>,
+    line: usize,
+}
+
 #[derive(Default)]
 #[expect(clippy::struct_excessive_bools, reason = "each is one line of a file")]
 struct Read {
-    remotes: Vec<(String, Option<String>, Option<String>, usize)>,
+    remotes: Vec<Place>,
+    /// The `<connection>` block that is being read, and where it began.
+    connection: Option<(usize, Place)>,
     port: Option<String>,
     protocol: Option<String>,
     blocks: BTreeMap<&'static str, Zeroizing<String>>,
@@ -177,11 +194,12 @@ struct Read {
     ciphers: Vec<String>,
     server_name: Option<ServerName>,
     server_only: bool,
+    names_usage: bool,
     framing: Option<Framing>,
     options: Vec<String>,
     own_routes: bool,
     newest_only: bool,
-    ignored: Vec<String>,
+    filters: Vec<Filter>,
     left_out: Vec<LeftOut>,
 }
 
@@ -265,7 +283,17 @@ pub fn read(
             .strip_prefix('<')
             .and_then(|rest| rest.strip_suffix('>'));
         if let Some(tag) = tag {
-            if tag == "connection" || tag == "/connection" {
+            if tag == "connection" && read.connection.is_none() {
+                read.connection = Some((number, Place::default()));
+                continue;
+            }
+            if tag == "/connection"
+                && let Some((_, place)) = read.connection.take()
+            {
+                if place.host.is_empty() {
+                    return Err(here(Problem::Missing("remote")));
+                }
+                read.remotes.push(place);
                 continue;
             }
             let known = block(tag).ok_or_else(|| here(Problem::Unknown(shown(tag))))?;
@@ -284,12 +312,23 @@ pub fn read(
             read.blocks.insert(known, content);
             continue;
         }
+        // A key without its marks would be shown line by line as something that is not known.
+        if line.starts_with("-----BEGIN ") {
+            let reason = "a key or certificate that is in no block, such as <ca>";
+            return Err(here(Problem::Unsupported(reason.to_owned())));
+        }
         let words = words(line)
             .ok_or_else(|| here(Problem::Unsupported("a quote without an end".to_owned())))?;
         if let Some((setting, values)) = words.split_first() {
             read.take(setting.trim_start_matches("--"), values, number, beside)
                 .map_err(here)?;
         }
+    }
+    if let Some((line, _)) = read.connection {
+        return Err(ImportError {
+            line: Some(line),
+            problem: Problem::Missing("the end of the block"),
+        });
     }
     read.finish(name, group)
 }
@@ -304,6 +343,10 @@ impl Read {
         });
     }
 
+    fn warn(&mut self, line: usize, key: &str, text: &str) {
+        self.leave(line, key, &[text.to_owned()], Why::Warning);
+    }
+
     #[expect(clippy::too_many_lines, reason = "one line for each setting")]
     fn take(
         &mut self,
@@ -314,14 +357,41 @@ impl Read {
     ) -> Result<(), Problem> {
         let value = |at: usize| values.get(at).map_or("", String::as_str);
         match key {
-            "remote" => self.remotes.push((
-                value(0).to_owned(),
-                values.get(1).cloned(),
-                values.get(2).cloned(),
-                line,
-            )),
-            "port" | "rport" => self.port = Some(value(0).to_owned()),
-            "proto" | "proto-force" => self.protocol = Some(value(0).to_owned()),
+            "remote" => {
+                let place = Place {
+                    host: value(0).to_owned(),
+                    port: values.get(1).cloned(),
+                    protocol: values.get(2).cloned(),
+                    line,
+                };
+                match &mut self.connection {
+                    Some((_, inside)) => {
+                        *inside = Place {
+                            port: place.port.or(inside.port.take()),
+                            protocol: place.protocol.or(inside.protocol.take()),
+                            ..place
+                        };
+                    }
+                    None => self.remotes.push(place),
+                }
+            }
+            "port" | "rport" => {
+                let inside = self.connection.as_mut().map(|(_, inside)| &mut inside.port);
+                *inside.unwrap_or(&mut self.port) = Some(value(0).to_owned());
+            }
+            "proto" | "proto-force" => {
+                let inside = self
+                    .connection
+                    .as_mut()
+                    .map(|(_, inside)| &mut inside.protocol);
+                *inside.unwrap_or(&mut self.protocol) = Some(value(0).to_owned());
+            }
+            // Read as the option itself. Only that nobody knows it is no mistake then.
+            "setenv" if value(0) == "opt" => {
+                if let Some((key, values)) = values.get(1..).and_then(<[String]>::split_first) {
+                    return self.take(key.trim_start_matches("--"), values, line, beside);
+                }
+            }
             "dev" if !value(0).starts_with("tun") => {
                 return Err(Problem::Unsupported("dev tap".to_owned()));
             }
@@ -391,9 +461,20 @@ impl Read {
                     by,
                 });
             }
-            "remote-cert-tls" | "remote-cert-eku" => {
-                if value(0) == "client" {
-                    return Err(Problem::Unsupported("remote-cert-tls client".to_owned()));
+            "remote-cert-tls" => {
+                if value(0) != "server" {
+                    let reason = format!("remote-cert-tls {}", shown(value(0)));
+                    return Err(Problem::Unsupported(reason));
+                }
+                self.server_only = true;
+                self.names_usage = true;
+            }
+            "remote-cert-eku" => {
+                let what = values.join(" ");
+                if !["TLS Web Server Authentication", "1.3.6.1.5.5.7.3.1"].contains(&what.as_str())
+                {
+                    let reason = format!("remote-cert-eku {}", shown(&what));
+                    return Err(Problem::Unsupported(reason));
                 }
                 self.server_only = true;
             }
@@ -425,10 +506,30 @@ impl Read {
                 });
             }
             "route-nopull" => self.own_routes = true,
-            "pull-filter" => match value(0) {
-                "ignore" | "reject" => self.ignored.push(value(1).to_owned()),
-                _ => self.leave(line, key, values, Why::Unknown),
-            },
+            "pull-filter" => {
+                let verdict = match value(0) {
+                    "accept" => Verdict::Accept,
+                    "ignore" => Verdict::Ignore,
+                    "reject" => Verdict::Reject,
+                    other => {
+                        return Err(bad(
+                            "pull-filter",
+                            format_args!("unknown kind {}", shown(other)),
+                        ));
+                    }
+                };
+                let text = value(1).to_owned();
+                self.filters.push(Filter { verdict, text });
+            }
+            "redirect-gateway" if values.iter().any(|word| word == "block-local") => {
+                self.warn(
+                    line,
+                    "redirect-gateway block-local",
+                    "the local network can still be reached",
+                );
+                self.options
+                    .push([&[key.to_owned()], values].concat().join(" "));
+            }
             _ if OPTIONS.contains(&key) => self
                 .options
                 .push([&[key.to_owned()], values].concat().join(" ")),
@@ -441,15 +542,14 @@ impl Read {
         Ok(())
     }
 
-    fn remotes(&mut self) -> Result<(Vec<Endpoint>, Protocol), ImportError> {
-        let mut remotes = Vec::new();
-        let mut first = None;
-        for (host, port, protocol, line) in std::mem::take(&mut self.remotes) {
+    fn remotes(&mut self) -> Result<Vec<Remote>, ImportError> {
+        let mut remotes: Vec<Remote> = Vec::new();
+        for place in std::mem::take(&mut self.remotes) {
             let here = |problem| ImportError {
-                line: Some(line),
+                line: Some(place.line),
                 problem,
             };
-            let protocol = protocol.or_else(|| self.protocol.clone());
+            let protocol = place.protocol.or_else(|| self.protocol.clone());
             let protocol = match protocol.as_deref().unwrap_or("udp") {
                 name if name.starts_with("udp") => Protocol::Udp,
                 name if name.starts_with("tcp") && !name.ends_with("server") => Protocol::Tcp,
@@ -460,28 +560,33 @@ impl Read {
                     )));
                 }
             };
-            let port = port
+            let port = place
+                .port
                 .or_else(|| self.port.clone())
                 .unwrap_or_else(|| USUAL_PORT.to_owned());
-            let text = if host.contains(':') {
-                format!("[{host}]:{port}")
+            let text = if place.host.contains(':') {
+                format!("[{}]:{port}", place.host)
             } else {
-                format!("{host}:{port}")
+                format!("{}:{port}", place.host)
             };
             let endpoint = Endpoint::try_from(text).map_err(|error| here(bad("remote", error)))?;
-            if *first.get_or_insert(protocol) == protocol {
-                if !remotes.contains(&endpoint) {
-                    remotes.push(endpoint);
+            match remotes.iter().find(|remote| remote.endpoint == endpoint) {
+                None => remotes.push(Remote { endpoint, protocol }),
+                // What comes back from an address has to belong to one of them.
+                Some(other) if other.protocol != protocol => {
+                    let key = format!("remote {endpoint}");
+                    self.warn(place.line, &key, "the same address is there with the other protocol, which is the one that is used");
                 }
-            } else {
-                self.leave(line, "remote", &[endpoint.to_string()], Why::Unknown);
+                Some(_) => {}
             }
         }
-        let missing = ImportError {
-            line: None,
-            problem: Problem::Missing("remote"),
-        };
-        Ok((remotes, first.ok_or(missing)?))
+        if remotes.is_empty() {
+            return Err(ImportError {
+                line: None,
+                problem: Problem::Missing("remote"),
+            });
+        }
+        Ok(remotes)
     }
 
     fn finish(mut self, name: Name, group: Option<Name>) -> Result<Imported, ImportError> {
@@ -489,7 +594,7 @@ impl Read {
             line: None,
             problem,
         };
-        let (remotes, protocol) = self.remotes()?;
+        let remotes = self.remotes()?;
         let mut texts = BTreeMap::new();
         let mut take = |name| self.blocks.remove(name);
         let authorities = take("ca").unwrap_or_default().to_string();
@@ -532,9 +637,11 @@ impl Read {
         let user = texts
             .remove(&Purpose::User)
             .map(|user| user.text().to_owned());
+        if self.server_name.is_none() && !self.server_only && fingerprints.is_empty() {
+            self.warn(0, "remote-cert-tls", "nothing says which server is the right one, so every certificate of the same authority is taken, but for those that are only for clients");
+        }
         let openvpn = OpenVpn {
             remotes,
-            protocol,
             authorities,
             fingerprints,
             revoked,
@@ -543,6 +650,7 @@ impl Read {
             ciphers: self.allowed().map_err(whole)?,
             server_name: self.server_name,
             server_only: self.server_only,
+            names_usage: self.names_usage,
             signs_in: self.signs_in,
             user,
             code: self.code,
@@ -551,7 +659,7 @@ impl Read {
             framing: self.framing,
             options: self.options,
             own_routes: self.own_routes,
-            ignored: self.ignored,
+            filters: self.filters,
         };
         let key = |purpose| texts.get(&purpose).map(SecretText::text);
         session::fits(&openvpn, key(Purpose::PrivateKey), key(Purpose::TunnelKey))
@@ -559,7 +667,7 @@ impl Read {
         let profile = Profile::new(
             name,
             group,
-            Offer::default(),
+            Pushed::of_file(&openvpn.options),
             Kind::OpenVpn(Box::new(openvpn)),
         )?;
         Ok(Imported {

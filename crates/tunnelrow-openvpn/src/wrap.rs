@@ -5,6 +5,7 @@ use aes::Aes256;
 use ctr::cipher::{KeyIvInit, StreamCipher};
 use ring::hmac;
 use tunnelrow_core::profile::{Digest, Hidden};
+use zeroize::Zeroizing;
 
 /// The kind of message with the number of the key, and the number of the session.
 pub(crate) const HEAD: usize = 9;
@@ -41,7 +42,7 @@ impl Window {
 }
 
 struct Pair {
-    cipher: [u8; 32],
+    cipher: Zeroizing<[u8; 32]>,
     sign: hmac::Key,
 }
 
@@ -82,7 +83,7 @@ pub(crate) fn signer(digest: Digest, key: &[u8]) -> hmac::Key {
 }
 
 fn pair(block: &Block, direction: usize) -> Pair {
-    let mut cipher = [0; 32];
+    let mut cipher = Zeroizing::new([0; 32]);
     cipher.copy_from_slice(&keys::part(block, direction, false)[..32]);
     Pair {
         cipher,

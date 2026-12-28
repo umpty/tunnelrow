@@ -198,8 +198,11 @@ export function report(outcomes: readonly Outcome[]): readonly string[] {
   return outcomes.flatMap((outcome) => [
     ...(outcome.problem === undefined ? [] : [`${outcome.file}: ${outcome.problem}`]),
     ...outcome.left_out
-      .filter((left) => left.script || left.unknown)
+      .filter((left) => left.script || left.unknown || left.warning)
       .map((left) => {
+        if (left.warning) {
+          return `${outcome.file}: ${left.key}: ${left.value}`;
+        }
         const what = left.script ? 'script left out' : 'no effect here';
         return `${outcome.file}: ${what}, line ${left.line} (${left.key})`;
       }),

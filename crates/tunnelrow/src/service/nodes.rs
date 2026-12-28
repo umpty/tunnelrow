@@ -7,6 +7,7 @@ use super::{
     Lookup, Name, Node, Service, SocketAddr, Store, dns, socket, threads,
 };
 use tunnelrow_core::adapter::Adapter;
+use tunnelrow_core::kind::Protocol;
 
 impl Service {
     /// The VPNs that have to run, each with the one before it.
@@ -79,6 +80,10 @@ impl Service {
                 waiting: None,
                 calm: Instant::now(),
                 asked: None,
+                raw: None,
+                opens: (Vec::new(), false),
+                change: None,
+                declined: None,
                 given: BTreeMap::new(),
                 session: BTreeMap::new(),
             });
@@ -153,7 +158,8 @@ impl Service {
             self.look_up(name);
             return false;
         }
-        let servers: Vec<SocketAddr> = node.servers.iter().flatten().copied().collect();
+        let node_servers = node.servers.clone();
+        let servers: Vec<SocketAddr> = node_servers.iter().flatten().copied().collect();
         let outer = match &via {
             Some(via) => match self.nodes.get(via).and_then(|node| node.id) {
                 Some(id) => Some(id),
@@ -162,18 +168,23 @@ impl Service {
             None => None,
         };
         let started = match self.speaker(name, &profile.kind, &servers) {
-            Ok(Speaker::Adapter(adapter)) => self.connect(name, &servers, outer, adapter, false),
+            Ok(Speaker::Adapter(adapter)) => self.connect(name, &servers, outer, adapter),
             Ok(Speaker::Driver(driver)) => self.launch(name, driver.as_ref(), profile, servers),
-            Ok(Speaker::Apart { secrets, over_tcp }) => {
+            Ok(Speaker::Apart { secrets }) => {
+                let protocols = endpoints.iter().map(|(_, protocol)| *protocol);
+                let servers = node_servers.into_iter().zip(protocols);
+                let servers: Vec<(SocketAddr, Protocol)> = servers
+                    .filter_map(|(server, protocol)| Some((server?, protocol)))
+                    .collect();
                 let beginning = Beginning {
                     local: servers
                         .first()
-                        .and_then(|server| self.local(*server, via.as_ref())),
+                        .and_then(|(server, _)| self.local(*server, via.as_ref())),
                     profile,
                     secrets,
                     servers,
                 };
-                self.part(name, beginning, over_tcp, outer)
+                self.part(name, beginning, outer)
             }
             Err(problem) => Err(problem),
         };
@@ -199,7 +210,6 @@ impl Service {
         servers: &[SocketAddr],
         via: Option<Id>,
         adapter: Box<dyn Adapter>,
-        over_tcp: bool,
     ) -> Result<(), String> {
         let interface = match (&via, &self.link.interface) {
             (None, None) => return Err("this machine has no network".to_owned()),
@@ -218,7 +228,7 @@ impl Service {
         node.problem = None;
         node.alive = Arc::new(AtomicBool::new(true));
         node.sockets.clear();
-        if via.is_none() && !over_tcp {
+        if via.is_none() {
             for six in [false, true] {
                 let Some(server) = servers.iter().find(|server| server.is_ipv6() == six) else {
                     continue;

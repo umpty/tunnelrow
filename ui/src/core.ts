@@ -33,6 +33,13 @@ const question = z.union([
     }),
   }),
   z.object({ browser: z.object({ address: z.string() }) }),
+  z.object({
+    change: z.object({
+      domains: z.array(z.string()),
+      networks: z.array(z.string()),
+      names: z.boolean(),
+    }),
+  }),
 ]);
 export type Question = z.infer<typeof question>;
 
@@ -44,6 +51,7 @@ export type Reply =
   | { readonly text: { readonly text: string; readonly keep: boolean } }
   | { readonly trust: object }
   | { readonly opened: object }
+  | { readonly agree: object }
   | { readonly cancel: object };
 
 const line = z.object({
@@ -131,7 +139,14 @@ const outcome = z.object({
   file: z.string(),
   added: z.object({ name: z.string() }).optional(),
   left_out: z.array(
-    z.object({ line: z.number(), key: z.string(), script: z.boolean(), unknown: z.boolean() }),
+    z.object({
+      line: z.number(),
+      key: z.string(),
+      value: z.string(),
+      script: z.boolean(),
+      unknown: z.boolean(),
+      warning: z.boolean().default(false),
+    }),
   ),
   problem: z.string().optional(),
 });

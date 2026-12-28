@@ -4,6 +4,8 @@ import { ask } from './dialog.ts';
 import { button, el } from './dom.ts';
 import { field, text } from './fields.ts';
 
+const MOST = 8;
+
 const purposes = {
   user: 'User name',
   password: 'Password',
@@ -69,6 +71,28 @@ function dialog(name: string, question: Question): Promise<Reply | undefined> {
       accept: () => ({ trust: {} }),
     });
   }
+  if ('change' in question) {
+    const { domains, networks, names } = question.change;
+    const list = (all: readonly string[]): string =>
+      all.length > MOST ? `${all.slice(0, MOST).join(', ')} and more` : all.join(', ');
+    const row = (what: string, isAsked: boolean, value: string): HTMLElement[] =>
+      isAsked ? [el('dt', {}, what), el('dd', { class: 'told' }, value)] : [];
+    return ask({
+      title: `The server of ${name} wants a change`,
+      action: 'Allow',
+      kind: 'danger',
+      body: [
+        el(
+          'dl',
+          { class: 'facts' },
+          ...row('Look up all names under', domains.length > 0, list(domains)),
+          ...row('Goes directly', networks.length > 0, list(networks)),
+          ...row('Names', names, 'Looked up in the open'),
+        ),
+      ],
+      accept: () => ({ agree: {} }),
+    });
+  }
   return ask({
     title: `Sign in to ${name}`,
     action: 'Open the browser',
@@ -94,15 +118,16 @@ export async function answer(desk: Desk, { name, number, question }: Asked): Pro
 export function waiting(desk: Desk, line: Line): HTMLElement | undefined {
   const { asked } = line;
   if (asked) {
+    const isChange = 'change' in asked.question;
     return el(
       'div',
       { class: 'waiting' },
       named(
-        button('Sign in', () => void answer(desk, asked), { kind: 'primary' }),
+        button(isChange ? 'Look at the change' : 'Sign in', () => void answer(desk, asked), { kind: 'primary' }),
         'sign in',
       ),
       button(
-        'Cancel',
+        isChange ? 'Not now' : 'Cancel',
         () =>
           void desk.act(() =>
             core.answer({ name: asked.name, number: asked.number, answer: { cancel: {} } }),

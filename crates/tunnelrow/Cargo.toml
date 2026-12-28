@@ -28,6 +28,7 @@ tunnelrow-core.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+psl.workspace = true
 nix.workspace = true
 signal-hook.workspace = true
 tunnelrow-lab = { workspace = true, optional = true }
@@ -35,4 +36,5 @@ tunnelrow-openvpn.workspace = true
 tunnelrow-system.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 tempfile.workspace = true

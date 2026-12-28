@@ -303,6 +303,10 @@ impl Printer {
             };
             write(&format!("{}: {what}\n", profile.name))?;
             for left in &outcome.left_out {
+                if left.warning {
+                    complain(&format!("{}: {}: {}", profile.name, left.key, left.value));
+                    continue;
+                }
                 let what = if left.script {
                     "a script, never run"
                 } else if left.unknown {

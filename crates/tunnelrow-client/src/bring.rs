@@ -29,6 +29,8 @@ pub struct LeftOut {
     pub script: bool,
     /// Nobody here knows what it means.
     pub unknown: bool,
+    /// Nothing is left out: `value` is a warning.
+    pub warning: bool,
 }
 
 /// How the VPNs are named and what happens to one that has the same name.
@@ -66,6 +68,7 @@ fn one(files: &Files, found: &Found, wish: &Wish<'_>) -> anyhow::Result<(Profile
         value: left.value,
         script: left.why == Why::Script,
         unknown: left.why == Why::Unknown,
+        warning: left.why == Why::Warning,
     });
     Ok((read.profile, left_out.collect()))
 }

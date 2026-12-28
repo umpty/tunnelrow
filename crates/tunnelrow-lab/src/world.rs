@@ -116,6 +116,7 @@ impl World {
             key: &papers.key,
             hidden: None,
             push,
+            old: false,
         });
         self.servers.push(Server {
             tunnel: Tunnel::OpenVpn(Box::new(server)),

@@ -4,7 +4,7 @@ use crate::data::Cipher;
 use ipnet::{IpNet, Ipv4Net};
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
-use tunnelrow_core::profile::{Framing, Offer};
+use tunnelrow_core::profile::{Framing, Offer, SecretText};
 
 const MOST: usize = 4096;
 
@@ -18,7 +18,7 @@ pub(crate) struct Pushed {
     pub(crate) restart: Option<Duration>,
     /// The keys come from TLS itself.
     pub(crate) exported: bool,
-    pub(crate) token: Option<String>,
+    pub(crate) token: Option<SecretText>,
     /// Something that this client cannot do and the server insists on.
     pub(crate) problem: Option<String>,
 }
@@ -38,7 +38,12 @@ impl Pushed {
         if offer.networks.len() + offer.excluded.len() > MOST {
             return;
         }
-        let seconds = || word(1).parse().ok().map(Duration::from_secs);
+        // More than a day is as good as never, and larger numbers cannot be reckoned with.
+        let time = |at| {
+            Some(Duration::from_secs(
+                word(at).parse::<u64>().ok()?.min(86_400),
+            ))
+        };
         match word(0) {
             "ifconfig" => {
                 let Ok(own) = word(1).parse::<Ipv4Addr>() else {
@@ -106,13 +111,13 @@ impl Pushed {
             "tun-mtu" => offer.mtu = word(1).parse().ok(),
             "cipher" => self.cipher = Some(word(1).to_owned()),
             "peer-id" => self.peer = word(1).parse().ok(),
-            "ping" => self.ping = seconds(),
-            "ping-restart" => self.restart = seconds(),
+            "ping" => self.ping = time(1),
+            "ping-restart" => self.restart = time(1),
             "keepalive" => {
-                self.ping = seconds();
-                self.restart = word(2).parse().ok().map(Duration::from_secs);
+                self.ping = time(1);
+                self.restart = time(2);
             }
-            "auth-token" => self.token = Some(word(1).to_owned()),
+            "auth-token" => self.token = Some(SecretText::new(word(1).to_owned())),
             "key-derivation" => self.exported |= word(1) == "tls-ekm",
             "protocol-flags" => self.exported |= words.contains(&"tls-ekm"),
             "comp-lzo" => self.framing = Some(Framing::Lzo),
@@ -153,6 +158,16 @@ impl Pushed {
             }
             _ => {}
         }
+    }
+
+    /// What a file says by itself about the time before the server says anything.
+    pub(crate) fn of_file(options: &[String]) -> Offer {
+        let mut pushed = Self::default();
+        for option in options {
+            pushed.take(option);
+        }
+        pushed.finish();
+        pushed.offer
     }
 
     pub(crate) fn finish(&mut self) {
@@ -238,6 +253,18 @@ mod tests {
         );
         assert_eq!(texts(&got.offer.networks), ["10.8.0.5/32"]);
         assert_eq!((got.offer.dns.len(), got.offer.domains.len()), (2, 2));
+    }
+
+    #[test]
+    fn times_have_an_end() {
+        let got = pushed("ping 18446744073709551615,ping-restart 99999999999");
+        let day = Some(Duration::from_hours(24));
+        assert_eq!((got.ping, got.restart), (day, day));
+        assert_eq!(pushed("keepalive 18446744073709551616 5").ping, None);
+        assert_eq!(
+            pushed("keepalive 18446744073709551615 18446744073709551615").restart,
+            day
+        );
     }
 
     #[test]
