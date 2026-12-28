@@ -153,7 +153,12 @@ test('tells about problems, scripts and what has no effect', () => {
       {
         file: 'a',
         added: { name: 'a' },
-        left_out: [left('PostUp', true), left('Table', false), left('x', false, true), left('remote', false, false, 'nobody checks the server')],
+        left_out: [
+          left('PostUp', true),
+          left('Table', false),
+          left('x', false, true),
+          left('remote', false, false, 'nobody checks the server'),
+        ],
       },
       { file: 'b', left_out: [], problem: 'line 1: no' },
     ]),

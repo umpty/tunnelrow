@@ -123,7 +123,9 @@ export function waiting(desk: Desk, line: Line): HTMLElement | undefined {
       'div',
       { class: 'waiting' },
       named(
-        button(isChange ? 'Look at the change' : 'Sign in', () => void answer(desk, asked), { kind: 'primary' }),
+        button(isChange ? 'Look at the change' : 'Sign in', () => void answer(desk, asked), {
+          kind: 'primary',
+        }),
         'sign in',
       ),
       button(

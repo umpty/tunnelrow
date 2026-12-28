@@ -1,0 +1,9 @@
+PUSH_REPLY,route 10.20.0.0 255.255.0.0,route-ipv6 fd00:1::/64,ifconfig 10.8.0.2 255.255.255.0,ifconfig-ipv6 fd00::2/64 fd00::1,peer-id 0,cipher AES-256-GCM,ping 10,ping-restart 60,redirect-gateway def1 ipv6,dhcp-option DNS 10.8.0.1,dhcp-option DOMAIN corp.example,tun-mtu 1400,route 192.0.2.0 255.255.255.0 net_gateway,auth-token abc,key-derivation tls-ekm,protocol-flags cc-exit tls-ekm
+=E packet
+AUTH_FAILED,CRV1:R,E:id:ZXZh:Code?
+RESTART,[N]
+AUTH_PENDING,timeout 20
+INFO_PRE,CR_TEXT:R,E:Code
+HALT,x
+PUSH_REPLY,route 10.0.0.0 255.0.0.0,push-continuation 2
+PUSH_REPLY,ifconfig 10.8.0.3 255.255.255.0,push-continuation 1

@@ -429,3 +429,13 @@ fn lists<S: rcgen::SigningKey>(
             .expect("a list")
     })
 }
+
+/// What the options of a server come to, for tests that try all of them.
+pub fn pushed(options: &str) -> tunnelrow_core::profile::Offer {
+    let options: Vec<String> = options.split(',').map(str::to_owned).collect();
+    crate::push::Pushed::of_file(&options)
+}
+
+pub fn unpacked(data: &[u8], most: usize) -> Option<Vec<u8>> {
+    crate::lzo::open(data, most)
+}
