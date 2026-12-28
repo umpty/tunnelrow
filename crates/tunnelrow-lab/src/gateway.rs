@@ -70,6 +70,8 @@ pub struct Gateway {
     pub old: bool,
     /// Answers the first message with this refusal.
     pub refuses: Option<u16>,
+    /// How the client calls itself.
+    pub identity: Vec<u8>,
     /// How often the client asked whether anybody is there.
     pub questions: u32,
     agreed: Option<Header>,
@@ -119,6 +121,7 @@ impl Gateway {
             busy: 0,
             old: false,
             refuses: None,
+            identity: Vec::new(),
             questions: 0,
             agreed: None,
             asked: None,
@@ -413,6 +416,7 @@ impl Gateway {
                 let answer = self.encrypt(header, last, payloads);
                 self.keys.last = answer[answer.len() - self.block()..].to_vec();
                 self.agreed = Some(header);
+                self.identity = identity;
                 Some(answer)
             }
             (5, 1) => self.informed(header, rest),

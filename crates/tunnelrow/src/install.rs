@@ -3,7 +3,7 @@
 use anyhow::{Context, bail, ensure};
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use tunnelrow_client::places;
@@ -110,11 +110,17 @@ fn copy_program() -> anyhow::Result<()> {
     let bytes = fs::read(&from)?;
     let program = Path::new(places::PROGRAM);
     if let Some(directory) = program.parent() {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o755)
-            .create(directory)?;
+        if !directory.exists() {
+            fs::create_dir_all(directory)?;
+            // Whatever the mask of the user is: a part of this program runs without rights and has to get here.
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o755))?;
+        }
         let meta = fs::metadata(directory)?;
+        ensure!(
+            meta.mode() & 0o001 != 0,
+            "{0} can only be entered by root, and a part of tunnelrow runs without rights. Allow it with: sudo chmod 755 {0}",
+            directory.display()
+        );
         ensure!(
             meta.uid() == 0 && meta.mode() & 0o022 == 0,
             "{} can be changed by others than root",

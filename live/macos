@@ -112,7 +112,7 @@ file 1 one.example.com one-name
 file 2 two.example.com two-name
 
 echo "== one VPN"
-sudo "$program" service install
+(umask 077 && sudo "$program" service install)
 same "nothing changes while everything is off"
 is "the copy belongs to root" "root wheel -rwxr-xr-x" "$(stat -f '%Su %Sg %Sp' "$installed")"
 tr import "$work"/*.conf > /dev/null 2>&1

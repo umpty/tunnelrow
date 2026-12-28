@@ -495,6 +495,36 @@ mod l2tp {
     }
 
     #[test]
+    fn it_calls_itself_as_the_user_wants() {
+        for own in ["office", "eva@example.com"] {
+            let named = L2tp {
+                local_name: Some(own.to_owned()),
+                ..settings()
+            };
+            let mut lab = Lab::new();
+            let id = lab.add_with(named, known(SECRET, PASSWORD), None);
+            assert_eq!(lab.state(id), State::Up);
+            let kind = if own.contains('@') { 3 } else { 2 };
+            lab.change(|gateway| {
+                assert_eq!(gateway.identity[0], kind);
+                assert_eq!(gateway.identity[4..], *own.as_bytes());
+            });
+        }
+    }
+
+    #[test]
+    fn a_wish_that_makes_no_sense_changes_nothing() {
+        let mut lab = Lab::new();
+        let id = lab.add(BTreeMap::new(), None);
+        lab.answer(id, Answer::Trust {});
+        assert_eq!(lab.asks(), Some(Purpose::SharedSecret));
+        assert!(lab.world.wire.is_empty());
+        lab.wait(Duration::from_mins(1));
+        assert_eq!(lab.state(id), State::Asks);
+        assert_eq!(lab.engine.health(id, lab.now).unwrap().agreed, None);
+    }
+
+    #[test]
     fn it_does_the_same_in_another_process() {
         let mut lab = Lab::new();
         for _ in 0..2 {
