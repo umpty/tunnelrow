@@ -173,7 +173,7 @@ mod mac {
             ("two", "203.0.114.1"),
             ("three", "203.0.116.1"),
             ("web", "198.51.100.1"),
-            ("gate", "203.0.115.1"),
+            ("gate", "203.0.117.1"),
         ] {
             world.name(&format!("{name}.example.com"), address);
         }

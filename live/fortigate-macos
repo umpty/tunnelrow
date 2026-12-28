@@ -119,7 +119,7 @@ is "a large file comes through" 20000000 "$(size 10.9.0.7/size/20000000)"
 
 echo "== the line breaks"
 clear_wire
-order "off 203.0.115.1"
+order "off 203.0.117.1"
 is "its networks stop" nothing "$(get 10.9.0.7 3)"
 is "the rest goes on" 10.77.0.2 "$(get 192.0.2.7)"
 order cut
@@ -127,7 +127,7 @@ sleep 20
 is "still nothing gets out" nothing "$(get 10.9.0.7 2)"
 is "nor by name" nothing "$(get intranet.corp.example 2)"
 is "nothing of it was on the wire" 0 "$(leaked)"
-order "on 203.0.115.1"
+order "on 203.0.117.1"
 for _ in {1..60}; do [ "$(get 10.9.0.7 1)" != 10.9.0.2 ] || break; sleep 1; done
 is "it comes back by itself" 10.9.0.2 "$(get 10.9.0.7)"
 is "without another password" 1 "$(gate | awk '{ print $3 }')"
@@ -145,7 +145,7 @@ is "the rest goes through WireGuard" 203.0.113.1 "$(get 192.0.2.7)"
 is "the company through its own" 10.9.0.2 "$(get 10.9.0.7)"
 is "its names are asked inside" 10.9.0.2 "$(get intranet.corp.example)"
 is "a large file through each" "20000000 20000000" "$(size 10.9.0.7/size/20000000) $(size 192.0.2.7/size/20000000)"
-is "only the two servers are on the wire" 0 "$(others '> (203\.0\.115\.1 6|203\.0\.113\.1 17)')"
+is "only the two servers are on the wire" 0 "$(others '> (203\.0\.117\.1 6|203\.0\.113\.1 17)')"
 order cut
 for _ in {1..30}; do [ "$(get 10.9.0.7 1)" != 10.9.0.2 ] || break; sleep 1; done
 is "it connects again next to it" 10.9.0.2 "$(get 10.9.0.7)"
@@ -155,7 +155,7 @@ sleep 5
 
 echo "== behind another VPN"
 passwords() { gate | awk '{ print $3 }'; }
-direct() { since | { grep -E '> 203\.0\.115\.1 ' || true; } | count; }
+direct() { since | { grep -E '> 203\.0\.117\.1 ' || true; } | count; }
 tr chain add both one work
 clear_wire
 tr on both < /dev/null > /dev/null 2>&1
@@ -167,7 +167,7 @@ is "the company is reached" 10.9.0.2 "$(get 10.9.0.7)"
 is "and by name" 10.9.0.2 "$(get intranet.corp.example)"
 is "a large file comes through" 20000000 "$(size 10.9.0.7/size/20000000)"
 is "the rest goes directly" 10.77.0.2 "$(get 192.0.2.7)"
-is "it says why the server goes there" "$(printf 'one\nwork')" "$(tr --json which 203.0.115.1 | python3 -c 'import json, sys
+is "it says why the server goes there" "$(printf 'one\nwork')" "$(tr --json which 203.0.117.1 | python3 -c 'import json, sys
 answer = json.load(sys.stdin)
 print(answer["way"]["through"], answer["reason"]["server"], sep="\n")')"
 is "nobody on the way sees its server" 0 "$(direct)"

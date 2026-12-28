@@ -133,9 +133,10 @@ impl Process {
         process.control.set_write_timeout(Some(DEAF))?;
         #[cfg(target_os = "linux")]
         for filter in cage::filters()? {
-            process.say("filter", &filter)?;
+            let _ = (&process.control).write_all(&words::line("filter", &filter));
         }
-        process.say("close", "")?;
+        // One that is gone already has said why, and that is heard below. Without this it never gets ready.
+        let _ = (&process.control).write_all(&words::line("close", ""));
         let (reader, hear) = (process.control.try_clone()?, tell.clone());
         thread("openconnect", move || {
             listen(&reader, &hear);

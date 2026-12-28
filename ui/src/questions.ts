@@ -73,8 +73,15 @@ function dialog(name: string, question: Question): Promise<Reply | undefined> {
     });
   }
   if ('change' in question) {
-    const { domains, wants, wants_in_all: wantsInAll, networks, in_all: inAll, gone, names } =
-      question.change;
+    const {
+      domains,
+      wants,
+      wants_in_all: wantsInAll,
+      networks,
+      in_all: inAll,
+      gone,
+      names,
+    } = question.change;
     const list = (all: readonly string[], count = all.length): string => {
       const first = all.slice(0, MOST);
       const more = count > first.length ? ` and ${count - first.length} more, ${count} in all` : '';
