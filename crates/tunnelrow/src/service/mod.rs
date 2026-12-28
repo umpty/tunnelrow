@@ -316,6 +316,17 @@ impl Service {
         Ok(())
     }
 
+    /// Also gives back what is still changed although nothing was on: another program can put our own text back.
+    fn all_off(&mut self) -> Result<(), String> {
+        self.applied = None;
+        self.switch(Vec::new())?;
+        if self.system.is_none() && !keeps_guard(&self.store) {
+            platform::recover(Journal::open(places::journal()), false)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
     fn handle(&mut self, request: Request) -> Reply {
         let failed = |error: StoreError| error.to_string();
         let result = match request {
@@ -375,7 +386,7 @@ impl Service {
                     self.refresh()
                 })
             }
-            Request::AllOff {} => self.switch(Vec::new()),
+            Request::AllOff {} => self.all_off(),
             Request::Arrange { version, .. } if version != self.store.changes => Err(
                 "the settings were changed by somebody else in the meantime. Try again".to_owned(),
             ),

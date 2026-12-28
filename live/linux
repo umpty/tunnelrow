@@ -194,6 +194,12 @@ is "names are looked up inside" 203.0.113.1 "$(get web.example.com)"
 # The router asks again who has our address. With a strict check of senders the answer depends on our routes.
 ip -n tr-net neigh flush dev home
 is "the router still finds this machine" 203.0.113.1 "$(get 198.51.100.1)"
+is "it is said that the router stays out" "192.0.2.1 goes nowhere, it is blocked" "$(tr which 192.0.2.1 | cut -d: -f1)"
+# A small tool that everybody may start and that can set our mark.
+probe() { home setpriv --reuid 1234 --regid 1234 --clear-groups mtr-packet <<< "1 send-probe ip-4 $1 protocol udp port $2 mark 29810 timeout 1"; } > /dev/null 2>&1
+watch_wire
+for _ in 1 2 3; do probe 198.51.100.53 53; probe 192.0.2.1 53; probe 203.0.113.1 51820; done
+is "another user gets nothing out with our mark" 0 "$(sleep 0.3; kill "$watcher"; grep -c 'length [0-3][0-9]\?$' "$work/wire" || true)"
 is "IPv6 does not go around a VPN without it" nothing "$(get '[2001:db8:f::1]')"
 is "the old DNS server cannot be asked around it" nothing "$(home timeout 2 python3 -c 'import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(1); s.setsockopt(1, 25, b"eth0"); s.sendto(b"x"*20, ("198.51.100.53", 53)); print(s.recv(99))' 2> /dev/null || echo nothing)"
 is "nothing else was on the wire" 0 "$(leaked '> 203.0.113.1.51820: UDP')"
@@ -378,6 +384,78 @@ start
 tr off --all
 home sysctl -qw net.ipv4.ip_forward=0
 ip netns delete tr-guest
+
+echo "== the router and a machine at work with one address"
+grep -v AllowedIPs "$work/one.conf" > "$work/wide.conf"
+echo 'AllowedIPs = 192.0.0.0/16, 10.2.0.1/32' >> "$work/wide.conf"
+tr import "$work/wide.conf" > /dev/null 2>&1
+tr on wide 2> /dev/null
+is "a strict check of senders keeps the router out" 1 "$(tr status | grep -c "192.0.2.1 is the router of this network and stays out")"
+is "and which says so" 1 "$(tr which 192.0.2.1 | grep -c rp_filter)"
+is "its route does as well" 0 "$(home ip route get 192.0.2.1 | grep -c tunnelrow0 || true)"
+tr off --all
+home sysctl -qw net.ipv4.conf.all.rp_filter=2 net.ipv4.conf.eth0.rp_filter=2
+start_again() { kill "$service"; wait "$service" || true; start; }
+start_again
+tr on wide 2> /dev/null
+is "without it the address is the one at work" 1 "$(home ip route get 192.0.2.1 | grep -c tunnelrow0)"
+is "and which agrees" "192.0.2.1 goes through wide" "$(tr which 192.0.2.1 | cut -d: -f1)"
+tr off --all
+home sysctl -qw net.ipv4.conf.all.rp_filter=1 net.ipv4.conf.eth0.rp_filter=1
+tr remove wide
+start_again
+
+echo "== one that may go directly inside one that may not"
+grep -v AllowedIPs "$work/two.conf" > "$work/part.conf"
+echo 'AllowedIPs = 198.51.100.0/24' >> "$work/part.conf"
+tr import "$work/part.conf" > /dev/null 2>&1
+tr guard part never
+tr on one part
+is "it has its own network" 203.0.114.1 "$(get 198.51.100.1)"
+watch_wire
+crash
+get 198.51.100.1 1 > /dev/null
+is "nothing of it leaves after a crash" 0 "$(leaked "$servers")"
+start
+tr off --all
+tr remove part
+
+echo "== our DNS address comes back"
+resolv=/etc/netns/tr-home/resolv.conf
+cp "$resolv" "$work/resolv"
+stale() { grep -c 198.18.53.53 "$resolv" || true; }
+tr on one
+cp "$resolv" "$work/saved"
+tr off --all
+cat "$work/saved" > "$resolv"
+is "status says so" 1 "$(tr status 2>&1 | grep -c "the DNS setting of this machine names tunnelrow")"
+tr off --all
+is "off gives the text back although nothing was on" "" "$(diff "$work/resolv" "$resolv")"
+# In the file itself, because the service sees the one that was there when it started.
+above() { { echo "$1"; cat "$resolv"; } > "$work/above"; cat "$work/above" > "$resolv"; }
+for way in off open repair uninstall; do
+  tr on one
+  above 'nameserver 198.51.100.54'
+  if [ "$way" = off ]; then
+    sleep 5
+    above '# written by somebody else'
+    tr off --all
+  else
+    crash
+    tr service "$way"
+  fi
+  is "$way: ours is gone from a text with lines of others" 0 "$(stale)"
+  is "$way: both others are there" 2 "$(grep -c '^nameserver 198.51.100.5[34]' "$resolv")"
+  [ "$way" = off ] || start
+  tr off --all
+  cat "$work/resolv" > "$resolv"
+done
+crash
+printf 'nameserver 198.18.53.53\n' > "$resolv"
+is "it is no success when nobody knows the text" 1 "$(tr service repair > "$work/said" 2>&1; echo $?)"
+is "and it says what to do" 1 "$(grep -c "write the DNS server of your network into it" "$work/said")"
+cat "$work/resolv" > "$resolv"
+start
 
 echo "== what belongs to others"
 home ip rule add pref 5290 from 192.0.2.77 lookup main

@@ -59,6 +59,8 @@ tunnelrow which 10.9.4.1
 | `rest <vpn>` | Everything without a rule. Also `direct`, `block`, or `own` for what the files say |
 | `which <address>` | Where an address goes, and why |
 
+A network that two VPNs carry is held as long as one of them holds it, also when the other one is set to `never`.
+
 Two VPNs may hand out the same address. When both use the same networks inside, only one of them can have a network: the rules say which.
 
 ### One VPN through another
@@ -105,6 +107,8 @@ It looks at the system itself, so it also works when files of tunnelrow are lost
 ### Next to other programs
 
 A VPN for everything also stops the connection of another VPN program to its own server. Leave one of the two off.
+
+When Linux checks senders strictly (`rp_filter` is 1), the router of your network stays out of every VPN, or it would lose your machine. A machine at work with the same address as your router can then not be reached. `which` and `status` say so.
 
 ### Keys
 

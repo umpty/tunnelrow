@@ -830,6 +830,11 @@ fn names_us() -> bool {
         .is_ok_and(|text| text.contains("ServerAddresses"))
 }
 
+/// Our DNS servers are in a store that forgets them when the service ends.
+pub fn is_asked() -> bool {
+    false
+}
+
 /// What is still changed in the system, whatever the journal says. Empty when the machine is as it was.
 pub fn left() -> Vec<String> {
     let mut left = Vec::new();
