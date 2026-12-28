@@ -11,39 +11,46 @@ use tunnelrow_core::text::Domain;
 /// More of them do not help anybody to decide.
 const MOST_SHOWN: usize = 50;
 
-/// What is left of a network without some others.
+/// The part of a sorted list that lies in a network. Networks never overlap by half, so it is one piece.
+fn within(sorted: &[IpNet], network: IpNet) -> &[IpNet] {
+    let place = |net: &IpNet| (net.addr(), net.prefix_len());
+    let from = &sorted[sorted.partition_point(|net| place(net) < place(&network))..];
+    &from[..from.partition_point(|net| net.addr() <= network.broadcast())]
+}
+
+/// Whether one of a sorted list holds all of a network. None of the list lies in another.
+fn covers(sorted: &[IpNet], network: &IpNet) -> bool {
+    let after = sorted.partition_point(|net| net.addr() <= network.addr());
+    after > 0 && sorted[after - 1].contains(network)
+}
+
+fn sorted(mut networks: Vec<IpNet>) -> Vec<IpNet> {
+    networks.sort_unstable_by_key(|net| (net.addr(), net.prefix_len()));
+    networks
+}
+
+/// What is left of a network without those that lie in it.
 fn minus(network: IpNet, holes: &[IpNet], left: &mut Vec<IpNet>) {
-    if holes.iter().any(|hole| hole.contains(&network)) {
-        return;
-    }
-    let inside: Vec<IpNet> = holes
-        .iter()
-        .filter(|hole| network.contains(*hole))
-        .copied()
-        .collect();
-    if inside.is_empty() {
-        left.push(network);
-        return;
-    }
-    let halves = network.subnets(network.prefix_len() + 1);
-    for half in halves.into_iter().flatten() {
-        minus(half, &inside, left);
+    match holes.first() {
+        None => left.push(network),
+        Some(hole) if *hole == network => {}
+        Some(_) => {
+            let halves = network.subnets(network.prefix_len() + 1);
+            for half in halves.into_iter().flatten() {
+                minus(half, within(holes, half), left);
+            }
+        }
     }
 }
 
 /// The networks that a VPN carries, without those that it leaves out.
 fn carried(offer: &Offer) -> Vec<IpNet> {
+    let holes = sorted(offer.excluded.clone());
     let mut all = Vec::new();
     for network in &offer.networks {
-        let holes: Vec<IpNet> = offer
-            .excluded
-            .iter()
-            .filter(|hole| network.contains(*hole))
-            .copied()
-            .collect();
-        minus(*network, &holes, &mut all);
+        minus(*network, within(&holes, *network), &mut all);
     }
-    IpNet::aggregate(&all)
+    sorted(IpNet::aggregate(&all))
 }
 
 /// What an earlier offer carried and this one does not.
@@ -51,29 +58,26 @@ fn missing(before: &Offer, now: &Offer) -> Vec<IpNet> {
     let now = carried(now);
     let mut left = Vec::new();
     for network in carried(before) {
-        minus(network, &now, &mut left);
+        if !covers(&now, &network) {
+            minus(network, within(&now, network), &mut left);
+        }
     }
-    IpNet::aggregate(&left)
-}
-
-/// The network between the VPN and its server. It differs from server to server, so nobody is asked about it.
-fn is_between(network: &IpNet, before: &Offer) -> bool {
-    let holds = |around: &&IpNet| {
-        private(around)
-            && around.contains(network)
-            && before.addresses.iter().any(|own| around.contains(own))
-    };
-    before.networks.iter().any(|around| holds(&around))
+    sorted(IpNet::aggregate(&left))
 }
 
 /// An offer that still holds everything from before, and what of that nobody carries any more.
 pub(super) fn keep(before: &Offer, now: &Offer) -> (Offer, Vec<IpNet>, bool) {
     let mut kept = now.clone();
     let mut lost = missing(before, now);
-    kept.excluded
-        .retain(|hole| !lost.iter().any(|network| network.contains(hole)));
+    kept.excluded.retain(|hole| !covers(&lost, hole));
     kept.networks.extend(&lost);
-    lost.retain(|network| !is_between(network, before));
+    // The network between the VPN and its server. It differs from server to server, so nobody is asked about it.
+    let between: Vec<&IpNet> = before
+        .networks
+        .iter()
+        .filter(|around| private(around) && before.addresses.iter().any(|own| around.contains(own)))
+        .collect();
+    lost.retain(|network| !between.iter().any(|around| around.contains(network)));
     let names = now.dns.is_empty() && !before.dns.is_empty();
     if names {
         kept.dns.clone_from(&before.dns);
@@ -254,6 +258,28 @@ mod tests {
         ] {
             assert_eq!(is_public(&name.parse().unwrap()), is, "{name}");
         }
+    }
+
+    #[test]
+    fn many_networks_take_little_time() {
+        let many = |third: u8| {
+            let nets: Vec<String> = (0..4096_u32)
+                .map(|at| format!("10.{}.{}.{third}/32", at >> 8, at & 255))
+                .collect();
+            nets
+        };
+        let (one, two) = (many(1), many(2));
+        let texts = |all: &[String]| all.iter().map(|net| net.parse().unwrap()).collect();
+        let made = |networks: &[String], excluded: &[String]| Offer {
+            networks: texts(networks),
+            excluded: texts(excluded),
+            ..Offer::default()
+        };
+        let start = std::time::Instant::now();
+        let (kept, lost, _) = keep(&made(&one, &[]), &made(&two, &one));
+        assert_eq!((kept.networks.len(), lost.len()), (8192, 4096));
+        assert!(kept.excluded.is_empty());
+        assert!(start.elapsed().as_secs() < 2, "{:?}", start.elapsed());
     }
 
     proptest! {
