@@ -4,7 +4,7 @@
 
 Runs several VPNs at the same time, each for its own part of the traffic, also one through another.
 
-Not released yet, see the [roadmap](docs/roadmap.md). Today it runs WireGuard files from the command line, on Linux and macOS. A window comes next.
+**Not ready for use.** It is not released, and the protection against leaks still has [known gaps](https://github.com/umpty/tunnelrow/issues). See the [roadmap](docs/roadmap.md). Today it runs WireGuard files from the command line, on Linux and macOS. A window comes next.
 
 ## Install and update
 
@@ -74,9 +74,13 @@ A VPN can be in several chains when it has the same VPN before it in each of the
 
 ### When a VPN drops
 
-What belongs in a VPN that is on does not leave in another way. That holds when its server disappears, when the service crashes, for IPv6 and for the DNS. The traffic waits until the VPN is back, or until you switch it off. Your own local network stays reachable. On Linux a test counts the packets on the wire for each of these. On macOS that test has not passed yet.
+What belongs in a VPN that is on does not leave in another way. That holds when its server disappears, when the service crashes, stops or is updated, for IPv6 and for the DNS. The traffic waits until the VPN is back, or until you switch it off. Your own local network stays reachable. On Linux and macOS a test captures the packets on the wire for each of these.
 
-The system starts the service again after a crash.
+The system starts the service again after a crash. When it cannot read its own files it does not know what may leave: everything stays stopped, and `tunnelrow status` says why.
+
+Only `off`, `service uninstall` and `service repair` take the protection away. The service looks every few seconds whether another program did, puts it back and says so. It cannot do that while it does not run itself.
+
+On macOS the protection is part of the packet filter that is built in. If you have rules of your own there that let traffic pass before it, or that replace the usual ones, a VPN is refused and your rules stay as they are. Switching a VPN on ends connections that the packet filter remembers.
 
 `tunnelrow guard <vpn> <choice>` changes this for one VPN, and `--guard` for one rule or for the rest:
 
@@ -92,7 +96,7 @@ If the service does not come back, this puts the network as it was:
 sudo tunnelrow service repair
 ```
 
-**When the machine starts**, there is no protection until the service runs. On Linux it starts before the network. On macOS nothing guarantees that order, so programs that start early may send something in the open.
+**When the machine starts**, there is no protection until the service runs. On Linux the system waits for it before it brings up the network, when that is done by a program that keeps to `network-pre.target`, as NetworkManager and systemd-networkd do. On macOS nothing guarantees that order, so programs that start early may send something in the open.
 
 ### Next to other programs
 

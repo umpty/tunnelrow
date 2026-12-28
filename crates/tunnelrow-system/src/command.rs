@@ -1,8 +1,11 @@
 //! Running the tools of the system. Always by their full path and with a list of arguments, never through a shell.
 
 use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+
+static SPAWNING: Mutex<()> = Mutex::new(());
 
 const PATIENCE: Duration = Duration::from_secs(20);
 const MOST_OUTPUT: u64 = 8 << 20;
@@ -25,12 +28,25 @@ pub fn find(tool: &str) -> Option<String> {
         .find(|path| std::fs::metadata(path).is_ok_and(|found| found.is_file()))
 }
 
+/// While this is held no process is started. A descriptor needs a moment before it is closed for others, and a tool
+/// that is started in that moment would keep it open for as long as it runs.
+pub(crate) fn alone() -> MutexGuard<'static, ()> {
+    SPAWNING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Starts a tool. The only way to do so in this program.
+pub fn spawn(command: &mut Command) -> std::io::Result<Child> {
+    let _alone = alone();
+    command.spawn()
+}
+
 /// Runs a tool and gives what it wrote. `input` is written to its standard input.
 pub fn run(tool: &str, arguments: &[&str], input: Option<&str>) -> Result<String, CommandError> {
     let told = || format!("{tool} {}", arguments.first().unwrap_or(&""));
     let missing = || CommandError::Start(told(), std::io::ErrorKind::NotFound.into());
     let path = find(tool).ok_or_else(missing)?;
-    let mut child = Command::new(path)
+    let mut command = Command::new(path);
+    command
         .args(arguments)
         .env_clear()
         .env("LC_ALL", "C")
@@ -42,9 +58,8 @@ pub fn run(tool: &str, arguments: &[&str], input: Option<&str>) -> Result<String
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| CommandError::Start(told(), error))?;
+        .stderr(Stdio::piped());
+    let mut child = spawn(&mut command).map_err(|error| CommandError::Start(told(), error))?;
     let reader = |stream: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
             let mut text = Vec::new();

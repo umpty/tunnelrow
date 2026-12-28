@@ -1179,6 +1179,7 @@ dependencies = [
  "thiserror",
  "tunnelrow-client",
  "tunnelrow-core",
+ "tunnelrow-lab",
  "tunnelrow-system",
  "zeroize",
 ]

@@ -2,5 +2,6 @@
 
 #[cfg(target_os = "macos")]
 pub mod card;
+pub mod made_up;
 mod web;
 pub mod world;

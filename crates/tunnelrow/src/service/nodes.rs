@@ -1,10 +1,11 @@
 //! The VPNs that run: starting them, stopping them, and finding their servers.
 
+use super::drivers::Speaker;
 use super::{
-    Arc, AtomicBool, BTreeMap, DNS_PORT, Endpoint, Id, Instant, IpAddr, Kind, LOOKUP_LIFE, Lookup,
-    Name, Node, Offer, Ordering, Secrets, Service, SocketAddr, Store, WireGuard, dns, socket,
-    threads, wireguard_index,
+    Arc, AtomicBool, BTreeMap, DNS_PORT, Endpoint, Id, Instant, IpAddr, LOOKUP_LIFE, Lookup, Name,
+    Node, Ordering, Service, SocketAddr, Store, dns, socket, threads,
 };
+use tunnelrow_core::adapter::Adapter;
 
 impl Service {
     /// The VPNs that have to run, each with the one before it.
@@ -47,10 +48,15 @@ impl Service {
             })
             .map(|(name, _)| name.clone())
             .collect();
+        // All say goodbye before the first is gone, because some do so through another.
+        for name in &gone {
+            self.close(name);
+        }
         for name in gone {
             self.stop(&name);
         }
         for (name, via) in wanted {
+            let ended = self.store.ended(&name).cloned();
             self.nodes.entry(name).or_insert_with(|| Node {
                 via,
                 id: None,
@@ -58,10 +64,17 @@ impl Service {
                 sockets: Vec::new(),
                 alive: Arc::new(AtomicBool::new(true)),
                 state: None,
-                problem: None,
+                ended: ended.is_some(),
+                problem: ended,
                 looked: None,
                 since: None,
                 tickets: BTreeMap::new(),
+                running: None,
+                turn: 0,
+                opened: BTreeMap::new(),
+                asked: None,
+                given: BTreeMap::new(),
+                session: BTreeMap::new(),
             });
         }
         self.arrange()?;
@@ -75,10 +88,14 @@ impl Service {
         {
             self.engine.remove(id);
         }
-        // What ran through it went with it.
+        self.sweep();
+    }
+
+    /// Forgets what the router took away together with the VPN that it ran through.
+    pub(super) fn sweep(&mut self) {
         let engine = &self.engine;
         for node in self.nodes.values_mut() {
-            if node.id.is_some_and(|id| engine.mtu(id).is_none()) {
+            if node.id.is_none_or(|id| engine.mtu(id).is_none()) {
                 node.id = None;
                 node.state = None;
                 node.sockets.clear();
@@ -91,7 +108,10 @@ impl Service {
         while started {
             started = false;
             for name in self.nodes.keys().cloned().collect::<Vec<_>>() {
-                started |= self.nodes.get(&name).is_some_and(|node| node.id.is_none())
+                started |= self
+                    .nodes
+                    .get(&name)
+                    .is_some_and(|node| node.id.is_none() && !node.ended)
                     && self.start(&name);
             }
         }
@@ -102,16 +122,16 @@ impl Service {
         let Some(profile) = self.store.profile(name).cloned() else {
             return false;
         };
-        let Kind::WireGuard(wireguard) = &profile.kind;
+        let endpoints = profile.kind.servers();
         let Some(node) = self.nodes.get_mut(name) else {
             return false;
         };
-        if node.servers.len() != wireguard.peers.len() {
-            node.servers = vec![None; wireguard.peers.len()];
+        if node.servers.len() != endpoints.len() {
+            node.servers = vec![None; endpoints.len()];
         }
-        for (place, peer) in node.servers.iter_mut().zip(&wireguard.peers) {
-            if let Endpoint::Address(address) = peer.endpoint {
-                *place = Some(address);
+        for (place, (endpoint, _)) in node.servers.iter_mut().zip(&endpoints) {
+            if let Endpoint::Address(address) = endpoint {
+                *place = Some(*address);
             }
         }
         let via = node.via.clone();
@@ -127,7 +147,15 @@ impl Service {
             },
             None => None,
         };
-        match self.connect(name, &servers, outer, wireguard, &profile.offer) {
+        let local = servers
+            .first()
+            .and_then(|server| self.local(*server, via.as_ref()));
+        let started = match self.speaker(name, &profile.kind, &servers, local) {
+            Ok(Speaker::Adapter(adapter)) => self.connect(name, &servers, outer, adapter),
+            Ok(Speaker::Driver(driver)) => self.launch(name, driver.as_ref(), profile, servers),
+            Err(problem) => Err(problem),
+        };
+        match started {
             Ok(()) => {
                 if let Err(problem) = self.arrange() {
                     self.log(&problem);
@@ -148,25 +176,16 @@ impl Service {
         name: &Name,
         servers: &[SocketAddr],
         via: Option<Id>,
-        wireguard: &tunnelrow_core::profile::WireGuard,
-        offer: &Offer,
+        adapter: Box<dyn Adapter>,
     ) -> Result<(), String> {
         let interface = match (&via, &self.link.interface) {
             (None, None) => return Err("this machine has no network".to_owned()),
             (_, interface) => interface.clone().unwrap_or_default(),
         };
-        let Some(Secrets::WireGuard {
-            private_key,
-            shared_keys,
-        }) = self.store.secrets(name)
-        else {
-            return Err("its keys are gone. Import it again".to_owned());
-        };
-        let index = wireguard_index(&mut self.index);
-        let adapter = WireGuard::new(wireguard, private_key, shared_keys, servers, index);
+        let offer = self.store.offer(name).cloned().unwrap_or_default();
         let id = self
             .engine
-            .add(Box::new(adapter), offer.clone(), via, self.link.mtu)
+            .add(adapter, offer, via, self.link.mtu)
             .map_err(|error| error.to_string())?;
         let Some(node) = self.nodes.get_mut(name) else {
             return Ok(());
@@ -204,8 +223,10 @@ impl Service {
     /// Asks for the address of a server by name: in the network of this machine, or inside the VPN before it.
     pub(super) fn look_up(&mut self, name: &Name) {
         let now = Instant::now();
-        let Some(Kind::WireGuard(wireguard)) =
-            self.store.profile(name).map(|profile| profile.kind.clone())
+        let Some(endpoints) = self
+            .store
+            .profile(name)
+            .map(|profile| profile.kind.servers())
         else {
             return;
         };
@@ -224,20 +245,18 @@ impl Service {
             self.engine.forget(ticket);
         }
         let mut output = Vec::new();
-        for (at, peer) in wireguard.peers.iter().enumerate() {
-            let Endpoint::Name(domain, _) = &peer.endpoint else {
+        for (at, (endpoint, _)) in endpoints.iter().enumerate() {
+            let Endpoint::Name(domain, _) = endpoint else {
                 continue;
             };
             let Some(via) = &via else {
-                let servers = self.link.resolvers.clone();
-                let interface = self.link.interface.clone().unwrap_or_default();
+                let way = self.way();
                 threads::look_up(
                     Lookup {
                         vpn: name.clone(),
                         peer: at,
                         domain: domain.clone(),
-                        servers,
-                        interface,
+                        way,
                     },
                     &self.events,
                 );
@@ -246,7 +265,7 @@ impl Service {
             let Some(outer) = self.nodes.get(via).and_then(|node| node.id) else {
                 continue;
             };
-            let Some(offer) = self.store.profile(via).map(|profile| &profile.offer) else {
+            let Some(offer) = self.store.offer(via) else {
                 continue;
             };
             let Some(server) = offer.dns.first().copied() else {
@@ -296,10 +315,10 @@ impl Service {
         else {
             return;
         };
-        let endpoint = self.store.profile(&name).and_then(|profile| {
-            let Kind::WireGuard(wireguard) = &profile.kind;
-            Some(wireguard.peers.get(at)?.endpoint.clone())
-        });
+        let endpoint = self
+            .store
+            .profile(&name)
+            .and_then(|profile| Some(profile.kind.servers().into_iter().nth(at)?.0));
         let Some(Endpoint::Name(domain, _)) = endpoint else {
             return;
         };
@@ -318,9 +337,8 @@ impl Service {
 
     pub(super) fn found(&mut self, name: &Name, at: usize, found: Result<Vec<IpAddr>, String>) {
         let port = self.store.profile(name).and_then(|profile| {
-            let Kind::WireGuard(wireguard) = &profile.kind;
-            match &wireguard.peers.get(at)?.endpoint {
-                Endpoint::Name(domain, port) => Some((domain.clone(), *port)),
+            match profile.kind.servers().into_iter().nth(at)?.0 {
+                Endpoint::Name(domain, port) => Some((domain, port)),
                 Endpoint::Address(_) => None,
             }
         });
@@ -337,7 +355,7 @@ impl Service {
                 None
             }
         };
-        let Some(address) = address else {
+        let Some(address) = address.filter(|_| node.running.is_none()) else {
             return;
         };
         let server = SocketAddr::new(address, port);

@@ -1,10 +1,12 @@
 //! Takes the packets that a machine sends to the internet, and gives the ones that come back.
 
 use crate::web::Web;
+use boringtun::noise::rate_limiter::RateLimiter;
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use tunnelrow_core::packet::{self, End, Kind, UDP};
 
 pub const WHO: u16 = 7;
@@ -70,13 +72,16 @@ impl World {
 
     pub fn server(&mut self, setup: &Setup<'_>) {
         let client = PublicKey::from(&StaticSecret::from([setup.client_seed; 32]));
+        // A test makes more connections than a server of the internet would allow.
+        let secret = StaticSecret::from([setup.seed; 32]);
+        let limiter = RateLimiter::new(&PublicKey::from(&secret), u64::MAX);
         let tunnel = Tunn::new(
-            StaticSecret::from([setup.seed; 32]),
+            secret,
             client,
             None,
             None,
             u32::from(setup.seed),
-            None,
+            Some(Arc::new(limiter)),
         );
         self.servers.push(Server {
             tunnel,

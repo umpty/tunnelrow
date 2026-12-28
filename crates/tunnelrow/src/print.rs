@@ -19,6 +19,14 @@ pub(crate) fn complain(text: &str) {
     let _ = writeln!(io::stderr().lock(), "tunnelrow: {text}");
 }
 
+/// Writes a question. It goes to standard error, so that the output stays what a program can read.
+pub(crate) fn ask(text: &str) -> anyhow::Result<()> {
+    let mut out = io::stderr().lock();
+    out.write_all(text.as_bytes())?;
+    out.flush()?;
+    Ok(())
+}
+
 fn write(text: &str) -> anyhow::Result<()> {
     match io::stdout().lock().write_all(text.as_bytes()) {
         Err(error) if error.kind() != ErrorKind::BrokenPipe => Err(error.into()),
@@ -38,6 +46,8 @@ fn condition(condition: Condition) -> &'static str {
         Condition::Connecting => "connecting",
         Condition::On => "on",
         Condition::Lost => "no answer",
+        Condition::Asks => "asks you",
+        Condition::Ended => "ended",
     }
 }
 
@@ -105,6 +115,13 @@ fn row(text: &mut String, line: &Line, width: usize) {
             amount(line.sent)
         );
     }
+    if let Some(asked) = &line.asked {
+        let _ = write!(
+            text,
+            "\n{:width$}  answer with: tunnelrow answer {}",
+            "", asked.name
+        );
+    }
     if let Some(problem) = &line.problem {
         let _ = write!(text, "\n{:width$}  {}", "", shown(problem));
     }
@@ -167,6 +184,15 @@ impl Printer {
             complain(
                 "questions for the DNS go directly: the VPN for everything names no DNS server",
             );
+        }
+        if status.disturbed {
+            complain("another program took the guard away in the meantime. It was put back");
+        }
+        for line in status.lines.iter().filter(|line| line.unasked) {
+            complain(&format!(
+                "{}: its DNS servers are not asked, because it does not carry everything and names no domain",
+                line.name
+            ));
         }
         if status.network.is_none() {
             complain("this machine has no network");

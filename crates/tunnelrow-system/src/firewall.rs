@@ -5,6 +5,7 @@
 use crate::arrange::{Arrangement, Questions};
 use crate::link::Link;
 use std::fmt::Write;
+use tunnelrow_core::kind::Protocol;
 use tunnelrow_core::plan::{Entry, Way};
 
 /// The mark on our own packets on Linux.
@@ -46,13 +47,26 @@ pub fn pf(arrangement: &Arrangement, interface: &str, link: &Link) -> String {
         add(format_args!("pass quick on {other} all no state"));
     }
     for server in &arrangement.servers {
-        let (family, address, port) = (
-            if server.is_ipv6() { "inet6" } else { "inet" },
-            server.ip(),
-            server.port(),
-        );
+        let (address, port) = (server.address.ip(), server.address.port());
+        let family = if address.is_ipv6() { "inet6" } else { "inet" };
+        // A program that speaks a protocol for us runs as this user, and nobody else may use the hole.
+        let user = if arrangement.adopted.contains(server) {
+            "nobody"
+        } else {
+            "root"
+        };
+        let protocol = match server.protocol {
+            Protocol::Udp => "udp",
+            Protocol::Tcp => "tcp",
+            Protocol::Esp => {
+                add(format_args!(
+                    "pass out quick {family} proto esp from any to {address} no state"
+                ));
+                continue;
+            }
+        };
         add(format_args!(
-            "pass out quick {family} proto udp from any to {address} port {port} user root no state"
+            "pass out quick {family} proto {protocol} from any to {address} port {port} user {user} no state"
         ));
     }
     add(format_args!(
@@ -104,14 +118,19 @@ pub fn nft(arrangement: &Arrangement, interface: &str) -> String {
         "meta oifkind {{ \"tun\", \"wireguard\" }} accept"
     ));
     for server in &arrangement.servers {
-        let (family, address, port) = (
-            if server.is_ipv6() { "ip6" } else { "ip" },
-            server.ip(),
-            server.port(),
-        );
-        add(format_args!(
-            "meta mark {MARK} {family} daddr {address} udp dport {port} accept"
-        ));
+        let (address, port) = (server.address.ip(), server.address.port());
+        let family = if address.is_ipv6() { "ip6" } else { "ip" };
+        match server.protocol {
+            Protocol::Udp => add(format_args!(
+                "meta mark {MARK} {family} daddr {address} udp dport {port} accept"
+            )),
+            Protocol::Tcp => add(format_args!(
+                "meta mark {MARK} {family} daddr {address} tcp dport {port} accept"
+            )),
+            Protocol::Esp => add(format_args!(
+                "{family} daddr {address} meta l4proto esp accept"
+            )),
+        }
     }
     add(format_args!("udp sport 68 udp dport 67 accept"));
     add(format_args!("udp sport 546 udp dport 547 accept"));
@@ -151,9 +170,15 @@ pub fn nft(arrangement: &Arrangement, interface: &str) -> String {
 mod tests {
     use super::*;
     use crate::arrange::Dns;
+    use tunnelrow_core::kind::Server;
     use tunnelrow_core::plan::{Active, plan};
     use tunnelrow_core::profile::Offer;
     use tunnelrow_core::settings::{Guard, Settings};
+
+    fn server(address: &str, protocol: Protocol) -> Server {
+        let address = address.parse().unwrap();
+        Server { address, protocol }
+    }
 
     fn arrangement(guard: Guard) -> Arrangement {
         let offer = Offer {
@@ -174,7 +199,8 @@ mod tests {
                 }],
                 &["192.168.1.0/24".parse().unwrap()],
             ),
-            servers: vec!["203.0.113.1:51820".parse().unwrap()],
+            servers: vec![server("203.0.113.1:51820", Protocol::Udp)],
+            adopted: Vec::new(),
             mtu: 1420,
             dns: None,
         }
@@ -204,10 +230,54 @@ mod tests {
     }
 
     #[test]
+    fn each_server_is_open_for_its_own_protocol() {
+        let handed = server("203.0.113.2:443", Protocol::Tcp);
+        let servers = vec![
+            server("203.0.113.1:443", Protocol::Tcp),
+            handed,
+            server("203.0.113.3:0", Protocol::Esp),
+        ];
+        let arrangement = Arrangement {
+            servers,
+            adopted: vec![handed],
+            ..arrangement(Guard::WhileOn)
+        };
+        let text = pf(&arrangement, "utun9", &Link::default());
+        for line in [
+            "proto tcp from any to 203.0.113.1 port 443 user root no state",
+            "proto tcp from any to 203.0.113.2 port 443 user nobody no state",
+            "proto esp from any to 203.0.113.3 no state",
+        ] {
+            assert!(
+                text.contains(&format!("pass out quick inet {line}\n")),
+                "{line}"
+            );
+        }
+        let text = nft(&arrangement, "tunnelrow0");
+        for line in [
+            "meta mark 29810 ip daddr 203.0.113.2 tcp dport 443 accept",
+            "ip daddr 203.0.113.3 meta l4proto esp accept",
+        ] {
+            assert!(text.contains(line), "{line}");
+        }
+    }
+
+    #[test]
     fn a_vpn_that_may_be_passed_by_has_no_firewall() {
         assert!(needed(&arrangement(Guard::WhileOn)));
         assert!(!needed(&arrangement(Guard::Never)));
         assert!(!needed(&Arrangement::default()));
+    }
+
+    #[test]
+    fn what_is_sent_on_is_held_like_what_is_made_here() {
+        let text = nft(&arrangement(Guard::WhileOn), "tunnelrow0");
+        for hook in ["output", "forward"] {
+            let chain = format!(
+                "chain {hook} {{ type filter hook {hook} priority 0; policy accept; jump guard; }}"
+            );
+            assert!(text.contains(&chain));
+        }
     }
 
     #[test]

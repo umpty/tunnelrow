@@ -15,12 +15,15 @@ use std::time::{Duration, Instant};
 use tunnelrow_core::control::{LONGEST_LINE, Reply, Request};
 use tunnelrow_core::dns;
 use tunnelrow_core::engine::Id;
+use tunnelrow_core::kind::{News, Server};
 use tunnelrow_core::text::{Domain, Name};
-use tunnelrow_system::command::find;
+use tunnelrow_system::command::{self, find};
 use tunnelrow_system::device::Reader;
 use tunnelrow_system::socket;
 
 const MOST_GUESTS: usize = 16;
+/// Root can always get in, also when programs of the owner hold every other place.
+const MOST_OF_ROOT: usize = 8;
 const GUEST_LIFE: Duration = Duration::from_secs(60);
 const QUIET: Duration = Duration::from_secs(5);
 const ANSWER: Duration = Duration::from_secs(2);
@@ -42,7 +45,26 @@ pub(crate) enum Event {
         peer: usize,
         found: Result<Vec<IpAddr>, String>,
     },
+    /// Something that the driver of a VPN says. `turn` is that of the start, so that nothing old counts.
+    News {
+        turn: u64,
+        news: News,
+    },
+    /// A driver wants to talk to a server, or only wants to know what the network is.
+    Open {
+        turn: u64,
+        server: Option<Server>,
+        adopted: bool,
+        reply: SyncSender<Way>,
+    },
     Stop,
+}
+
+/// The way out of this machine, around our own interface.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Way {
+    pub(crate) interface: String,
+    pub(crate) resolvers: Vec<IpAddr>,
 }
 
 /// A datagram from a server.
@@ -56,8 +78,7 @@ pub(crate) struct Lookup {
     pub(crate) vpn: Name,
     pub(crate) peer: usize,
     pub(crate) domain: Domain,
-    pub(crate) servers: Vec<IpAddr>,
-    pub(crate) interface: String,
+    pub(crate) way: Way,
 }
 
 /// One line for the log of the system. Never a key, an address or a name of the DNS that somebody visits.
@@ -153,7 +174,7 @@ pub(crate) fn listen_far(
 pub(crate) fn look_up(lookup: Lookup, events: &SyncSender<Event>) {
     let events = events.clone();
     let _ = spawn("lookup", move || {
-        let found = ask_outside(&lookup);
+        let found = ask_outside(&lookup.domain, &lookup.way);
         let _ = events.send(Event::Found {
             vpn: lookup.vpn,
             peer: lookup.peer,
@@ -162,12 +183,12 @@ pub(crate) fn look_up(lookup: Lookup, events: &SyncSender<Event>) {
     });
 }
 
-fn ask_outside(lookup: &Lookup) -> Result<Vec<IpAddr>, String> {
+pub(crate) fn ask_outside(domain: &Domain, way: &Way) -> Result<Vec<IpAddr>, String> {
     let mut problem = "this network names no DNS server".to_owned();
-    for server in &lookup.servers {
+    for server in &way.resolvers {
         let mut found = Vec::new();
         for kind in [dns::A, dns::AAAA] {
-            match ask_one(SocketAddr::new(*server, 53), lookup, kind) {
+            match ask_one(SocketAddr::new(*server, 53), domain, &way.interface, kind) {
                 Ok(addresses) => found.extend(addresses),
                 Err(error) => problem = error,
             }
@@ -179,14 +200,17 @@ fn ask_outside(lookup: &Lookup) -> Result<Vec<IpAddr>, String> {
     Err(problem)
 }
 
-fn ask_one(server: SocketAddr, lookup: &Lookup, kind: u16) -> Result<Vec<IpAddr>, String> {
+fn ask_one(
+    server: SocketAddr,
+    domain: &Domain,
+    interface: &str,
+    kind: u16,
+) -> Result<Vec<IpAddr>, String> {
     let failed = |error: io::Error| format!("no answer from the DNS server: {error}");
-    let socket = socket::outside(server, &lookup.interface).map_err(failed)?;
+    let socket = socket::outside(server, interface).map_err(failed)?;
     socket.connect(server).map_err(failed)?;
     let id = random();
-    socket
-        .send(&dns::ask(id, &lookup.domain, kind))
-        .map_err(failed)?;
+    socket.send(&dns::ask(id, domain, kind)).map_err(failed)?;
     let started = Instant::now();
     let mut buffer = [0; 4096];
     while let Some(left) = ANSWER
@@ -197,7 +221,7 @@ fn ask_one(server: SocketAddr, lookup: &Lookup, kind: u16) -> Result<Vec<IpAddr>
         let length = socket
             .recv(&mut buffer)
             .map_err(|_| "no answer from the DNS server".to_owned())?;
-        if let Some(found) = dns::addresses(&buffer[..length], id, &lookup.domain, kind) {
+        if let Some(found) = dns::addresses(&buffer[..length], id, domain, kind) {
             return found.map_err(|error| error.to_string());
         }
     }
@@ -224,19 +248,30 @@ pub(crate) fn listen_control(
     nix::unistd::chown(&path, Some(nix::unistd::Uid::from_raw(owner)), None)?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     let events = events.clone();
-    let guests = Arc::new(AtomicUsize::new(0));
+    let (guests, of_root) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     spawn("control", move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else {
                 thread::sleep(Duration::from_millis(100));
                 continue;
             };
-            let known = socket::peer(&stream).is_ok_and(|user| user == owner || user == 0);
-            if !known || guests.load(Ordering::Relaxed) >= MOST_GUESTS {
+            let Some(user) = socket::peer(&stream)
+                .ok()
+                .filter(|user| *user == owner || *user == 0)
+            else {
+                continue;
+            };
+            let (guests, most) = if user == 0 {
+                (&of_root, MOST_OF_ROOT)
+            } else {
+                (&guests, MOST_GUESTS)
+            };
+            if guests.load(Ordering::Relaxed) >= most {
+                refuse(&stream, "too many programs ask at the same time");
                 continue;
             }
             guests.fetch_add(1, Ordering::Relaxed);
-            let (count, events) = (Arc::clone(&guests), events.clone());
+            let (count, events) = (Arc::clone(guests), events.clone());
             let started = spawn("guest", move || {
                 serve(&stream, &events);
                 count.fetch_sub(1, Ordering::Relaxed);
@@ -247,6 +282,37 @@ pub(crate) fn listen_control(
         }
     })?;
     Ok(())
+}
+
+fn refuse(mut stream: &UnixStream, reason: &str) {
+    let reason = reason.to_owned();
+    if let Ok(mut text) = serde_json::to_vec(&Reply::Refused { reason }) {
+        text.push(b'\n');
+        // Whoever asked may be gone, and nobody waits for them.
+        let _ = stream
+            .set_nonblocking(true)
+            .and_then(|()| stream.write_all(&text));
+    }
+}
+
+/// Tells systemd that the guard is in place, so that the network can come. Other systems do not ask.
+pub(crate) fn tell_ready() {
+    #[cfg(target_os = "linux")]
+    if let Some(place) = std::env::var_os("NOTIFY_SOCKET") {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::net::{SocketAddr, UnixDatagram};
+        let place = place.as_bytes();
+        let address = match place.strip_prefix(b"@") {
+            Some(name) => SocketAddr::from_abstract_name(name),
+            None => SocketAddr::from_pathname(std::ffi::OsStr::from_bytes(place)),
+        };
+        let told =
+            address.and_then(|address| UnixDatagram::unbound()?.send_to_addr(b"READY=1", &address));
+        if let Err(error) = told {
+            log(&format!("systemd was not told: {error}"));
+        }
+    }
 }
 
 fn serve(stream: &UnixStream, events: &SyncSender<Event>) {
@@ -327,13 +393,14 @@ pub(crate) fn watch_network(events: &SyncSender<Event>) {
     let _ = spawn("monitor", move || {
         loop {
             let child = find(tool).and_then(|path| {
-                Command::new(path)
-                    .args(arguments)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .ok()
+                command::spawn(
+                    Command::new(path)
+                        .args(arguments)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null()),
+                )
+                .ok()
             });
             if let Some(mut child) = child {
                 if let Some(output) = child.stdout.take() {

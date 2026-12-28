@@ -1,17 +1,21 @@
 //! The profiles, the settings and what is switched on, as the service keeps them.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use tunnelrow_core::profile::{MOST_VPNS, Profile, Secrets};
-use tunnelrow_core::settings::{BadSettings, Settings, Target};
+use tunnelrow_core::kind::{Fingerprint, Purpose};
+use tunnelrow_core::profile::{MOST_VPNS, Offer, Profile, SecretText, Secrets};
+use tunnelrow_core::settings::{BadSettings, Settings, Target, What};
 use tunnelrow_core::text::Name;
 use tunnelrow_system::journal::write_whole;
 use zeroize::Zeroizing;
 
 const VERSION: u32 = 1;
+const MOST_TRUSTED: usize = 4;
+/// In all rules and all VPNs that are on.
+const MOST_IN_ALL: usize = 50_000;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Kept {
@@ -19,6 +23,12 @@ struct Kept {
     profiles: Vec<Profile>,
     settings: Settings,
     on: Vec<Name>,
+    /// What a VPN handed out the last time, for kinds that only tell it once connected. The guard needs it before.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    offers: BTreeMap<Name, Offer>,
+    /// VPNs that ended, and why. Only the user starts them again.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    ended: BTreeMap<Name, String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -29,6 +39,14 @@ pub(crate) enum StoreError {
     Newer(String),
     #[error("{0} is damaged: {1}")]
     Damaged(String, serde_json::Error),
+    #[error("{0} is damaged: it names a VPN that is not in it")]
+    Broken(String),
+    #[error(
+        "{0}. Everything stays stopped until that is repaired, or until: tunnelrow off --all, which begins empty and keeps the old files"
+    )]
+    Closed(String),
+    #[error("more than {MOST_IN_ALL} networks at once")]
+    ManyNetworks,
     #[error("there is already something called {0}")]
     Taken(Name),
     #[error("there is no VPN or chain called {0}")]
@@ -51,6 +69,8 @@ pub(crate) struct Store {
     keys: BTreeMap<Name, Secrets>,
     /// Counts the changes of the settings, so that two windows do not overwrite each other.
     pub(crate) changes: u64,
+    /// Why the files cannot be read. What was on is not known then.
+    closed: Option<String>,
 }
 
 fn read(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, StoreError> {
@@ -84,15 +104,99 @@ impl Store {
             Some(bytes) => serde_json::from_slice(&bytes)
                 .map_err(|error| StoreError::Damaged(path.display().to_string(), error))?,
         };
+        // A name that leads nowhere would be passed over, and what belongs to it would go in the open.
+        let names: Vec<&Name> = kept.profiles.iter().map(|profile| &profile.name).collect();
+        let whole = kept.settings.check(&names).is_ok()
+            && kept
+                .on
+                .iter()
+                .all(|name| Self::behind(&kept, name).is_some());
+        if !whole {
+            let path = directory.join("state.json").display().to_string();
+            return Err(StoreError::Broken(path));
+        }
         Ok(Self {
             directory,
             kept,
             keys,
             changes: 0,
+            closed: None,
         })
     }
 
+    /// For when the files cannot be read. It knows nothing, says so, and changes nothing.
+    pub(crate) fn closed(directory: PathBuf, why: String) -> Self {
+        Self {
+            directory,
+            kept: Kept {
+                version: VERSION,
+                ..Kept::default()
+            },
+            keys: BTreeMap::new(),
+            changes: 0,
+            closed: Some(why),
+        }
+    }
+
+    pub(crate) fn why_closed(&self) -> Option<&String> {
+        self.closed.as_ref()
+    }
+
+    /// Puts files that cannot be read aside and begins empty.
+    pub(crate) fn begin_anew(&mut self) -> Result<(), StoreError> {
+        for name in ["state.json", "keys.json"] {
+            let path = self.directory.join(name);
+            let aside = (1..1000)
+                .map(|number| self.directory.join(format!("{name}.old-{number}")))
+                .find(|path| !path.exists());
+            let full = || io::Error::from(ErrorKind::AlreadyExists);
+            match aside
+                .ok_or_else(full)
+                .and_then(|aside| fs::rename(&path, aside))
+            {
+                Err(error) if error.kind() != ErrorKind::NotFound => {
+                    return Err(StoreError::File(path.display().to_string(), error));
+                }
+                _ => {}
+            }
+        }
+        *self = Self::open(self.directory.clone())?;
+        Ok(())
+    }
+
+    /// Refuses what would take too long to put in place.
+    fn fits(kept: &Kept) -> Result<(), StoreError> {
+        let on: BTreeSet<Name> = kept
+            .on
+            .iter()
+            .filter_map(|name| Self::behind(kept, name))
+            .flatten()
+            .collect();
+        let own = on.iter().filter_map(|name| {
+            let offer = kept.offers.get(name);
+            let profile = || kept.profiles.iter().find(|profile| profile.name == *name);
+            offer.or_else(|| Some(&profile()?.offer))
+        });
+        let rules = kept.settings.rules.iter().map(|rule| {
+            let What::Networks(networks) = &rule.what;
+            networks.len()
+        });
+        let count = own
+            .map(|offer| offer.networks.len() + offer.excluded.len())
+            .chain(rules)
+            .sum::<usize>();
+        if count > MOST_IN_ALL {
+            Err(StoreError::ManyNetworks)
+        } else {
+            Ok(())
+        }
+    }
+
     fn save(&mut self, kept: Kept) -> Result<(), StoreError> {
+        if let Some(why) = &self.closed {
+            return Err(StoreError::Closed(why.clone()));
+        }
+        Self::fits(&kept)?;
         let path = self.directory.join("state.json");
         let failed = |error| StoreError::File(path.display().to_string(), error);
         let text = serde_json::to_vec_pretty(&kept).map_err(|error| failed(error.into()))?;
@@ -102,7 +206,85 @@ impl Store {
         Ok(())
     }
 
+    /// Writes something that no window changes, so the version of the settings stays.
+    fn note(&mut self, act: impl FnOnce(&mut Kept)) -> Result<(), StoreError> {
+        let mut kept = self.kept.clone();
+        act(&mut kept);
+        let changes = self.changes;
+        let result = self.save(kept);
+        self.changes = changes;
+        result
+    }
+
+    /// What a VPN hands out, or did the last time.
+    pub(crate) fn offer(&self, name: &Name) -> Option<&Offer> {
+        let profile = self.profile(name)?;
+        Some(self.kept.offers.get(name).unwrap_or(&profile.offer))
+    }
+
+    pub(crate) fn offered(&mut self, name: &Name, offer: Offer) -> Result<(), StoreError> {
+        if self.offer(name) == Some(&offer) {
+            return Ok(());
+        }
+        self.note(|kept| drop(kept.offers.insert(name.clone(), offer)))
+    }
+
+    pub(crate) fn ended(&self, name: &Name) -> Option<&String> {
+        self.kept.ended.get(name)
+    }
+
+    /// `None` when it may start again.
+    pub(crate) fn end(&mut self, name: &Name, reason: Option<String>) -> Result<(), StoreError> {
+        if self.ended(name) == reason.as_ref() {
+            return Ok(());
+        }
+        self.note(|kept| match reason {
+            Some(reason) => drop(kept.ended.insert(name.clone(), reason)),
+            None => drop(kept.ended.remove(name)),
+        })
+    }
+
+    /// The user trusts the certificate with this fingerprint.
+    pub(crate) fn trust(&mut self, name: &Name, print: Fingerprint) -> Result<(), StoreError> {
+        self.note(|kept| {
+            let profile = kept.profiles.iter_mut().find(|other| other.name == *name);
+            if let Some(profile) = profile
+                && !profile.trusted.contains(&print)
+            {
+                // Servers change their certificate, so the oldest one goes.
+                if profile.trusted.len() >= MOST_TRUSTED {
+                    profile.trusted.remove(0);
+                }
+                profile.trusted.push(print);
+            }
+        })
+    }
+
+    /// Keeps a text of the user, or forgets it.
+    pub(crate) fn keep(
+        &mut self,
+        name: &Name,
+        purpose: Purpose,
+        text: Option<SecretText>,
+    ) -> Result<(), StoreError> {
+        let mut keys = self.keys.clone();
+        let Some(Secrets::Texts(texts)) = keys.get_mut(name) else {
+            return Ok(());
+        };
+        if texts.get(&purpose) == text.as_ref() {
+            return Ok(());
+        }
+        match text {
+            Some(text) => drop(texts.insert(purpose, text)),
+            None => drop(texts.remove(&purpose)),
+        }
+        self.save_keys(keys)
+    }
+
     fn save_keys(&mut self, keys: BTreeMap<Name, Secrets>) -> Result<(), StoreError> {
+        if let Some(why) = &self.closed {
+            return Err(StoreError::Closed(why.clone()));
+        }
         let path = self.directory.join("keys.json");
         let failed = |error| StoreError::File(path.display().to_string(), error);
         let text = Zeroizing::new(serde_json::to_vec(&keys).map_err(|error| failed(error.into()))?);
@@ -136,11 +318,14 @@ impl Store {
 
     /// The VPNs behind a name, from here outwards.
     pub(crate) fn hops(&self, name: &Name) -> Option<Vec<Name>> {
-        if self.profile(name).is_some() {
+        Self::behind(&self.kept, name)
+    }
+
+    fn behind(kept: &Kept, name: &Name) -> Option<Vec<Name>> {
+        if kept.profiles.iter().any(|profile| profile.name == *name) {
             return Some(vec![name.clone()]);
         }
-        self.kept
-            .settings
+        kept.settings
             .chains
             .iter()
             .find(|chain| chain.name == *name)
@@ -186,6 +371,8 @@ impl Store {
         keys.insert(profile.name.clone(), secrets);
         // The keys first: keys without a profile are harmless, a profile without keys is not.
         self.save_keys(keys)?;
+        kept.offers.remove(&profile.name);
+        kept.ended.remove(&profile.name);
         match same {
             Some(at) => kept.profiles[at] = profile,
             None => kept.profiles.push(profile),
@@ -229,6 +416,8 @@ impl Store {
         let mut kept = self.kept.clone();
         kept.profiles.remove(at);
         kept.settings.guards.remove(name);
+        kept.offers.remove(name);
+        kept.ended.remove(name);
         self.save(kept)?;
         let mut keys = self.keys.clone();
         keys.remove(name);
@@ -386,6 +575,100 @@ mod tests {
     }
 
     #[test]
+    fn what_ended_and_what_was_offered_is_known_after_a_restart() {
+        let (place, mut store) = with(&["a"]);
+        let (name, before) = (named("a"), store.changes);
+        let offer = Offer {
+            addresses: vec!["10.0.0.9".parse().unwrap()],
+            ..Offer::default()
+        };
+        store.offered(&name, offer.clone()).unwrap();
+        store.end(&name, Some("no".to_owned())).unwrap();
+        // A window that shows the settings has nothing new to show.
+        assert_eq!(store.changes, before);
+        let mut again = Store::open(place.path().to_owned()).unwrap();
+        assert_eq!(again.offer(&name), Some(&offer));
+        assert_eq!(again.ended(&name).unwrap(), "no");
+        again.end(&name, None).unwrap();
+        let (profile, secrets) = vpn("a");
+        again.add(profile.clone(), secrets, true).unwrap();
+        assert_eq!(again.offer(&name), Some(&profile.offer));
+        assert!(again.ended(&name).is_none());
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_read_changes_nothing_until_it_begins_anew() {
+        let (place, _) = with(&["a"]);
+        let state = place.path().join("state.json");
+        fs::write(&state, "{\"version\": 1, \"prof").unwrap();
+        let why = Store::open(place.path().to_owned())
+            .err()
+            .unwrap()
+            .to_string();
+        let mut store = Store::closed(place.path().to_owned(), why);
+        assert!(store.why_closed().unwrap().contains("damaged"));
+        let (profile, secrets) = vpn("b");
+        assert!(matches!(
+            store.add(profile, secrets, false),
+            Err(StoreError::Closed(_))
+        ));
+        assert!(matches!(
+            store.switch(Vec::new()),
+            Err(StoreError::Closed(_))
+        ));
+        assert_eq!(
+            fs::read_to_string(&state).unwrap(),
+            "{\"version\": 1, \"prof"
+        );
+        store.begin_anew().unwrap();
+        assert!(store.why_closed().is_none() && store.profiles().is_empty());
+        assert!(
+            place.path().join("state.json.old-1").exists()
+                && place.path().join("keys.json.old-1").exists()
+        );
+        let (profile, secrets) = vpn("b");
+        store.add(profile, secrets, false).unwrap();
+    }
+
+    #[test]
+    fn all_networks_together_have_a_limit() {
+        let (_place, mut store) = with(&["a"]);
+        let rule = |at: u32| tunnelrow_core::settings::Rule {
+            what: What::Networks(
+                (0..4000)
+                    .map(|low| {
+                        format!("{}.{}.{}.0/24", at + 1, low / 250, low % 250)
+                            .parse()
+                            .unwrap()
+                    })
+                    .collect(),
+            ),
+            to: Target::Direct,
+            guard: None,
+        };
+        let many = |count| Settings {
+            rules: (0..count).map(rule).collect(),
+            ..Settings::default()
+        };
+        store.arrange(many(12)).unwrap();
+        assert!(matches!(
+            store.arrange(many(13)),
+            Err(StoreError::ManyNetworks)
+        ));
+    }
+
+    #[test]
+    fn only_the_last_certificates_stay_trusted() {
+        let (_place, mut store) = with(&["a"]);
+        let print = |digit: &str| Fingerprint::try_from(digit.repeat(64)).unwrap();
+        for digit in ["1", "1", "2", "3", "4", "5"] {
+            store.trust(&named("a"), print(digit)).unwrap();
+        }
+        let trusted = &store.profile(&named("a")).unwrap().trusted;
+        assert_eq!(*trusted, ["2", "3", "4", "5"].map(print));
+    }
+
+    #[test]
     fn a_newer_or_damaged_file_is_left_alone() {
         let (place, _) = with(&[]);
         let path = place.path().join("state.json");
@@ -393,6 +676,15 @@ mod tests {
         assert!(matches!(
             Store::open(place.path().to_owned()),
             Err(StoreError::Newer(_))
+        ));
+        fs::write(
+            &path,
+            "{\"version\":1,\"profiles\":[],\"settings\":{},\"on\":[\"gone\"]}",
+        )
+        .unwrap();
+        assert!(matches!(
+            Store::open(place.path().to_owned()),
+            Err(StoreError::Broken(_))
         ));
         fs::write(&path, "{").unwrap();
         assert!(matches!(

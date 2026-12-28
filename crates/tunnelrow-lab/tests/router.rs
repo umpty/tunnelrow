@@ -10,7 +10,7 @@ mod router {
     use tunnelrow_core::import;
     use tunnelrow_core::packet::{self, Kind};
     use tunnelrow_core::plan::{Active, plan};
-    use tunnelrow_core::profile::{Endpoint, Kind as VpnKind, Profile, Secrets};
+    use tunnelrow_core::profile::{Endpoint, Profile, Secrets};
     use tunnelrow_core::settings::{Guard, Otherwise, Rule, Settings, Target, What};
     use tunnelrow_core::text::Name;
     use tunnelrow_core::wireguard::Device;
@@ -98,11 +98,16 @@ mod router {
         }
 
         fn try_add(&mut self, vpn: &Vpn, via: Option<Id>) -> Result<Id, BadTunnel> {
-            let VpnKind::WireGuard(wireguard) = &vpn.profile.kind;
-            let Secrets::WireGuard {
-                private_key,
-                shared_keys,
-            } = &vpn.secrets;
+            let (
+                Some(wireguard),
+                Secrets::WireGuard {
+                    private_key,
+                    shared_keys,
+                },
+            ) = (vpn.profile.kind.wireguard(), &vpn.secrets)
+            else {
+                return Err(BadTunnel::NoCarrier);
+            };
             let servers: Vec<SocketAddr> = wireguard
                 .peers
                 .iter()
@@ -161,6 +166,9 @@ mod router {
                         Output::Answer { ticket, data } => {
                             self.answers.push((ticket, data));
                             continue;
+                        }
+                        Output::Hand { .. } | Output::Tell { .. } => {
+                            panic!("no VPN here has a driver")
                         }
                     };
                     let from = SocketAddr::new(MACHINE.parse().unwrap(), self.ids[&tunnel]);
@@ -377,6 +385,31 @@ mod router {
     }
 
     #[test]
+    fn a_packet_with_the_address_of_somebody_else_goes_nowhere() {
+        let mut lab = Lab::new();
+        let one = vpn("one", 1, FIRST, "");
+        let first = lab.add(&one, None);
+        lab.arrange(&Settings::default(), &[(&one, first)], Vec::new());
+        let mut output = Vec::new();
+        for from in [
+            "192.0.2.2:5000",
+            "10.2.0.2:5000",
+            "198.18.53.2:5000",
+            "[2001:db8::2]:5000",
+        ] {
+            let from: SocketAddr = from.parse().unwrap();
+            let to = if from.is_ipv4() {
+                "198.51.100.1:7"
+            } else {
+                "[2001:db8::9]:7"
+            };
+            let sent = packet::datagram(from, to.parse().unwrap(), b"x").unwrap();
+            lab.engine.near(sent, lab.now, &mut output);
+            assert_eq!(output, [], "{from}");
+        }
+    }
+
+    #[test]
     fn ipv6_goes_through_a_vpn_that_has_it() {
         let mut lab = Lab::new();
         let one = vpn("one", 1, FIRST, "Address=fd01::2/128");
@@ -480,7 +513,7 @@ mod router {
                 1,
                 packet::datagram(
                     far("198.51.100.2:7"),
-                    far("198.18.53.1:5000"),
+                    far("198.18.53.2:5000"),
                     b"our address",
                 ),
                 false,
