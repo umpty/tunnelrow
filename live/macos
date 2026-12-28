@@ -317,7 +317,7 @@ sudo ifconfig feth0 alias 10.9.0.5/24
 sleep 2
 watch_wire
 sudo curl --silent --max-time 1 http://10.9.0.7/ > /dev/null
-is "nothing leaked" 0 "$(leaked '> 17\.')"
+is "nothing for the company leaked" 0 "$(leaked '> ([2-9]|1[1-9.]|2[0-9a-f]+:|10[.]77)')"
 is "it says what happens" 1 "$(tr which 10.9.0.7 | grep -c 'it is blocked')"
 sudo ifconfig feth0 -alias 10.9.0.5
 tr guard work while-on
