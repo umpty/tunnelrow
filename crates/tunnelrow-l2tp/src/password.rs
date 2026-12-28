@@ -77,6 +77,13 @@ fn answer(user: &str, password: &str, theirs: &[u8], ours: &[u8]) -> Answer {
     Answer { value, expected }
 }
 
+/// What the answer to these two challenges is, and what the server says to that. For a server of the tests.
+#[doc(hidden)]
+pub fn for_a_test(user: &str, password: &str, theirs: &[u8], ours: &[u8]) -> (Vec<u8>, String) {
+    let answer = answer(user, password, theirs, ours);
+    (answer.value, answer.expected)
+}
+
 pub(crate) fn microsoft(user: &str, password: &str, challenge: &[u8]) -> Answer {
     answer(user, password, challenge, &random::<16>()[..])
 }

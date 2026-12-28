@@ -96,6 +96,7 @@ impl Service {
         });
         let offer = self.last(name).map(|(_, offer)| offer);
         let networks = offer.map_or(&[][..], |offer| &offer.networks);
+        let is_on = condition == Condition::On;
         Line {
             name: name.clone(),
             group: profile.and_then(|profile| profile.group.clone()),
@@ -151,7 +152,7 @@ impl Service {
                     Some(format!("{router} is the router of this network and stays out of this VPN, because this system checks senders strictly (rp_filter)"))
                 })
                 .or_else(|| {
-                    let offer = offer.filter(|_| on)?;
+                    let offer = offer.filter(|_| is_on)?;
                     let carried = |server: &&IpAddr| offer.networks.iter().any(|network| network.contains(*server));
                     let server = offer.dns.iter().find(|server| !carried(server))?;
                     Some(format!("its DNS server {server} is not in a network that it carries, so names are not found"))

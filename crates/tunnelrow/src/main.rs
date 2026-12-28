@@ -160,6 +160,7 @@ fn add(kind: AddKind) -> anyhow::Result<()> {
         domains,
         local_name,
         old_ciphers,
+        plain_password,
         group,
         replace,
     } = kind;
@@ -174,6 +175,7 @@ fn add(kind: AddKind) -> anyhow::Result<()> {
         user,
         local_name,
         old_ciphers,
+        plain_password,
     });
     let offer = Offer {
         networks,

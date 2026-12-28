@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use tunnelrow_core::kind::{Fingerprint, Purpose};
+use tunnelrow_core::kind::{Fingerprint, Known, Purpose};
 use tunnelrow_core::profile::{MOST_VPNS, Offer, Profile, SecretText, Secrets};
 use tunnelrow_core::settings::{BadSettings, Settings, Target, What};
 use tunnelrow_core::text::Name;
@@ -29,6 +29,9 @@ struct Kept {
     /// VPNs that ended, and why. Only the user starts them again.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     ended: BTreeMap<Name, String>,
+    /// What the servers proved and refused.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    known: BTreeMap<Name, Known>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -250,6 +253,28 @@ impl Store {
         self.note(|kept| drop(kept.offers.insert(name.clone(), offer)))
     }
 
+    pub(crate) fn known(&self, name: &Name) -> Known {
+        self.kept.known.get(name).cloned().unwrap_or_default()
+    }
+
+    /// It counts from now on, also when it cannot be written.
+    pub(crate) fn learn(
+        &mut self,
+        name: &Name,
+        act: impl Fn(&mut Known),
+    ) -> Result<(), StoreError> {
+        let mut known = self.known(name);
+        act(&mut known);
+        if known == self.known(name) {
+            return Ok(());
+        }
+        let result = self.note(|kept| drop(kept.known.insert(name.clone(), known.clone())));
+        if result.is_err() {
+            self.kept.known.insert(name.clone(), known);
+        }
+        result
+    }
+
     pub(crate) fn ended(&self, name: &Name) -> Option<&String> {
         self.kept.ended.get(name)
     }
@@ -394,6 +419,8 @@ impl Store {
         self.save_keys(keys)?;
         kept.offers.remove(&profile.name);
         kept.ended.remove(&profile.name);
+        // The user says again how it is.
+        kept.known.remove(&profile.name);
         match same {
             Some(at) => kept.profiles[at] = profile,
             None => kept.profiles.push(profile),
@@ -439,6 +466,7 @@ impl Store {
         kept.settings.guards.remove(name);
         kept.offers.remove(name);
         kept.ended.remove(name);
+        kept.known.remove(name);
         self.save(kept)?;
         let mut keys = self.keys.clone();
         keys.remove(name);
@@ -615,6 +643,35 @@ mod tests {
         again.add(profile.clone(), secrets, true).unwrap();
         assert_eq!(again.offer(&name), Some(&profile.offer));
         assert!(again.ended(&name).is_none());
+    }
+
+    #[test]
+    fn what_a_server_proved_and_refused_is_known_until_the_user_says_otherwise() {
+        let directory = tempfile::tempdir().unwrap();
+        let open = || Store::open(directory.path().to_owned()).unwrap();
+        let mut store = open();
+        let (profile, secrets) = vpn("a");
+        let name = profile.name.clone();
+        store.add(profile.clone(), secrets.clone(), false).unwrap();
+        assert_eq!(store.known(&name), Known::default());
+        let known = Known {
+            mutual: true,
+            refused: [Purpose::Password].into(),
+        };
+        store.learn(&name, |now| *now = known.clone()).unwrap();
+        // Switching off and on, and what else changes, takes nothing away.
+        store.switch(vec![name.clone()]).unwrap();
+        store.switch(Vec::new()).unwrap();
+        assert_eq!(open().known(&name), known);
+        // It counts too when the disk is full.
+        fs::remove_dir_all(directory.path()).unwrap();
+        fs::write(directory.path(), "").unwrap();
+        assert!(store.learn(&name, |known| known.refused.clear()).is_err());
+        assert!(store.known(&name).mutual && store.known(&name).refused.is_empty());
+        fs::remove_file(directory.path()).unwrap();
+        fs::create_dir(directory.path()).unwrap();
+        store.add(profile, secrets, true).unwrap();
+        assert_eq!(open().known(&name), Known::default());
     }
 
     #[test]

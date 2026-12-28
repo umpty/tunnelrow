@@ -15,7 +15,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, s
 use std::time::{Duration, Instant};
 use tunnelrow_core::adapter::{Adapter, State};
 use tunnelrow_core::apart::{About, Order, Reply, read_value, write_value};
-use tunnelrow_core::kind::{News, Outside, Protocol, Server};
+use tunnelrow_core::kind::{Known, News, Outside, Protocol, Server};
 use tunnelrow_core::l2tp::Device as L2tp;
 use tunnelrow_core::profile::{Kind, Profile, Secrets};
 use tunnelrow_system::cage::{self, Caged, User};
@@ -47,6 +47,7 @@ pub(super) struct Beginning {
     pub(super) local: Option<IpAddr>,
     /// The largest packet of the network that it runs over.
     pub(super) outer: u16,
+    pub(super) known: Known,
 }
 
 /// How often a goodbye goes on.
@@ -437,6 +438,7 @@ fn make(beginning: &Beginning) -> Result<Box<dyn Adapter>, String> {
                 server.ip(),
                 local,
                 beginning.outer,
+                beginning.known.clone(),
             )))
         }
         _ => Err("this version cannot connect to this kind of VPN".to_owned()),
@@ -621,6 +623,7 @@ mod tests {
             servers: Vec::new(),
             local: None,
             outer: 1500,
+            known: Known::default(),
         };
         let (events, asked) = sync_channel(1000);
         let (ours, theirs) = UnixStream::pair().unwrap();
@@ -653,14 +656,22 @@ mod tests {
 
     #[test]
     fn a_flood_of_news_reaches_the_service_slowly() {
+        let began = Instant::now();
         let (_apart, mut theirs, asked) = pair();
         Reply::Ready.write(&mut theirs).unwrap();
         for _ in 0..500 {
             Reply::Tell(News::Connecting).write(&mut theirs).unwrap();
         }
-        std::thread::sleep(Duration::from_millis(700));
-        let count = asked.try_iter().count();
-        assert!((30..=40).contains(&count), "{count}");
+        // As many as may come at once, and a few that had to wait. A slow machine takes longer, and so more may come.
+        let most = usize::try_from(Pace::MOST).unwrap();
+        for _ in 0..most + 2 {
+            asked.recv_timeout(Duration::from_secs(60)).unwrap();
+        }
+        let took = began.elapsed();
+        assert!(took >= Pace::EVERY, "{took:?}");
+        let later = asked.try_iter().count();
+        let may = began.elapsed().as_millis() / Pace::EVERY.as_millis() + 1;
+        assert!(2 + later as u128 <= may, "{later} {may}");
     }
 
     #[test]

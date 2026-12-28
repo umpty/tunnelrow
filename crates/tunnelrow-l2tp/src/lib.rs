@@ -6,7 +6,9 @@ mod password;
 mod ppp;
 mod tunnel;
 
-pub use client::{Client, Config, Given, Output, State};
+pub use client::{Client, Config, Given, Output, Proof, State};
+#[doc(hidden)]
+pub use password::for_a_test;
 pub use tunnelrow_ipsec::suite::Secret;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -29,8 +31,14 @@ pub enum Fault {
     Impostor,
     #[error("the server wants to check the password in a way that is not supported")]
     Method,
-    #[error("the server proved before that it knows the password, and does not do that any more")]
+    #[error(
+        "the server proved before that it knows the password, and does not do that any more. If that is right, add the VPN again with --plain-password"
+    )]
     Unproven,
+    #[error(
+        "the server does not prove that it knows the password, so everybody who has the shared secret can ask for it. To allow that, add the VPN again with --plain-password"
+    )]
+    Plain,
     #[error("the server starts over again and again")]
     Restless,
     #[error("the server gives no address")]

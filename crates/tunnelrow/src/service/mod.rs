@@ -386,6 +386,10 @@ impl Service {
             Request::On { names } => {
                 for name in &names {
                     for hop in self.store.hops(name).unwrap_or_default() {
+                        // Whoever switches it on wants the texts to be used that are kept.
+                        if self.nodes.get(&hop).is_none_or(|node| node.ended) {
+                            self.learn(&hop, |known| known.refused.clear());
+                        }
                         if let Err(reason) = self.revive(&hop) {
                             return Reply::Refused { reason };
                         }

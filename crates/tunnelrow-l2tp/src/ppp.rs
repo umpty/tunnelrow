@@ -1,7 +1,7 @@
 //! PPP, RFC 1661, as the side that proves its password and is given an address.
 
 use crate::password::{self, Answer};
-use crate::{Fault, Secret};
+use crate::{Fault, Proof, Secret};
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 use tunnelrow_ipsec::suite::random;
@@ -37,8 +37,7 @@ pub(crate) const SMALLEST: u16 = 576;
 pub(crate) struct Login {
     pub(crate) user: String,
     pub(crate) password: Secret,
-    /// The server proved before that it knows the password, so it has to do that again.
-    pub(crate) mutual: bool,
+    pub(crate) proof: Proof,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +82,8 @@ pub(crate) struct Given {
 
 pub(crate) enum Event {
     Send(Vec<u8>),
+    /// The server proved that it knows the password.
+    Proved,
     Up(Given),
     /// The server starts over, and what it gave may change.
     Again,
@@ -96,9 +97,13 @@ pub(crate) struct Ppp {
     link: Talk,
     address: Talk,
     method: Method,
+    /// The server wants the password in a way that proves nothing, and that is not allowed.
+    less: bool,
     most: u16,
     magic: [u8; 4],
     proof: Option<Answer>,
+    /// The number of the last question about the password.
+    question: Option<u8>,
     /// The last thing said about the password, until somebody answers.
     said: Option<Vec<u8>>,
     due: Instant,
@@ -239,9 +244,11 @@ impl Ppp {
             link: link(most, magic, now),
             address: addresses(now),
             method: Method::None,
+            less: false,
             most: USUAL,
             magic,
             proof: None,
+            question: None,
             said: None,
             due: now,
             tries: 0,
@@ -385,6 +392,7 @@ impl Ppp {
                         events.push(Event::Again);
                     }
                     self.stage = Stage::Link;
+                    (self.said, self.proof, self.question) = (None, None, None);
                     let wishes = std::mem::take(&mut self.link.options);
                     let used = self.link.id;
                     self.link = Talk::new(LINK, wishes, now);
@@ -402,6 +410,7 @@ impl Ppp {
                 events.push(Event::Send(frame(LINK, &message(ENDED, id, &[]))));
                 let fault = match self.stage {
                     Stage::Proof if self.said.is_some() => Fault::Password,
+                    _ if self.less => self.too_little(),
                     _ => Fault::Ended,
                 };
                 events.push(Event::Down(fault));
@@ -425,6 +434,8 @@ impl Ppp {
         };
         let (mut refused, mut better) = (Vec::new(), Vec::new());
         let (mut method, mut most) = (Method::None, USUAL);
+        let may = |method| method == Method::Microsoft || self.login.proof == Proof::Any;
+        let (mut asked, mut less) = (false, false);
         for (kind, value) in wishes {
             match (kind, value) {
                 (1, [high, low]) => {
@@ -433,17 +444,29 @@ impl Ppp {
                         better.push((1, SMALLEST.to_be_bytes().to_vec()));
                     }
                 }
-                (3, value) => match value {
-                    [0xc2, 0x23, MICROSOFT] => method = Method::Microsoft,
-                    [0xc2, 0x23, MD5] => method = Method::Md5,
-                    // Asking for a better way ends the connection with a server that only knows this one.
-                    [0xc0, 0x23] => method = Method::Plain,
-                    _ => better.push((3, vec![0xc2, 0x23, MICROSOFT])),
-                },
+                (3, value) => {
+                    asked = true;
+                    let wanted = match value {
+                        [0xc2, 0x23, MICROSOFT] => Some(Method::Microsoft),
+                        [0xc2, 0x23, MD5] => Some(Method::Md5),
+                        [0xc0, 0x23] => Some(Method::Plain),
+                        _ => None,
+                    };
+                    match wanted {
+                        // Asking for a better way ends the connection with a server that only knows this one.
+                        Some(wanted) if may(wanted) => method = wanted,
+                        _ => {
+                            less |= wanted.is_some();
+                            better.push((3, vec![0xc2, 0x23, MICROSOFT]));
+                        }
+                    }
+                }
                 (2 | 5, [_, _, _, _]) | (7 | 8, []) => {}
                 _ => refused.push((kind, value.to_vec())),
             }
         }
+        let nobody_asks = !asked && !may(Method::None);
+        self.less = less || nobody_asks;
         let list = |options: &[(u8, Vec<u8>)]| {
             write_options(options.iter().map(|(kind, value)| (*kind, &value[..])))
         };
@@ -453,7 +476,9 @@ impl Ppp {
             self.link.corrections += 1;
             if self.link.corrections >= CORRECTIONS {
                 let method = better.iter().any(|(kind, _)| *kind == 3);
-                events.push(Event::Down(if method {
+                events.push(Event::Down(if self.less {
+                    self.too_little()
+                } else if method {
                     Fault::Method
                 } else {
                     Fault::Ended
@@ -461,9 +486,9 @@ impl Ppp {
                 return;
             }
             message(NAK, id, &list(&better))
-        } else if self.login.mutual && method != Method::Microsoft {
-            // Whoever knows the shared secret could ask for the password in plain text.
-            events.push(Event::Down(Fault::Unproven));
+        } else if nobody_asks {
+            // Not even the password is wanted, so this can be anybody who has the shared secret.
+            events.push(Event::Down(self.too_little()));
             return;
         } else {
             self.link.theirs = true;
@@ -472,6 +497,20 @@ impl Ppp {
             message(ACK, id, body)
         };
         events.push(Event::Send(frame(LINK, &answer)));
+    }
+
+    /// Why a server that proves nothing is refused.
+    fn too_little(&self) -> Fault {
+        if self.login.proof == Proof::Again {
+            Fault::Unproven
+        } else {
+            Fault::Plain
+        }
+    }
+
+    /// The same for when the server hangs up over it in its own way.
+    pub(crate) fn hidden_fault(&self) -> Option<Fault> {
+        self.less.then(|| self.too_little())
     }
 
     fn plain(&mut self, code: u8, id: u8, now: Instant, events: &mut Vec<Event>) {
@@ -514,20 +553,24 @@ impl Ppp {
                 let body = [&[length], &value[..], self.login.user.as_bytes()].concat();
                 let said = frame(CHAP, &message(ACK, id, &body));
                 self.said = Some(said.clone());
+                self.question = Some(id);
                 events.push(Event::Send(said));
             }
+            _ if self.question != Some(id) => {}
             // The codes are those of a request and its answers, moved by one.
             NAK if self.method == Method::Microsoft => {
                 match self.proof.take() {
                     Some(proof) if password::proven(body, &proof.expected) => {
+                        self.login.proof = Proof::Again;
+                        events.push(Event::Proved);
                         self.said_yes(now, events);
                     }
                     // The same answer once more.
-                    None if self.stage != Stage::Proof => {}
+                    None => {}
                     _ => events.push(Event::Down(Fault::Impostor)),
                 }
             }
-            NAK if self.said.is_some() => self.said_yes(now, events),
+            NAK if self.method == Method::Md5 => self.said_yes(now, events),
             REJECT => {
                 let code = String::from_utf8_lossy(body)
                     .split_whitespace()
@@ -617,7 +660,7 @@ mod tests {
             let login = Login {
                 user: "eva".to_owned(),
                 password: Secret::new(b"pw".to_vec()),
-                mutual: false,
+                proof: Proof::Any,
             };
             let (now, mut events) = (Instant::now(), Vec::new());
             let ppp = Ppp::new(login, SMALL, now, &mut events);
@@ -784,24 +827,41 @@ mod tests {
             talk.say(CHAP, NAK, 1, said);
             assert_eq!(talk.fault(), Some(&Fault::Impostor));
         }
+        // An answer to nothing opens nothing.
         let mut talk = Scene::new();
         talk.agree(BOTH);
         talk.say(CHAP, NAK, 1, b"S=");
-        assert_eq!(talk.fault(), Some(&Fault::Impostor));
+        assert_eq!((talk.fault(), talk.ppp.stage), (None, Stage::Proof));
     }
 
     #[test]
     fn a_server_that_proved_itself_cannot_ask_for_less() {
-        for method in [PLAIN, HASHED, &[]] {
-            let mut talk = Scene::new();
-            talk.ppp.login.mutual = true;
-            assert_eq!(talk.say(LINK, REQUEST, 1, method).len(), 0);
-            assert_eq!(talk.fault(), Some(&Fault::Unproven));
-            let id = talk.ppp.link.id;
-            assert_eq!(talk.say(LINK, ACK, id, &[]).len(), 0);
+        for (proof, fault) in [(Proof::Again, Fault::Unproven), (Proof::Once, Fault::Plain)] {
+            for method in [PLAIN, HASHED, &[]] {
+                let mut talk = Scene::new();
+                talk.ppp.login.proof = proof;
+                let back = talk.say(LINK, REQUEST, 1, method);
+                if method.is_empty() {
+                    assert_eq!(back.len(), 0);
+                } else {
+                    // It says what it wants instead, and the server hangs up or goes on asking.
+                    assert_eq!((back[0][2], &back[0][6..]), (NAK, BOTH));
+                    assert_eq!(talk.ppp.hidden_fault().as_ref(), Some(&fault));
+                    talk.say(LINK, END, 2, &[]);
+                }
+                assert_eq!(talk.fault(), Some(&fault));
+                let mut talk = Scene::new();
+                talk.ppp.login.proof = proof;
+                for id in 0..20 {
+                    talk.say(LINK, REQUEST, id, method);
+                }
+                let id = talk.ppp.link.id;
+                assert_eq!(talk.say(LINK, ACK, id, &[]).len(), 0);
+                assert_eq!(talk.fault(), Some(&fault));
+            }
         }
         let mut talk = Scene::new();
-        talk.ppp.login.mutual = true;
+        talk.ppp.login.proof = Proof::Again;
         talk.agree(BOTH);
         let challenge = [&[16], &[7; 16][..]].concat();
         assert_eq!(talk.say(CHAP, REQUEST, 1, &challenge).len(), 1);
@@ -816,6 +876,45 @@ mod tests {
         talk.say(CHAP, REQUEST, 2, &challenge);
         talk.say(CHAP, NAK, 2, b"S=1");
         assert_eq!(talk.fault(), Some(&Fault::Impostor));
+    }
+
+    #[test]
+    fn a_server_that_proved_itself_cannot_ask_for_less_in_the_same_connection() {
+        for method in [PLAIN, HASHED, &[]] {
+            let mut talk = Scene::new();
+            talk.agree(BOTH);
+            talk.say(CHAP, REQUEST, 1, &[&[16], &[7; 16][..]].concat());
+            let expected = talk.ppp.proof.as_ref().unwrap().expected.clone();
+            talk.say(CHAP, NAK, 1, format!("S={expected}").as_bytes());
+            assert!(matches!(talk.heard[..], [Event::Proved]));
+            // Before and after there are addresses.
+            if method == PLAIN {
+                talk.addresses();
+            }
+            talk.say(LINK, REQUEST, 7, method);
+            talk.say(LINK, ACK, talk.ppp.link.id, &[]);
+            talk.wait(5);
+            let password = |data: &Vec<u8>| data.windows(2).any(|two| two == b"pw");
+            assert!(!talk.sent.iter().any(password));
+            talk.say(LINK, END, 8, &[]);
+            assert_eq!(talk.fault(), Some(&Fault::Unproven));
+        }
+    }
+
+    #[test]
+    fn an_answer_about_the_password_has_the_number_of_the_question() {
+        for (method, right) in [(BOTH, false), (HASHED, true)] {
+            let mut talk = Scene::new();
+            talk.agree(method);
+            talk.say(CHAP, REQUEST, 5, &[&[16], &[7; 16][..]].concat());
+            for id in [4, 77] {
+                talk.say(CHAP, NAK, id, b"S=1");
+                talk.say(CHAP, REJECT, id, b"E=691");
+            }
+            assert_eq!((talk.fault(), talk.ppp.stage), (None, Stage::Proof));
+            talk.say(CHAP, NAK, 5, b"S=1");
+            assert_eq!(talk.ppp.stage == Stage::Address, right);
+        }
     }
 
     #[test]

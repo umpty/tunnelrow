@@ -10,7 +10,7 @@ mod l2tp {
     use tunnelrow_core::apart::{About, Apart, Order, Reply};
     use tunnelrow_core::engine::{Engine, Id, NEAR4, Output};
     use tunnelrow_core::import;
-    use tunnelrow_core::kind::{Answer, News, Purpose, Question};
+    use tunnelrow_core::kind::{Answer, Known, News, Purpose, Question};
     use tunnelrow_core::l2tp::{Device, L2tp};
     use tunnelrow_core::packet::{self, Kind};
     use tunnelrow_core::plan::{Active, plan};
@@ -19,7 +19,7 @@ mod l2tp {
     use tunnelrow_core::text::Name;
     use tunnelrow_core::wireguard;
     use tunnelrow_ipsec::wire::{self, Header};
-    use tunnelrow_lab::gateway::{Gateway, Knows, PASSWORD, SECRET, Said, USER, Wrong};
+    use tunnelrow_lab::gateway::{Asks, Gateway, Knows, PASSWORD, SECRET, Said, USER, Wrong};
     use tunnelrow_lab::world::{Setup, WHO, World, keys};
 
     const MACHINE: &str = "192.0.2.2";
@@ -49,6 +49,7 @@ mod l2tp {
             user: USER.to_owned(),
             local_name: None,
             old_ciphers: false,
+            plain_password: false,
         }
     }
 
@@ -131,6 +132,7 @@ mod l2tp {
                 GATEWAY.parse().unwrap(),
                 local.parse().unwrap(),
                 if via.is_some() { 1420 } else { 1500 },
+                Known::default(),
             );
             let id = self
                 .engine
@@ -389,6 +391,40 @@ mod l2tp {
             sent
         }
 
+        /// Why each question was asked.
+        fn reasons(&self) -> Vec<String> {
+            let reason = |news: &News| match news {
+                News::Ask(Question::Text { reason, .. }) => reason.clone(),
+                _ => None,
+            };
+            self.news.iter().filter_map(reason).collect()
+        }
+
+        fn logins(&mut self) -> Vec<Asks> {
+            let mut logins = Vec::new();
+            self.change(|gateway| logins = std::mem::take(&mut gateway.logins));
+            logins
+        }
+
+        /// The same VPN from its start, as after a change of the network or a restart.
+        fn start_again(&mut self, id: Id, settings: L2tp, known: &Known) -> Id {
+            self.engine.remove(id);
+            let (server, local) = (GATEWAY.parse().unwrap(), MACHINE.parse().unwrap());
+            let texts = super::l2tp::known(&SECRET, &PASSWORD);
+            let device = Device::new(
+                settings,
+                everything(),
+                texts,
+                server,
+                local,
+                1500,
+                known.clone(),
+            );
+            let id = self.engine.add(Box::new(device), everything(), None, 1500);
+            self.wait(Duration::from_secs(8));
+            id.unwrap()
+        }
+
         fn asks(&self) -> Option<Purpose> {
             match self.news.last()? {
                 News::Ask(Question::Text { purpose, .. }) => Some(*purpose),
@@ -405,8 +441,7 @@ mod l2tp {
         let Some(offer) = lab.offers().last().cloned() else {
             panic!("{:?}", lab.news)
         };
-        // This server only takes the password in plain text, so it proves nothing.
-        assert!(lab.engine.unproven(id));
+        assert!(!lab.engine.unproven(id));
         assert_eq!(offer.addresses, ["10.2.0.2".parse::<IpAddr>().unwrap()]);
         assert_eq!(offer.dns, ["10.2.0.1".parse::<IpAddr>().unwrap()]);
         assert!(!lab.engine.weak(id));
@@ -556,7 +591,12 @@ mod l2tp {
         let id = lab.add(known(&SECRET, &PASSWORD), None);
         assert_eq!(lab.asks(), Some(Purpose::Password));
         assert!(!lab.news.contains(&News::Refused(Purpose::Password)));
-        assert!(lab.told("may still hold"));
+        assert!(
+            lab.reasons()
+                .iter()
+                .any(|reason| reason.contains("may still hold"))
+        );
+        assert!(lab.news.contains(&News::Doubted(Purpose::Password)));
         let before = lab.world.wire.clone();
         lab.wait(Duration::from_mins(5));
         lab.engine.renew();
@@ -643,7 +683,15 @@ mod l2tp {
         };
         let texts = known(&SECRET, &PASSWORD);
         let (to, from) = (SERVER6.parse().unwrap(), MACHINE6.parse().unwrap());
-        let device = Device::new(server, everything(), texts, to, from, 1500);
+        let device = Device::new(
+            server,
+            everything(),
+            texts,
+            to,
+            from,
+            1500,
+            Known::default(),
+        );
         let id = lab
             .engine
             .add(Box::new(device), everything(), None, 1500)
@@ -733,7 +781,15 @@ mod l2tp {
         for _ in 0..2 {
             let texts = known(&SECRET, &PASSWORD);
             let (server, local) = (GATEWAY.parse().unwrap(), MACHINE.parse().unwrap());
-            let device = Device::new(settings(), everything(), texts, server, local, 1500);
+            let device = Device::new(
+                settings(),
+                everything(),
+                texts,
+                server,
+                local,
+                1500,
+                Known::default(),
+            );
             let end = Apart::new(device.servers(), lab.now);
             let id = lab
                 .engine
@@ -768,7 +824,15 @@ mod l2tp {
         let mut lab = Lab::new();
         let texts = known(&SECRET, &PASSWORD);
         let (server, local) = (GATEWAY.parse().unwrap(), MACHINE.parse().unwrap());
-        let mut device = Device::new(settings(), everything(), texts, server, local, 1500);
+        let mut device = Device::new(
+            settings(),
+            everything(),
+            texts,
+            server,
+            local,
+            1500,
+            Known::default(),
+        );
         let id = lab.engine.add(
             Box::new(Apart::new(device.servers(), lab.now)),
             everything(),
@@ -947,7 +1011,7 @@ mod l2tp {
         let mut lab = Lab::new();
         let id = lab.add(known(&SECRET, &PASSWORD), None);
         assert_eq!(lab.hears(id, |gateway| gateway.are_you_there(60)), 1);
-        for (protocol, code) in [(0xc021, 9), (0x8057, 1), (0xc223, 1), (0xc023, 3)] {
+        for (protocol, code) in [(0xc021, 9), (0x8057, 1), (0xc023, 3)] {
             for id_of_message in 0..200 {
                 let sent = lab.hears(id, |gateway| {
                     gateway.says(protocol, code, id_of_message, &[16; 17])
@@ -956,7 +1020,7 @@ mod l2tp {
             }
         }
         assert_eq!(lab.state(id), State::Up);
-        // Without a connection nothing waits for one.
+        // Nothing waits for a connection that is not there.
         lab.world.power(GATEWAY, false);
         lab.wait(Duration::from_mins(2));
         lab.everything_through(id);
@@ -965,6 +1029,21 @@ mod l2tp {
             assert_eq!(lab.ask(&[b'x'; 1000]), None);
         }
         assert_eq!(lab.world.wire.values().sum::<u64>(), before);
+
+        // A question about the password gets one answer as well.
+        let mut lab = Lab::new();
+        let id = lab.add(known(&SECRET, &PASSWORD), None);
+        for number in 0..200 {
+            let mut output = Vec::new();
+            for back in lab
+                .world
+                .with_gateway(|gateway| gateway.says(0xc223, 1, number, &[16; 17]))
+            {
+                let (from, data) = opened(&back);
+                lab.engine.far(id, from, &data, lab.now, &mut output);
+            }
+            assert_eq!(output.len(), 1);
+        }
     }
 
     #[test]
@@ -1025,7 +1104,15 @@ mod l2tp {
         let mut lab = Lab::new();
         let (server, local) = (GATEWAY.parse().unwrap(), MACHINE.parse().unwrap());
         let nothing = BTreeMap::new();
-        let mut device = Device::new(settings(), everything(), nothing, server, local, 1500);
+        let mut device = Device::new(
+            settings(),
+            everything(),
+            nothing,
+            server,
+            local,
+            1500,
+            Known::default(),
+        );
         let mut actions = Vec::new();
         device.tick(lab.now, &mut actions);
         for said in [&SECRET, &PASSWORD] {
@@ -1122,7 +1209,15 @@ mod l2tp {
         lab.change(|gateway| gateway.knows(Knows::Both));
         let (server, local) = (GATEWAY.parse().unwrap(), MACHINE.parse().unwrap());
         let texts = known(&SECRET, &PASSWORD);
-        let mut device = Device::new(old(), everything(), texts, server, local, 1500);
+        let mut device = Device::new(
+            old(),
+            everything(),
+            texts,
+            server,
+            local,
+            1500,
+            Known::default(),
+        );
         let mut actions = Vec::new();
         let mut changed = 0;
         for _ in 0..600 {
@@ -1214,6 +1309,10 @@ mod l2tp {
             Wrong::Mode,
             Wrong::Number,
             Wrong::From,
+            Wrong::To,
+            Wrong::OldIke,
+            Wrong::OldEsp,
+            Wrong::Answer,
         ] {
             with_wrong(Some(wrong));
         }
@@ -1440,6 +1539,203 @@ mod l2tp {
         lab.wait(Duration::from_mins(1));
         assert_ne!(lab.state(id), State::Up);
         lab.change(|gateway| assert_eq!(gateway.offers_of_old, 0));
+        // Another reason says nothing about ciphers.
+        let mut lab = Lab::new();
+        lab.change(|gateway| {
+            gateway.knows_for_esp(Knows::Old);
+            gateway.wrong = Some(Wrong::Reason);
+        });
+        let id = lab.add_with(old(), known(&SECRET, &PASSWORD), None);
+        lab.wait(Duration::from_mins(1));
+        assert_ne!(lab.state(id), State::Up);
+        lab.change(|gateway| assert_eq!(gateway.offers_of_old, 0));
+        // Keys that the server asks for itself are no way around it.
+        let mut lab = Lab::new();
+        let id = lab.add(known(&SECRET, &PASSWORD), None);
+        lab.change(Gateway::takes_old_esp);
+        assert_eq!(lab.hears(id, Gateway::new_keys), 0);
+    }
+
+    #[test]
+    fn what_a_server_proved_counts_at_every_start() {
+        for asks in [Asks::Plain, Asks::Nothing] {
+            // In the same connection.
+            let mut lab = Lab::new();
+            let id = lab.add(known(&SECRET, &PASSWORD), None);
+            assert!(lab.news.contains(&News::Mutual));
+            assert_eq!(lab.logins(), [Asks::Microsoft]);
+            lab.hears(id, |gateway| gateway.starts_over(asks));
+            lab.wait(Duration::from_mins(2));
+            assert_eq!(lab.state(id), State::Lost);
+            assert!(lab.told("does not do that any more"));
+            assert_eq!(lab.logins(), []);
+            // At a new start, also when a plain password would be allowed.
+            let proved = Known {
+                mutual: true,
+                ..Known::default()
+            };
+            let plain = L2tp {
+                plain_password: true,
+                ..settings()
+            };
+            let id = lab.start_again(id, plain, &proved);
+            assert_eq!(lab.state(id), State::Lost);
+            assert_eq!(lab.logins(), []);
+            // One that takes both is asked for the better way.
+            lab.change(|gateway| {
+                gateway.asks = Asks::Both;
+                gateway.lets_go();
+            });
+            lab.wait(Duration::from_mins(1));
+            assert_eq!(lab.state(id), State::Up);
+            assert_eq!(lab.logins(), [Asks::Microsoft]);
+        }
+    }
+
+    #[test]
+    fn a_server_that_proves_nothing_needs_permission() {
+        for asks in [Asks::Plain, Asks::Nothing] {
+            let mut lab = Lab::new();
+            lab.change(|gateway| gateway.asks = asks);
+            let id = lab.add(known(&SECRET, &PASSWORD), None);
+            lab.wait(Duration::from_mins(2));
+            assert_eq!(lab.state(id), State::Lost);
+            assert!(lab.told("--plain-password"));
+            assert_eq!(lab.logins(), []);
+            let plain = L2tp {
+                plain_password: true,
+                ..settings()
+            };
+            lab.change(Gateway::lets_go);
+            let id = lab.start_again(id, plain, &Known::default());
+            assert_eq!(lab.state(id), State::Up);
+            assert!(lab.engine.unproven(id));
+            assert!(!lab.news.contains(&News::Mutual));
+        }
+    }
+
+    #[test]
+    fn a_refused_password_waits_for_the_user_at_every_start() {
+        let mut lab = Lab::new();
+        lab.change(|gateway| gateway.password = Some("another".to_owned()));
+        let id = lab.add(known(&SECRET, &PASSWORD), None);
+        assert_eq!(lab.logins(), [Asks::Microsoft]);
+        assert!(lab.news.contains(&News::Doubted(Purpose::Password)));
+        let refused = Known {
+            refused: [Purpose::Password].into(),
+            ..Known::default()
+        };
+        let mut id = id;
+        for _ in 0..3 {
+            let before = lab.reasons().len();
+            id = lab.start_again(id, settings(), &refused);
+            assert_eq!(lab.asks(), Some(Purpose::Password));
+            assert_eq!(lab.reasons().len(), before + 1);
+            assert_eq!(lab.logins(), []);
+        }
+        lab.change(Gateway::lets_go);
+        lab.answer(id, answer("another"));
+        assert_eq!(lab.state(id), State::Up);
+    }
+
+    #[test]
+    fn a_question_that_comes_again_says_why() {
+        let mut lab = Lab::new();
+        let id = lab.add(BTreeMap::new(), None);
+        assert_eq!(lab.reasons(), [] as [String; 0]);
+        lab.answer(id, answer("wrong"));
+        lab.answer(id, answer(&PASSWORD));
+        lab.wait(Duration::from_secs(20));
+        assert_eq!(lab.asks(), Some(Purpose::SharedSecret));
+        assert!(lab.reasons()[0].contains("shared secret"));
+        lab.answer(id, answer(&SECRET));
+        assert_eq!(lab.state(id), State::Up);
+        let mut lab = Lab::new();
+        let id = lab.add(BTreeMap::new(), None);
+        lab.answer(id, answer(&SECRET));
+        lab.answer(id, answer("wrong"));
+        assert!(lab.reasons()[0].contains("the password"));
+    }
+
+    #[test]
+    fn keys_end_when_their_time_is_over() {
+        let mut lab = Lab::new();
+        lab.change(|gateway| gateway.life = Some(100));
+        let id = lab.add(known(&SECRET, &PASSWORD), None);
+        lab.everything_through(id);
+        // The server still carries packets, and makes no new keys.
+        lab.change(|gateway| gateway.deaf = Some(()));
+        let mut last = 0;
+        for second in 0..150 {
+            if lab.ask(b"who").is_some() {
+                last = second;
+            }
+            lab.wait(Duration::from_secs(1));
+        }
+        assert!((90..=100).contains(&last), "{last}");
+    }
+
+    #[test]
+    fn an_agreement_ends_when_its_time_is_over() {
+        let mut lab = Lab::new();
+        lab.change(|gateway| gateway.ike_life = Some(100));
+        let id = lab.add(known(&SECRET, &PASSWORD), None);
+        lab.change(|gateway| gateway.refuses = Some(29));
+        lab.wait(Duration::from_secs(90));
+        assert_eq!(lab.hears(id, Gateway::new_keys), 1);
+        lab.wait(Duration::from_secs(20));
+        assert_eq!(lab.hears(id, Gateway::new_keys), 0);
+        assert_eq!(lab.hears(id, |gateway| gateway.are_you_there(1)), 0);
+        // What it was made for goes on.
+        lab.everything_through(id);
+        assert_eq!(lab.ask(b"who").unwrap(), GATEWAY.as_bytes());
+    }
+
+    #[test]
+    fn the_last_word_about_new_keys_has_to_be_right() {
+        for wrong in [None, Some(Wrong::Check)] {
+            let mut lab = Lab::new();
+            let id = lab.add(known(&SECRET, &PASSWORD), None);
+            lab.wait(Duration::from_secs(10));
+            lab.change(|gateway| gateway.wrong = wrong);
+            assert_eq!(lab.hears(id, Gateway::new_keys), 1);
+            let agreed = lab.engine.health(id, lab.now).unwrap().agreed.unwrap();
+            assert_eq!(
+                agreed < Duration::from_secs(5),
+                wrong.is_none(),
+                "{agreed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_invitation_to_start_again_counts_once_in_a_while() {
+        let mut lab = Lab::new();
+        let id = lab.add(known(&SECRET, &PASSWORD), None);
+        lab.wait(Duration::from_secs(30));
+        let mut started = 0;
+        for number in 0..300_u32 {
+            let header = Header {
+                ours: [[1; 4], number.to_be_bytes()].concat().try_into().unwrap(),
+                theirs: [0; 8],
+                next: 1,
+                version: 0x10,
+                exchange: 2,
+                flags: 0,
+                message: 0,
+            };
+            let data = header.message(&wire::build(&[(1, vec![0; 8])]));
+            started += again(
+                &mut lab,
+                id,
+                format!("{GATEWAY}:500").parse().unwrap(),
+                &data,
+            );
+            lab.wait(Duration::from_millis(200));
+        }
+        // Each is a whole agreement in one minute.
+        assert!((1..=4).contains(&started), "{started}");
+        assert_eq!(lab.state(id), State::Up);
     }
 
     #[test]

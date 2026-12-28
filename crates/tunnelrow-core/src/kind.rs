@@ -64,6 +64,17 @@ impl fmt::Display for Fingerprint {
     }
 }
 
+/// What is known about a server and the texts for it, over every start. Only the user makes that undone.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Known {
+    /// The server proved that it knows the password.
+    #[serde(default)]
+    pub mutual: bool,
+    /// The texts that the server refused the last time. They are not used by themselves.
+    #[serde(default)]
+    pub refused: std::collections::BTreeSet<Purpose>,
+}
+
 /// Which text of the user is asked for. A text that is kept is found again under this name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -88,6 +99,9 @@ pub enum Question {
     Text {
         purpose: Purpose,
         user: Option<String>,
+        /// Why it is asked again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// A code that works once, with what the server says about it.
     Code { text: String },
@@ -107,9 +121,14 @@ impl Question {
     pub fn checked(self) -> Result<Self, &'static str> {
         let short = |text: String| -> String { text.chars().take(LONGEST_TEXT).collect() };
         Ok(match self {
-            Self::Text { purpose, user } => Self::Text {
+            Self::Text {
+                purpose,
+                user,
+                reason,
+            } => Self::Text {
                 purpose,
                 user: user.map(short),
+                reason: reason.map(short),
             },
             Self::Code { text } => Self::Code { text: short(text) },
             Self::Certificate {
@@ -169,6 +188,10 @@ pub enum News {
     Server { name: String },
     /// The server refused this text, so it is not kept any longer. The driver asks for a new one, or ends.
     Refused(Purpose),
+    /// The server refused this text, which worked before. It stays kept, and is only used again when the user wants that.
+    Doubted(Purpose),
+    /// The server proved that it knows the password too. It has to do that every time from now on.
+    Mutual,
     /// It is over, and nothing more comes from this driver. Only the user starts it again.
     Ended { reason: String },
 }

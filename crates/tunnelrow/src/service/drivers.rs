@@ -14,7 +14,7 @@ use std::time::Duration;
 use tunnelrow_core::adapter::{Action, Adapter};
 use tunnelrow_core::apart::{About, Apart, Order, Reply};
 use tunnelrow_core::kind::{
-    Answer, Driver, News, Outside, Protocol, Question, Remote, Server, Start, Teller,
+    Answer, Driver, Known, News, Outside, Protocol, Question, Remote, Server, Start, Teller,
 };
 use tunnelrow_core::plan::private;
 use tunnelrow_core::profile::{Offer, Profile};
@@ -507,6 +507,9 @@ impl Service {
                     self.turn += 1;
                     let number = self.turn;
                     if let Some(node) = self.nodes.get_mut(name) {
+                        if let Question::Text { reason, .. } = &question {
+                            node.problem.clone_from(reason);
+                        }
                         node.asked = Some((number, question));
                     }
                     self.state(name, State::Asks);
@@ -526,8 +529,23 @@ impl Service {
                 if let Err(error) = self.store.keep(name, purpose, None) {
                     self.log(&error.to_string());
                 }
+                self.learn(name, |known| {
+                    known.refused.insert(purpose);
+                });
             }
+            News::Doubted(purpose) => {
+                self.learn(name, |known| {
+                    known.refused.insert(purpose);
+                });
+            }
+            News::Mutual => self.learn(name, |known| known.mutual = true),
             News::Ended { reason } => self.end(name, &reason),
+        }
+    }
+
+    pub(super) fn learn(&mut self, name: &Name, act: impl Fn(&mut Known)) {
+        if let Err(error) = self.store.learn(name, act) {
+            self.log(&error.to_string());
         }
     }
 
@@ -607,6 +625,7 @@ impl Service {
         if let Err(error) = kept.and_then(|()| self.store.offered(name, offer)) {
             self.log(&error.to_string());
         }
+        self.learn(name, |known| known.refused.clear());
         self.state(name, State::Up);
         self.report(Self::arrange);
         self.start_all();

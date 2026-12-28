@@ -29,6 +29,17 @@ const MINUTE: Duration = Duration::from_mins(1);
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
 const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 
+/// Whether the server has to prove that it knows the password. Without that everybody who has the shared secret can ask
+/// for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Proof {
+    /// The user allows a server that never does.
+    Any,
+    Once,
+    /// It did before, so it has to do it every time.
+    Again,
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub server: IpAddr,
@@ -44,6 +55,7 @@ pub struct Config {
     /// It worked before with this secret. Then silence is not the end: a server that starts, or somebody on the way, can
     /// be the reason too.
     pub proven: bool,
+    pub proof: Proof,
     /// The largest packet inside, see [`Client::overhead`].
     pub mtu: u16,
 }
@@ -105,7 +117,6 @@ pub struct Client {
     secrets: u32,
     /// How often it came up since then.
     ups: (Instant, u32),
-    mutual: bool,
 }
 
 /// What a layer has to say to the one above or below it.
@@ -226,7 +237,6 @@ impl Client {
             leaving: None,
             secrets: 0,
             ups: (now, 0),
-            mutual: false,
         }
     }
 
@@ -251,6 +261,11 @@ impl Client {
     /// True when the secret that worked may be another one now. It is still tried.
     pub fn doubts_secret(&self) -> bool {
         self.secrets >= MOST_SECRETS
+    }
+
+    /// True once the server proved that it knows the password.
+    pub fn mutual(&self) -> bool {
+        self.config.proof == Proof::Again
     }
 
     /// When keys were last agreed on.
@@ -352,7 +367,7 @@ impl Client {
                     let login = Login {
                         user: self.config.user.clone(),
                         password: self.config.password.clone(),
-                        mutual: self.mutual,
+                        proof: self.config.proof,
                     };
                     attempt.ppp = Some(Ppp::new(login, self.config.mtu, now, &mut ppp));
                 }
@@ -378,7 +393,6 @@ impl Client {
                         return self.broken(Fault::Restless, now, out);
                     }
                     self.config.proven = true;
-                    self.mutual = given.mutual;
                     self.secrets = 0;
                     self.weak = attempt.ipsec.weak();
                     self.pause = FIRST_PAUSE;
@@ -391,15 +405,18 @@ impl Client {
                     });
                 }
                 Some(Step::Ppp(ppp::Event::Up(_))) => {}
+                Some(Step::Ppp(ppp::Event::Proved)) => self.config.proof = Proof::Again,
                 Some(Step::Ppp(ppp::Event::Again)) => {
                     attempt.since = now;
                     self.state = State::Connecting(None);
                 }
                 Some(Step::Tunnel(tunnel::Event::Down(_)) | Step::Ppp(ppp::Event::Down(_)))
                     if self.leaving.is_some() => {}
-                Some(
-                    Step::Tunnel(tunnel::Event::Down(fault)) | Step::Ppp(ppp::Event::Down(fault)),
-                ) => return self.broken(fault, now, out),
+                Some(Step::Tunnel(tunnel::Event::Down(fault))) => {
+                    let hidden = attempt.ppp.as_ref().and_then(Ppp::hidden_fault);
+                    return self.broken(hidden.unwrap_or(fault), now, out);
+                }
+                Some(Step::Ppp(ppp::Event::Down(fault))) => return self.broken(fault, now, out),
                 None => match attempt.ipsec.state() {
                     // Not every server takes another port, which says nothing about the secret or the ciphers.
                     ipsec::State::Down(_) if attempt.port != PORT && attempt.tunnel.is_none() => {

@@ -100,7 +100,7 @@ pub struct Hop {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Warning {
-    /// It uses ciphers that can be broken, because its server knows nothing better.
+    /// It uses ciphers that can be broken.
     Weak,
     /// Its server did not prove that it knows the password.
     Unproven,

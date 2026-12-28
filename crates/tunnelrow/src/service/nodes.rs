@@ -161,6 +161,7 @@ impl Service {
             Ok(Speaker::Driver(driver)) => self.launch(name, driver.as_ref(), profile, servers),
             Ok(Speaker::Apart { secrets, over_tcp }) => {
                 let beginning = Beginning {
+                    known: self.store.known(name),
                     outer: self.engine.outer(outer, self.link.mtu),
                     local: servers
                         .first()

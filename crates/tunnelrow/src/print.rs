@@ -132,7 +132,7 @@ fn row(text: &mut String, line: &Line, width: usize) {
     }
     for warning in &line.warnings {
         let words = match warning {
-            Warning::Weak => "weak: its server only knows ciphers that can be broken",
+            Warning::Weak => "weak: it uses ciphers that can be broken",
             Warning::Unproven => {
                 "its server did not prove that it knows the password, so whoever has the shared secret can pretend to be it"
             }

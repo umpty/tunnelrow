@@ -58,6 +58,9 @@ struct Call {
     next: u16,
     wanted: u16,
     signed_in: bool,
+    /// Which sides agreed on the link, and what it was about.
+    link: u8,
+    asks: Option<Asks>,
 }
 
 /// Which ciphers a server knows. The old ones are those of long ago.
@@ -69,6 +72,17 @@ pub enum Knows {
     OldInSilence,
     /// It takes an old one whenever that is offered.
     Both,
+}
+
+/// How a server wants to see the password.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asks {
+    /// MS-CHAPv2, in which it proves that it knows the password too.
+    Microsoft,
+    Plain,
+    /// The plain one first, and the other when the client wants that.
+    Both,
+    Nothing,
 }
 
 /// One thing that a server does wrong, everything else being right.
@@ -97,8 +111,16 @@ pub enum Wrong {
     Mode,
     /// Its number for ESP is one of those with a meaning of their own.
     Number,
-    /// What it sends inside comes from another port.
+    /// What it sends inside comes from another port, or goes to one.
     From,
+    To,
+    /// It takes 3DES that nobody offered, for IKE or for ESP.
+    OldIke,
+    OldEsp,
+    /// It refuses the ciphers for ESP with a reason that has nothing to do with them.
+    Reason,
+    /// Its last word about the password has another number than the question.
+    Answer,
 }
 
 pub struct Gateway {
@@ -107,6 +129,17 @@ pub struct Gateway {
     esp: Option<(Knows, bool)>,
     /// So many questions for keys of ESP get no answer.
     pub esp_sleeps: u32,
+    pub asks: Asks,
+    /// The last question about the password.
+    challenge: [u8; 16],
+    /// In which way each password came.
+    pub logins: Vec<Asks>,
+    /// The password that it takes, when that is another one.
+    pub password: Option<String>,
+    /// It hears nothing of IKE.
+    pub deaf: Option<()>,
+    /// How many seconds an agreement of IKE lives.
+    pub ike_life: Option<u32>,
     /// What it hands out.
     pub address: Ipv4Addr,
     pub dns: Ipv4Addr,
@@ -192,6 +225,12 @@ impl Gateway {
             wrong: None,
             esp: None,
             esp_sleeps: 0,
+            asks: Asks::Microsoft,
+            challenge: [0; 16],
+            logins: Vec::new(),
+            password: None,
+            deaf: None,
+            ike_life: None,
             knows: Knows::New,
             old: false,
             offers_of_old: 0,
@@ -278,6 +317,11 @@ impl Gateway {
 
     pub fn uses_old_for_esp(&self) -> bool {
         self.esp_suite().weak()
+    }
+
+    /// Uses 3DES for ESP, whether that was offered or not.
+    pub fn takes_old_esp(&mut self) {
+        self.esp = Some((Knows::New, true));
     }
 
     fn does(&self, wrong: Wrong) -> bool {
@@ -379,7 +423,8 @@ impl Gateway {
         let theirs = wire::proposals(&body(&payloads, 1)?)?.first()?.spi.clone();
         let nonces = [&nonce[..], &body(&payloads, 10)?].concat();
         self.pair = Some(self.pair(&spi, &theirs, &nonces, now)?);
-        let check = HASH.keyed(&self.keys.prove, &[&[0], &message.to_be_bytes(), &nonces]);
+        let mut check = HASH.keyed(&self.keys.prove, &[&[0], &message.to_be_bytes(), &nonces]);
+        check[0] ^= u8::from(self.does(Wrong::Check));
         header.next = 8;
         let whole = wire::build(&[(8, check.to_vec())]);
         Some(self.encrypt(header, &rest[rest.len() - self.block()..], whole))
@@ -441,6 +486,9 @@ impl Gateway {
             (_, Some(ike)) => Some(ike),
             _ => None,
         };
+        if self.deaf.is_some() && ike.is_some() {
+            return said;
+        }
         if let Some(data) = ike {
             if let Some(mut answer) = self.agree(data, now) {
                 if port != 500 {
@@ -461,6 +509,7 @@ impl Gateway {
     fn choice(&mut self, mut header: Header, offer: Vec<u8>) -> Option<Vec<u8>> {
         self.offer = offer;
         let has_old = choose(&self.offer, 1, &[(1, 5), (4, 2)]).is_some();
+        self.old = matches!(self.knows, Knows::Old | Knows::OldInSilence);
         self.offers_of_old += usize::from(has_old);
         if self.knows == Knows::Both {
             self.old = has_old;
@@ -470,7 +519,23 @@ impl Gateway {
         } else {
             vec![(1, 7), (14, 256), (2, 2), (4, 14), (3, 1)]
         };
-        let chosen = choose(&self.offer, 1, &wanted);
+        let mut chosen = choose(&self.offer, 1, &wanted);
+        if let Some(life) = self.ike_life
+            && let Some(chosen) = &mut chosen
+        {
+            let attributes = &mut chosen.transforms[0].attributes;
+            attributes.retain(|(kind, _)| *kind != 12);
+            attributes.push((12, life));
+        }
+        if self.does(Wrong::OldIke) {
+            self.old = true;
+            // Everything after it is right.
+            self.esp = Some((Knows::New, false));
+            if let Some(chosen) = &mut chosen {
+                chosen.transforms[0].attributes =
+                    vec![(1, 5), (2, 2), (4, 2), (3, 1), (11, 1), (12, 28_800)];
+            }
+        }
         if let Some(code) = self.refuses.or(chosen.is_none().then_some(14)) {
             let [high, low] = code.to_be_bytes();
             (header.exchange, header.next) = (5, 11);
@@ -626,6 +691,8 @@ impl Gateway {
             return None;
         }
         let (offer, nonce) = (body(&payloads, 1)?, body(&payloads, 10)?);
+        // What was only wrong before is right again.
+        self.esp = self.esp.filter(|esp| *esp != (Knows::New, true));
         if let Some((Knows::Both, is_old)) = &mut self.esp {
             *is_old = choose(&offer, 3, &[]).is_some();
         }
@@ -638,11 +705,18 @@ impl Gateway {
                     return None;
                 }
                 None => {
-                    let refused = [&DOMAIN[..], &[3, 0, 0, 14]].concat();
+                    let reason = if self.does(Wrong::Reason) { 18 } else { 14 };
+                    let refused = [&DOMAIN[..], &[3, 0, 0, reason]].concat();
                     return Some(self.inform(&[(11, refused)])[4..].to_vec());
                 }
             }
         };
+        if self.does(Wrong::OldEsp) {
+            self.takes_old_esp();
+            let (id, attributes) = self.wanted();
+            chosen.transforms[0].id = id;
+            chosen.transforms[0].attributes = attributes;
+        }
         let size = if self.does(Wrong::EspNonce) { 7 } else { 32 };
         let (ours, mut spi) = (random::<32>()[..size].to_vec(), *random::<4>());
         if self.does(Wrong::Number) {
@@ -690,7 +764,8 @@ impl Gateway {
     fn protect(&mut self, data: &[u8], said: &mut Said) {
         let length = u16::try_from(data.len() + 8).expect("a small message");
         let [high, low] = length.to_be_bytes();
-        let [one, two] = self.port.to_be_bytes();
+        let [one, mut two] = self.port.to_be_bytes();
+        two ^= u8::from(self.does(Wrong::To));
         let from = 0xa5 ^ u8::from(self.does(Wrong::From));
         let inner = [&[6, from, one, two, high, low, 0, 0], data].concat();
         if let Some(data) = self.pair.as_mut().and_then(|pair| pair.seal(UDP, &inner)) {
@@ -769,8 +844,7 @@ impl Gateway {
             }
             12 => {
                 self.control(&[], false, said);
-                let wishes = [1, 4, 5, 0x78, 3, 4, 0xc0, 0x23, 5, 6, 1, 2, 3, 4];
-                self.message(0xc021, 1, 1, &wishes, said);
+                self.begin_link(self.asks, said);
             }
             4 => {
                 self.control(&[], false, said);
@@ -779,6 +853,47 @@ impl Gateway {
             _ => self.control(&[], false, said),
         }
         Some(())
+    }
+
+    /// Says what the link has to be like. A client that is connected begins again with this.
+    pub fn starts_over(&mut self, asks: Asks) -> Said {
+        let mut said = Said::default();
+        self.asks = asks;
+        (self.call.link, self.call.signed_in) = (0, false);
+        self.begin_link(asks, &mut said);
+        said
+    }
+
+    fn begin_link(&mut self, asks: Asks, said: &mut Said) {
+        self.call.asks = Some(asks);
+        let wish: &[u8] = match asks {
+            Asks::Microsoft => &[3, 5, 0xc2, 0x23, 0x81],
+            Asks::Plain | Asks::Both => &[3, 4, 0xc0, 0x23],
+            Asks::Nothing => &[],
+        };
+        let wishes = [&[1, 4, 5, 0x78], wish, &[5, 6, 1, 2, 3, 4]].concat();
+        self.message(0xc021, 1, 1, &wishes, said);
+    }
+
+    /// Asks for the password once both sides agreed on the link.
+    fn agreed_link(&mut self, side: u8, said: &mut Said) {
+        let before = self.call.link;
+        self.call.link |= side;
+        if before == 3 || self.call.link != 3 {
+            return;
+        }
+        match self.call.asks {
+            Some(Asks::Microsoft) => {
+                self.challenge = *random::<16>();
+                let question = [&[16], &self.challenge[..], b"lab"].concat();
+                self.message(0xc223, 1, 5, &question, said);
+            }
+            Some(Asks::Nothing) => {
+                self.call.signed_in = true;
+                self.message(0x8021, 1, 1, &[3, 6, 10, 255, 255, 0], said);
+            }
+            _ => {}
+        }
     }
 
     fn ppp(&mut self, data: &[u8], said: &mut Said) -> Option<()> {
@@ -794,13 +909,39 @@ impl Gateway {
             return None;
         };
         match (protocol, code) {
-            (0xc021, 1) => self.message(0xc021, 2, *id, rest, said),
+            (0xc021, 1) => {
+                self.message(0xc021, 2, *id, rest, said);
+                self.agreed_link(1, said);
+            }
+            (0xc021, 2) => self.agreed_link(2, said),
+            (0xc021, 3) if self.asks == Asks::Both => self.begin_link(Asks::Microsoft, said),
+            // As pppd does.
+            (0xc021, 3) => self.message(0xc021, 5, 9, &[], said),
+            (0xc223, 2) => {
+                self.logins.push(Asks::Microsoft);
+                let (ours, response) = (rest.get(1..17)?, rest.get(25..49)?);
+                let password = self.password.as_ref().unwrap_or(&PASSWORD);
+                let (right, proof) =
+                    tunnelrow_l2tp::for_a_test(USER, password, &self.challenge, ours);
+                self.call.signed_in = right[24..48] == *response && self.busy == 0;
+                self.busy = self.busy.saturating_sub(1);
+                let id = id ^ u8::from(self.does(Wrong::Answer));
+                if self.call.signed_in {
+                    let proof = format!("S={proof} M=welcome");
+                    self.message(0xc223, 3, id, proof.as_bytes(), said);
+                    self.message(0x8021, 1, 1, &[3, 6, 10, 255, 255, 0], said);
+                } else {
+                    self.message(0xc223, 4, id, b"E=691 R=0", said);
+                }
+            }
             (0xc023, 1) => {
                 let short = |text: &str| {
                     let length = u8::try_from(text.len()).expect("a short text");
                     [&[length], text.as_bytes()].concat()
                 };
-                let right = [short(USER), short(&PASSWORD)].concat();
+                self.logins.push(Asks::Plain);
+                let password = self.password.as_ref().unwrap_or(&PASSWORD);
+                let right = [short(USER), short(password)].concat();
                 self.call.signed_in = rest == right && self.busy == 0;
                 self.busy = self.busy.saturating_sub(1);
                 let code = if self.call.signed_in { 2 } else { 3 };

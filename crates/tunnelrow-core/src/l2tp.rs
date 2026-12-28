@@ -1,7 +1,7 @@
 //! L2TP over `IPsec` as an adapter. The protocol itself is in the crates `tunnelrow-l2tp` and `tunnelrow-ipsec`.
 
 use crate::adapter::{Action, Adapter, Health, State};
-use crate::kind::{Answer, News, Purpose, Question};
+use crate::kind::{Answer, Known, News, Purpose, Question};
 use crate::profile::{BadProfile, Endpoint, Offer, SecretText};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,7 +9,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
 use tunnelrow_ipsec::Fault as Ipsec;
 use tunnelrow_ipsec::{SHARED, START};
-use tunnelrow_l2tp::{Client, Config, Fault, Output, Secret, State as Stage};
+use tunnelrow_l2tp::{Client, Config, Fault, Output, Proof, Secret, State as Stage};
 
 const LONGEST: usize = 255;
 /// A server that allows one connection for each user refuses the right password while it still holds the last one. It
@@ -30,6 +30,9 @@ pub struct L2tp {
     /// Takes ciphers that can be broken, when the server knows nothing better.
     #[serde(default)]
     pub old_ciphers: bool,
+    /// Allows a server that takes the password without proving that it knows it.
+    #[serde(default)]
+    pub plain_password: bool,
 }
 
 impl L2tp {
@@ -77,6 +80,7 @@ pub struct Device {
     leaving: bool,
     /// The texts that worked before. A server that refuses one of them may mean something else.
     proven: BTreeSet<Purpose>,
+    known: Known,
     /// How the server called itself, as it was told.
     named: Option<String>,
     /// The last thing told, when that was an offer.
@@ -93,12 +97,14 @@ impl Device {
         server: IpAddr,
         local: IpAddr,
         outer: u16,
+        known: Known,
     ) -> Self {
         let headers = if server.is_ipv6() { 48 } else { 28 };
         let added = headers + Client::overhead(settings.old_ciphers);
         Self {
             proven: texts.keys().copied().collect(),
             settings,
+            known,
             promised,
             texts,
             server,
@@ -114,19 +120,23 @@ impl Device {
         }
     }
 
-    fn ask(&mut self, purpose: Purpose, actions: &mut Vec<Action>) {
+    fn ask(&mut self, purpose: Purpose, reason: Option<String>, actions: &mut Vec<Action>) {
         self.client = None;
         self.told = None;
         self.offered = None;
         self.texts.remove(&purpose);
-        self.wonder(purpose, actions);
+        self.wonder(purpose, reason, actions);
     }
 
     /// Asks without giving up what is there.
-    fn wonder(&mut self, purpose: Purpose, actions: &mut Vec<Action>) {
+    fn wonder(&mut self, purpose: Purpose, reason: Option<String>, actions: &mut Vec<Action>) {
         self.asked = Some(purpose);
         let user = (purpose == Purpose::Password).then(|| self.settings.user.clone());
-        actions.push(Action::Tell(News::Ask(Question::Text { purpose, user })));
+        actions.push(Action::Tell(News::Ask(Question::Text {
+            purpose,
+            user,
+            reason,
+        })));
     }
 
     /// Connects as soon as everything is known that it takes.
@@ -135,10 +145,22 @@ impl Device {
             let text = self.texts.get(&purpose)?;
             Some(Secret::new(text.text().as_bytes().to_vec()))
         };
+        // One that was refused is not sent again without the user, also not in another network or after a restart.
+        let refused = |purpose| {
+            self.known.refused.contains(&purpose).then(|| {
+                if self.texts.contains_key(&purpose) {
+                    MAY_BE_BUSY.to_owned()
+                } else {
+                    Fault::Password.to_string()
+                }
+            })
+        };
+        let reason = refused(Purpose::Password);
         let (shared, password) = match (secret(Purpose::SharedSecret), secret(Purpose::Password)) {
+            (None, _) => return self.ask(Purpose::SharedSecret, None, actions),
+            (_, None) => return self.ask(Purpose::Password, reason, actions),
+            _ if reason.is_some() => return self.ask(Purpose::Password, reason, actions),
             (Some(shared), Some(password)) => (shared, password),
-            (None, _) => return self.ask(Purpose::SharedSecret, actions),
-            (_, None) => return self.ask(Purpose::Password, actions),
         };
         let config = Config {
             server: self.server,
@@ -149,6 +171,11 @@ impl Device {
             password,
             weak: self.settings.old_ciphers,
             proven: self.proven.len() == 2,
+            proof: match (self.known.mutual, self.settings.plain_password) {
+                (true, _) => Proof::Again,
+                (false, true) => Proof::Any,
+                (false, false) => Proof::Once,
+            },
             mtu: self.mtu,
         };
         self.client = Some(Client::new(config, now));
@@ -167,6 +194,11 @@ impl Device {
         let Some(state) = self.client.as_ref().map(Client::state) else {
             return;
         };
+        // First of all, because the service has to know it whatever comes next.
+        if !self.known.mutual && self.client.as_ref().is_some_and(Client::mutual) {
+            self.known.mutual = true;
+            actions.push(Action::Tell(News::Mutual));
+        }
         if self.leaving {
             return;
         }
@@ -174,7 +206,8 @@ impl Device {
         if self.told.as_ref() == Some(state) {
             // It goes on with the secret that it has, so whoever only made the server silent for a while ends nothing.
             if doubts && self.asked.is_none() {
-                self.wonder(Purpose::SharedSecret, actions);
+                let reason = Some(Ipsec::Secret.to_string());
+                self.wonder(Purpose::SharedSecret, reason, actions);
             }
             return;
         }
@@ -187,6 +220,7 @@ impl Device {
             Stage::Up(given) => {
                 self.proven = [Purpose::Password, Purpose::SharedSecret].into();
                 self.asked = None;
+                self.known.refused.clear();
                 if self.named.as_ref() != Some(&given.server) {
                     self.named = Some(given.server.clone());
                     let name = given.server;
@@ -206,17 +240,18 @@ impl Device {
             }
             // Whoever has another secret does not say so, but falls silent. The one that was kept may well be right.
             Stage::Refused(Fault::Ipsec(Ipsec::Secret)) => {
-                self.ask(Purpose::SharedSecret, actions);
+                let reason = Some(Ipsec::Secret.to_string());
+                self.ask(Purpose::SharedSecret, reason, actions);
             }
             // What was kept stays kept, because it may well be right.
             Stage::Refused(Fault::Password) if self.proven.contains(&Purpose::Password) => {
-                let reason = Some(MAY_BE_BUSY.to_owned());
-                actions.push(Action::Tell(News::Lost { reason }));
-                self.ask(Purpose::Password, actions);
+                actions.push(Action::Tell(News::Doubted(Purpose::Password)));
+                self.ask(Purpose::Password, Some(MAY_BE_BUSY.to_owned()), actions);
             }
             Stage::Refused(Fault::Password) => {
                 actions.push(Action::Tell(News::Refused(Purpose::Password)));
-                self.ask(Purpose::Password, actions);
+                let reason = Some(Fault::Password.to_string());
+                self.ask(Purpose::Password, reason, actions);
             }
             Stage::Refused(fault) => {
                 self.ended = true;
@@ -321,6 +356,7 @@ impl Adapter for Device {
         if let (Some(purpose), Answer::Text { text, .. }) = (self.asked, answer) {
             self.asked = None;
             self.proven.remove(&purpose);
+            self.known.refused.remove(&purpose);
             self.texts.insert(purpose, text);
             self.begin(now, actions);
         }

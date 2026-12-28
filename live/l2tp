@@ -312,6 +312,47 @@ if [ -n "$program" ]; then
   held=$(tr --json status | command tr -d ' \n')
   has "a server that names no DNS server any more changes nothing" '"dns":["10.20.12.53"]' "$held"
   has "and that is said" "namesnoDNSserveranymore" "$held"
+
+  echo "== the service, and a server that proves nothing any more"
+  number=2
+  moves() {
+    ip -n tl-home address del "192.168.1.$number/24" dev tlhomenat1
+    number=$1
+    ip -n tl-home address add "192.168.1.$number/24" dev tlhomenat1
+    ip -n tl-home route replace default via 192.168.1.1
+    sleep 12
+  }
+  crashes() {
+    kill -9 "$service"
+    wait "$service" 2> /dev/null
+    run
+    sleep 12
+  }
+  says() { for _ in {1..60}; do [[ "$(tr status)" != *"$1"* ]] || break; sleep 1; done; }
+  counted() { grep -c "$1" "$work/pppd.log" || true; }
+  rm -f "$work/pppd.log"
+  begin "$new" "$newesp" "refuse-chap refuse-mschap refuse-mschap-v2 require-pap"
+  says "does not do that any more"
+  has "it is refused, with the reason" "does not do that any more" "$(tr status)"
+  moves 3
+  crashes
+  moves 4
+  has "it does not get the password in another network or after a crash" 0 "$(counted 'rcvd \[PAP AuthReq')"
+  has "and the reason stays" "does not do that any more" "$(tr status)"
+
+  echo "== the service, and a password that is refused"
+  rm -f "$work/pppd.log"
+  PASSWORD=another begin "$new" "$newesp" "$v2"
+  says "refuses the password"
+  has "the question has a reason" "refuses the password that worked before" "$(tr status)"
+  has "it was sent once" 1 "$(counted 'sent \[CHAP Failure')"
+  moves 3
+  crashes
+  moves 2
+  has "and not again in another network or after a crash" 1 "$(counted 'sent \[CHAP Failure')"
+  has "the reason stays" "refuses the password that worked before" "$(tr status)"
+  echo another | tr answer office --keep
+  has "it goes on with the right one" yes "$(reach 10.255.255.0)"
   tr off --all
   sleep 2
   has "the network is as before" "$before" "$(on home ip route; on home nft list ruleset; on home cat /etc/resolv.conf)"
@@ -359,9 +400,11 @@ begin "$middle" "$middleesp" "refuse-chap refuse-mschap refuse-mschap-v2 require
 wait "$less"
 has "a server that proved it cannot ask for the password itself" "Lost(Unproven)" "$(cat "$work/less")"
 has "and it does not get it" 1 "$(grep -c 'Up(' "$work/less")"
-has "PAP" "$up" "$(try eva seconds=6)"
+has "PAP is refused" "Connecting(Some(Plain))" "$(try eva seconds=6)"
+has "PAP, when that is allowed" "$up" "$(try eva plain seconds=6)"
 begin "$middle" "$middleesp" "refuse-pap refuse-mschap refuse-mschap-v2 require-chap"
-has "CHAP" "$up" "$(try eva seconds=6)"
+has "CHAP is refused" "Connecting(Some(Plain))" "$(try eva seconds=6)"
+has "CHAP, when that is allowed" "$up" "$(try eva plain seconds=6)"
 
 echo "== a server with old ciphers only"
 begin "$old" "$oldesp" "$v2"

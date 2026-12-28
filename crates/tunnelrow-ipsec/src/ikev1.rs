@@ -1495,7 +1495,8 @@ impl Session {
                             self.tell(I_AM, notice.data, now, out);
                         }
                         kind if kind < LAST_ERROR && self.quick.is_some() => {
-                            if self.config.weak
+                            if kind == NO_PROPOSAL
+                                && self.config.weak
                                 && self
                                     .quick
                                     .as_ref()
@@ -1585,6 +1586,16 @@ impl Session {
                 .is_none_or(|since| now.duration_since(since) < OVERLAP)
                 && now.duration_since(pair.made) < pair.life
         });
+        if self
+            .agreement
+            .as_ref()
+            .is_some_and(|agreement| now.duration_since(agreement.made) >= agreement.life)
+        {
+            // Nothing new is made under it any more. The keys for ESP end in their own time.
+            self.agreement = None;
+            self.quick = None;
+            self.asked.clear();
+        }
         self.offer_less(now, out);
         if let Some(first) = &mut self.first {
             // Whoever said no has not proven to be the server, so it gets a second chance to say yes.

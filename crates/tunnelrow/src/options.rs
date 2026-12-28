@@ -137,6 +137,10 @@ pub(crate) enum AddKind {
         /// Allow 3DES and keys of 1024 bits, for a server that knows nothing better
         #[arg(long)]
         old_ciphers: bool,
+        /// Allow a server that takes the password without proving that it knows it. Everybody who has the shared
+        /// secret can ask for the password then
+        #[arg(long)]
+        plain_password: bool,
         /// The service that it belongs to
         #[arg(long)]
         group: Option<Name>,

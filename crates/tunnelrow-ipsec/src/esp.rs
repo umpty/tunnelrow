@@ -5,6 +5,8 @@ use std::time::{Duration, Instant};
 
 const HEAD: usize = 8;
 const WINDOW: u32 = 1024;
+/// Bytes under one key of a cipher with small blocks, long before two of them are likely to be the same.
+const MOST_SMALL: u64 = 1 << 30;
 const WORDS: usize = 1024 / 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +89,8 @@ pub struct Pair {
     ours: Side,
     theirs: Side,
     sent: u32,
+    /// In both directions.
+    bytes: u64,
     window: Window,
     pub made: Instant,
     pub life: Duration,
@@ -108,6 +112,7 @@ impl Pair {
             ours: Side::new(suite, ours.0, ours.1)?,
             theirs: Side::new(suite, theirs.0, theirs.1)?,
             sent: 0,
+            bytes: 0,
             window: Window {
                 last: 0,
                 seen: [0; WORDS],
@@ -132,7 +137,9 @@ impl Pair {
 
     /// Few numbers are left: new keys are needed, whatever the clock says.
     pub fn worn(&self) -> bool {
-        self.sent > u32::MAX / 4 * 3 || self.window.last > u32::MAX / 4 * 3
+        self.sent > u32::MAX / 4 * 3
+            || self.window.last > u32::MAX / 4 * 3
+            || self.suite.cipher.block() < 16 && self.bytes > MOST_SMALL
     }
 
     /// `None` when every number was used. A number is never used twice.
@@ -158,6 +165,7 @@ impl Pair {
         sum.update(&out);
         out.extend(&sum.finish()[..check]);
         self.sent = number;
+        self.bytes += data.len() as u64;
         Some(out)
     }
 
@@ -177,6 +185,7 @@ impl Pair {
             return None;
         }
         self.window.take(number);
+        self.bytes += packet.len() as u64;
         let mut data = signed[HEAD + block..].to_vec();
         if data.is_empty() || !self.ours.key.decrypt(start, &mut data) {
             return None;
@@ -269,6 +278,19 @@ mod tests {
         assert!(here.worn());
         assert!(here.seal(17, b"x").is_some());
         assert!(here.seal(17, b"x").is_none());
+    }
+
+    #[test]
+    fn small_blocks_get_new_keys_after_a_while() {
+        for (cipher, is_worn) in [(Cipher::TripleDes, true), (Cipher::Aes128, false)] {
+            let check = Hash::Sha1;
+            let (mut here, mut there) = sides(Suite { cipher, check });
+            (here.bytes, there.bytes) = (MOST_SMALL - 1, MOST_SMALL - 1);
+            assert!(!here.worn() && !there.worn());
+            let sealed = here.seal(17, b"xx").unwrap();
+            there.open(&sealed).unwrap();
+            assert_eq!((here.worn(), there.worn()), (is_worn, is_worn));
+        }
     }
 
     proptest! {

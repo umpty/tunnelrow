@@ -1,12 +1,12 @@
 //! Connects over a plain socket, sends a ping of each size inside, and says what happened. For the lab only.
 //! With `fast` the clock of this side runs that much faster once it is connected, so keys get old soon.
 //! `probe <server> <user> [weak] [name=<name>] [ping=<address>] [seconds=<n>] [fast=<n>]
-//! [port=<own port>] [rude] [trace]`, with SECRET and PASSWORD in the environment.
+//! [port=<own port>] [plain] [rude] [trace]`, with SECRET and PASSWORD in the environment.
 
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::time::{Duration, Instant};
-use tunnelrow_l2tp::{Client, Config, Output, Secret, State};
+use tunnelrow_l2tp::{Client, Config, Output, Proof, Secret, State};
 
 fn sum(data: &[u8]) -> u16 {
     let mut sum: u32 = data
@@ -81,6 +81,11 @@ fn main() -> std::io::Result<()> {
             password: secret("PASSWORD"),
             weak,
             proven: false,
+            proof: if words.iter().any(|word| word == "plain") {
+                Proof::Any
+            } else {
+                Proof::Once
+            },
             mtu,
         },
         clock(),
