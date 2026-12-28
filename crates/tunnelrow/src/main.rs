@@ -2,6 +2,8 @@
 
 mod answer;
 #[cfg(unix)]
+mod backlog;
+#[cfg(unix)]
 mod install;
 mod options;
 mod print;
@@ -266,10 +268,10 @@ fn bring_in(paths: &[String], wish: &Wish<'_>, printer: &mut Printer) -> anyhow:
             "standard input has no name. Give one with --name"
         );
         for other in &files.others {
-            print::complain(&format!("{}: not a file of a VPN, left out", shown(other)));
+            print::complain(&format!("{}: not a .conf file, left out", shown(other)));
         }
         if files.found.is_empty() {
-            print::complain(&format!("{}: no file of a VPN in it", shown(path)));
+            print::complain(&format!("{}: no .conf file in it", shown(path)));
             failed = true;
         }
         for outcome in bring(&files, wish) {
@@ -323,7 +325,9 @@ fn service(order: ServiceOrder) -> anyhow::Result<()> {
         ServiceOrder::Install { owner } => install::install(install::owner(owner)?),
         ServiceOrder::Uninstall { forget } => install::uninstall(forget),
         ServiceOrder::Repair => install::repair(),
-        ServiceOrder::Speak => service::speak(),
+        ServiceOrder::Speak { user } => service::speak(user),
+        ServiceOrder::End { user } => Ok(tunnelrow_system::cage::end_all(user)?),
+        ServiceOrder::Open => install::open(),
         ServiceOrder::Run { owner } => {
             ensure!(nix::unistd::geteuid().is_root(), "the service runs as root");
             service::run(owner)

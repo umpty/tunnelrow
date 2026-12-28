@@ -1,4 +1,4 @@
-//! Is the internet for a Mac: `internet <interface> [<file for a client of OpenVPN>]`. Or writes a key of the tests: `internet key public 1`. Reads orders from standard input, and writes every pair of
+//! Is the internet for a Mac: `internet <interface>`. Or writes a key of the tests: `internet key public 1`. Reads orders from standard input, and writes every pair of
 //! addresses that it sees for the first time since the last `clear`.
 
 #[cfg(target_os = "macos")]
@@ -15,9 +15,9 @@ fn main() {
 mod mac {
     use std::collections::BTreeSet;
     use std::io::{self, BufRead, Write};
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::net::{Ipv4Addr, Ipv6Addr};
     use std::sync::mpsc::{Receiver, channel};
-    use tunnelrow_core::packet;
+    use tunnelrow_core::packet::{self, Kind, Parsed};
     use tunnelrow_lab::card::Card;
     use tunnelrow_lab::world::{Setup, World, keys};
 
@@ -68,7 +68,17 @@ mod mac {
         receiver
     }
 
-    fn obey(world: &mut World, seen: &mut BTreeSet<(IpAddr, IpAddr, u8)>, order: &str) {
+    /// The name that a question for a DNS server is about, and the port it came from, which tells programs apart.
+    fn asked(bytes: &[u8], parsed: &Parsed) -> String {
+        let Some(Kind::Ports(port, 53)) = packet::kind(bytes, parsed) else {
+            return String::new();
+        };
+        packet::datagram_data(bytes, parsed)
+            .and_then(tunnelrow_core::dns::question)
+            .map_or_default(|name| format!(" {name} from {port}"))
+    }
+
+    fn obey(world: &mut World, seen: &mut BTreeSet<String>, order: &str) {
         match order.split_whitespace().collect::<Vec<_>>()[..] {
             ["off", server] => world.power(server, false),
             ["on", server] => world.power(server, true),
@@ -110,11 +120,6 @@ mod mac {
         }
         let given = Ipv4Addr::new(10, 2, 0, 2);
         world.gateway("203.0.116.1", given, Ipv4Addr::new(10, 2, 0, 1));
-        let push = "PUSH_REPLY,redirect-gateway def1,dhcp-option DNS 10.8.0.1,ifconfig 10.8.0.2 255.255.255.0,peer-id 0,cipher AES-256-GCM,ping 3,ping-restart 9";
-        let file = world.openvpn("203.0.115.1", "10.8.0.2", push);
-        if let Some(place) = arguments.get(1) {
-            std::fs::write(place, file)?;
-        }
         for (name, address) in [
             ("one", "203.0.113.1"),
             ("two", "203.0.114.1"),
@@ -156,9 +161,16 @@ mod mac {
                 if let Some(parsed) = packet::parse(bytes) {
                     let link = parsed.destination.is_multicast()
                         || parsed.destination.to_string().ends_with(".255");
-                    let pair = (parsed.source, parsed.destination, parsed.protocol);
-                    if !link && seen.insert(pair) {
-                        say(&format!("wire {} > {} {}", pair.0, pair.1, pair.2));
+                    let text = format!(
+                        "wire {} > {} {}{}",
+                        parsed.source,
+                        parsed.destination,
+                        parsed.protocol,
+                        asked(bytes, &parsed)
+                    );
+                    if !link && !seen.contains(&text) {
+                        say(&text);
+                        seen.insert(text);
                     }
                 }
                 back.extend(world.take(bytes.to_vec()));

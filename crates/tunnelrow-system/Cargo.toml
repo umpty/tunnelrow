@@ -23,5 +23,8 @@ libc.workspace = true
 nix.workspace = true
 socket2.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+seccompiler.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true

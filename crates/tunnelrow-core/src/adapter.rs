@@ -65,6 +65,10 @@ pub trait Adapter: Send {
     fn weak(&self) -> bool {
         false
     }
+    /// True when it is connected, and the server did not prove that it knows the password.
+    fn unproven(&self) -> bool {
+        false
+    }
     fn health(&self, now: Instant) -> Health;
     /// The servers it sends datagrams to. Empty for a kind with a driver.
     fn servers(&self) -> Vec<SocketAddr>;

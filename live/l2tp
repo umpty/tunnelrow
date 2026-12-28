@@ -11,7 +11,7 @@ if [ "$kind" = accel ]; then kind=strongswan accel=yes; fi
 work=$(mktemp -d)
 failed=0
 server=203.0.113.1
-SECRET=$(openssl rand -hex 8) PASSWORD=$(openssl rand -hex 8)
+SECRET=$(od -An -N8 -tx8 /dev/urandom | tr -d " ") PASSWORD=$(od -An -N8 -tx8 /dev/urandom | tr -d " ")
 export SECRET PASSWORD
 
 on() { local at=$1; shift; ip netns exec "tl-$at" "$@"; }
@@ -147,7 +147,7 @@ name = l2tpd
 pppoptfile = $work/options
 length bit = yes
 END
-  printf '%s\n' "$@" auth ms-dns\ 10.20.12.53 mtu\ 1400 mru\ 1400 noccp debug nodefaultroute \
+  printf '%s\n' "$@" auth ${names-ms-dns\ 10.20.12.53} mtu\ 1400 mru\ 1400 noccp debug nodefaultroute \
     "logfile $work/pppd.log" lcp-echo-interval\ 5 lcp-echo-failure\ 4 > "$work/options"
   printf 'eva * "%s" *\n"OFFICE\\\\eva" * "%s" *\n' "$PASSWORD" "$PASSWORD" > /etc/ppp/chap-secrets
   cp /etc/ppp/chap-secrets /etc/ppp/pap-secrets
@@ -269,9 +269,12 @@ if [ -n "$program" ]; then
   echo "nameserver 192.168.1.1" > /etc/netns/tl-home/resolv.conf
   tr() { on home "$program" "$@"; }
   reach() { on home ping -c 3 -i 0.2 -W 1 "$@" > /dev/null 2>&1 && echo yes || echo no; }
-  ip netns exec tl-home "$program" service run --owner 0 > "$work/service.log" 2>&1 &
-  service=$!
-  for _ in {1..100}; do ! tr status > /dev/null 2>&1 || break; sleep 0.05; done
+  run() {
+    ip netns exec tl-home "$program" service run --owner 0 >> "$work/service.log" 2>&1 &
+    service=$!
+    for _ in {1..100}; do ! tr status > /dev/null 2>&1 || break; sleep 0.05; done
+  }
+  run
   before=$(on home ip route; on home nft list ruleset; on home cat /etc/resolv.conf)
   tr add l2tp office --server "$server" --user eva --network 10.255.255.0/24
   tr on --no-wait office
@@ -281,7 +284,13 @@ if [ -n "$program" ]; then
   echo "$PASSWORD" | tr answer office --keep
   has "the service connects" yes "$(reach 10.255.255.0)"
   has "large packets go through it" yes "$(reach -s 1360 -M do 10.255.255.0)"
-  has "what speaks with the server has no rights" nobody "$(ps -axo user=,args= | awk '/service [s]peak/ { print $1 }')"
+  reader=$(pgrep -f 'service [s]peak')
+  has "one process speaks with the server" 1 "$(wc -w <<< "$reader")"
+  has "it has a user of its own" 19520000 "$(ps -o uid= -p "$reader")"
+  has "a filter for calls and no rights" "2 0000000000000000" "$(awk '/^(CapEff|Seccomp):/ { a[$1] = $2 } END { print a["Seccomp:"], a["CapEff:"] }' "/proc/$reader/status")"
+  has "no more threads than it may have" yes "$(awk '/^Threads/ { print $2 <= 8 ? "yes" : $2 }' "/proc/$reader/status")"
+  has "it needs less than a tenth of its memory" yes "$(awk '/^VmData/ { print $2 < 26000 ? "yes" : $2 }' "/proc/$reader/status")"
+  has "no socket besides the one to the service" 1 "$(find "/proc/$reader/fd" -lname 'socket:*' -printf '%l\n' | sort -u | wc -l)"
   has "it is on" '"condition":"on"' "$(tr --json status | command tr -d ' \n')"
   tr off office
   tr on office
@@ -293,6 +302,15 @@ if [ -n "$program" ]; then
   watch_wire
   on home ping -c 1 -W 1 203.0.113.254 > /dev/null
   has "the watcher would have seen something else" 1 "$(others 2> /dev/null)"
+  kill -9 "$service"
+  wait "$service" 2> /dev/null
+  names="" begin "$new" "$newesp" "$v2"
+  run
+  for _ in {1..40}; do [ "$(reach 10.255.255.0)" != yes ] || break; done
+  has "it is back after a crash of the service" yes "$(reach 10.255.255.0)"
+  held=$(tr --json status | command tr -d ' \n')
+  has "a server that names no DNS server any more changes nothing" '"dns":["10.20.12.53"]' "$held"
+  has "and that is said" "namesnoDNSserveranymore" "$held"
   tr off --all
   sleep 2
   has "the network is as before" "$before" "$(on home ip route; on home nft list ruleset; on home cat /etc/resolv.conf)"

@@ -1,6 +1,6 @@
 //! Handing files to the service. One bad file does not hold the others back.
 
-use crate::files::{Files, Form, Found};
+use crate::files::{Files, Found};
 use crate::service;
 use anyhow::Context;
 use serde::Serialize;
@@ -39,21 +39,14 @@ pub struct Wish<'a> {
     pub replace: bool,
 }
 
-fn one(files: &Files, found: &Found, wish: &Wish<'_>) -> anyhow::Result<(Profile, Vec<LeftOut>)> {
+fn one(found: &Found, wish: &Wish<'_>) -> anyhow::Result<(Profile, Vec<LeftOut>)> {
     let name = match (wish.name, found.name.as_str()) {
         (Some(name), _) => name.clone(),
         (None, stem) => stem
             .parse()
             .with_context(|| format!("\"{}\" cannot be a name", shown(stem)))?,
     };
-    let group = wish.group.cloned();
-    let read = match found.form {
-        Form::WireGuard => import::wireguard(name, group, &found.bytes)?,
-        Form::OpenVpn => {
-            let beside = |name: &str| files.beside(found, name);
-            tunnelrow_openvpn::import::read(name, group, &found.bytes, &beside)?
-        }
-    };
+    let read = import::wireguard(name, wish.group.cloned(), &found.bytes)?;
     let profile = Box::new(read.profile.clone());
     service::order(&Request::Add {
         profile,
@@ -65,7 +58,7 @@ fn one(files: &Files, found: &Found, wish: &Wish<'_>) -> anyhow::Result<(Profile
         key: left.key,
         value: left.value,
         script: left.why == Why::Script,
-        unknown: left.why == Why::Unknown,
+        unknown: false,
     });
     Ok((read.profile, left_out.collect()))
 }
@@ -76,7 +69,7 @@ pub fn bring(files: &Files, wish: &Wish<'_>) -> Vec<Outcome> {
         .iter()
         .map(|found| {
             let file = shown(&found.name);
-            match one(files, found, wish) {
+            match one(found, wish) {
                 Ok((profile, left_out)) => Outcome {
                     file,
                     added: Some(profile),

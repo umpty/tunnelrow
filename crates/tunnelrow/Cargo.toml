@@ -31,7 +31,6 @@ zeroize.workspace = true
 nix.workspace = true
 signal-hook.workspace = true
 tunnelrow-lab = { workspace = true, optional = true }
-tunnelrow-openvpn.workspace = true
 tunnelrow-system.workspace = true
 
 [dev-dependencies]

@@ -27,14 +27,6 @@ mod made_up {
         fn tcp(&self, _: SocketAddr, _: Duration) -> Result<TcpStream> {
             Err(Error::from(ErrorKind::Unsupported))
         }
-        #[cfg(unix)]
-        fn adopt(
-            &self,
-            _: std::os::fd::BorrowedFd<'_>,
-            _: tunnelrow_core::kind::Server,
-        ) -> Result<()> {
-            Err(Error::from(ErrorKind::Unsupported))
-        }
         fn look_up(&self, _: &Domain) -> Result<Vec<IpAddr>> {
             Err(Error::from(ErrorKind::Unsupported))
         }

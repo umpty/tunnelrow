@@ -190,134 +190,9 @@ pub enum Kind {
     #[serde(rename = "wireguard")]
     WireGuard(WireGuard),
     L2tp(L2tp),
-    #[serde(rename = "openvpn")]
-    OpenVpn(Box<OpenVpn>),
     /// Only for tests: it connects to nothing, asks for a password, and answers by itself.
     #[cfg(feature = "made-up")]
     MadeUp(MadeUp),
-}
-
-/// How the messages of `OpenVPN` are hidden from those who do not have the key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Hidden {
-    /// `tls-auth`: they are signed. The direction is that of the file.
-    Signed(Option<bool>),
-    /// `tls-crypt`: they are encrypted.
-    Encrypted,
-    /// `tls-crypt-v2`: they are encrypted with a key of this client alone.
-    Own,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Digest {
-    #[default]
-    Sha1,
-    Sha256,
-    Sha384,
-    Sha512,
-}
-
-/// How a packet says that it is not compressed. It never is: that would tell others about what is in it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Framing {
-    Lzo,
-    Stub,
-    #[serde(rename = "stub-v2")]
-    Stub2,
-}
-
-/// How the name in a certificate is compared.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum By {
-    Name,
-    /// The name begins with it.
-    Prefix,
-    /// Everything that the certificate says about its owner.
-    Subject,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ServerName {
-    pub text: String,
-    pub by: By,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[expect(clippy::struct_excessive_bools, reason = "each is one line of a file")]
-pub struct OpenVpn {
-    /// Servers that lead to the same VPN, in the order in which they are tried.
-    pub remotes: Vec<Endpoint>,
-    pub protocol: Protocol,
-    /// Who vouches for the server, as PEM.
-    pub authorities: String,
-    /// Fingerprints of the server instead of somebody who vouches for it.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub fingerprints: Vec<Fingerprint>,
-    /// Certificates that do not count any more, as PEM.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revoked: Option<String>,
-    /// Nothing older than TLS 1.3.
-    #[serde(default)]
-    pub newest_only: bool,
-    /// The certificate of this client, as PEM.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub certificate: Option<String>,
-    /// The name in the certificate of the server.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub server_name: Option<ServerName>,
-    /// The certificate has to say that it is one for servers.
-    #[serde(default)]
-    pub server_only: bool,
-    /// Whether the server wants a user name and password.
-    #[serde(default)]
-    pub signs_in: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user: Option<String>,
-    /// A code that is asked together with the password, and what the file says about it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hidden: Option<Hidden>,
-    #[serde(default)]
-    pub digest: Digest,
-    /// By the names of `OpenVPN`. Empty for the usual ones.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ciphers: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub framing: Option<Framing>,
-    /// Lines of the file in the form in which a server would hand them out.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub options: Vec<String>,
-    /// Networks and DNS servers of the server are not taken over.
-    #[serde(default)]
-    pub own_routes: bool,
-    /// Options of the server that begin like this are not taken over.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ignored: Vec<String>,
-}
-
-impl OpenVpn {
-    fn check(&self) -> Result<(), BadProfile> {
-        if self.remotes.is_empty() {
-            return Err(BadProfile::NoPeer);
-        }
-        if self.remotes.len() > MOST_PEERS || self.fingerprints.len() > MOST_PEERS {
-            return Err(BadProfile::ManyPeers);
-        }
-        if self.options.len() > MOST_NETWORKS {
-            return Err(BadProfile::ManyNetworks);
-        }
-        if self.authorities.is_empty() && self.fingerprints.is_empty() {
-            return Err(BadProfile::NobodyVouches);
-        }
-        Ok(())
-    }
 }
 
 #[cfg(feature = "made-up")]
@@ -332,17 +207,17 @@ impl Kind {
         match self {
             Self::WireGuard(_) => "wireguard",
             Self::L2tp(_) => "l2tp",
-            Self::OpenVpn(_) => "openvpn",
             #[cfg(feature = "made-up")]
             Self::MadeUp(_) => "made-up",
         }
     }
 
     pub fn wireguard(&self) -> Option<&WireGuard> {
-        if let Self::WireGuard(wireguard) = self {
-            Some(wireguard)
-        } else {
-            None
+        match self {
+            Self::WireGuard(wireguard) => Some(wireguard),
+            Self::L2tp(_) => None,
+            #[cfg(feature = "made-up")]
+            Self::MadeUp(_) => None,
         }
     }
 
@@ -358,18 +233,9 @@ impl Kind {
                 .servers()
                 .map(|server| (server, Protocol::Udp))
                 .to_vec(),
-            Self::OpenVpn(openvpn) => {
-                let with = |remote: &Endpoint| (remote.clone(), openvpn.protocol);
-                openvpn.remotes.iter().map(with).collect()
-            }
             #[cfg(feature = "made-up")]
             Self::MadeUp(_) => Vec::new(),
         }
-    }
-
-    /// True when one server is enough, because each of them leads to the same VPN.
-    pub fn has_alternatives(&self) -> bool {
-        matches!(self, Self::OpenVpn(_))
     }
 
     /// True when the profile holds what the VPN hands out. For the others it comes with connecting.
@@ -435,6 +301,16 @@ impl Offer {
             return Err(BadProfile::Mtu);
         }
         Ok(())
+    }
+
+    /// A server that names no DNS server any more cannot send the questions into the open: they still go to the ones
+    /// from before. True when that is so.
+    pub fn hold_dns(&mut self, before: &Self) -> bool {
+        let held = self.dns.is_empty() && !before.dns.is_empty();
+        if held {
+            self.dns.clone_from(&before.dns);
+        }
+        held
     }
 
     pub fn address(&self, six: bool) -> Option<IpAddr> {
@@ -515,8 +391,6 @@ pub enum BadProfile {
     Address,
     #[error("it names no server")]
     NoPeer,
-    #[error("nothing says how to know the right server")]
-    NobodyVouches,
     #[error("it has more than {MOST_PEERS} servers")]
     ManyPeers,
     #[error("two servers have the same public key")]
@@ -563,7 +437,6 @@ impl Profile {
         }
         match &kind {
             Kind::WireGuard(wireguard) => wireguard.check()?,
-            Kind::OpenVpn(openvpn) => openvpn.check()?,
             Kind::L2tp(l2tp) => l2tp.check(&offer)?,
             #[cfg(feature = "made-up")]
             Kind::MadeUp(_) => {}
@@ -582,15 +455,11 @@ impl Profile {
             (Kind::WireGuard(wireguard), Secrets::WireGuard { shared_keys, .. }) => {
                 shared_keys.len() == wireguard.peers.len()
             }
-            (Kind::OpenVpn(openvpn), Secrets::Texts(texts)) => {
-                texts.contains_key(&Purpose::PrivateKey) == openvpn.certificate.is_some()
-                    && texts.contains_key(&Purpose::TunnelKey) == openvpn.hidden.is_some()
-            }
             (Kind::L2tp(_), Secrets::Texts(texts)) => texts
                 .keys()
                 .all(|purpose| matches!(purpose, Purpose::SharedSecret | Purpose::Password)),
             (Kind::WireGuard(_), Secrets::Texts(_))
-            | (Kind::OpenVpn(_) | Kind::L2tp(_), Secrets::WireGuard { .. }) => false,
+            | (Kind::L2tp(_), Secrets::WireGuard { .. }) => false,
             #[cfg(feature = "made-up")]
             (Kind::MadeUp(_), secrets) => matches!(secrets, Secrets::Texts(_)),
         };

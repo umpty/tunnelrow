@@ -3,6 +3,8 @@
 #[cfg(target_os = "macos")]
 pub mod card;
 pub mod gateway;
+#[cfg(unix)]
+pub mod hostile;
 pub mod made_up;
 mod web;
 pub mod world;

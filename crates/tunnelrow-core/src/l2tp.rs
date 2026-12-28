@@ -16,10 +16,6 @@ const LONGEST: usize = 255;
 /// is never sent again without the user, because an account can be locked by that.
 const MAY_BE_BUSY: &str = "the server refuses the password that worked before. It may still hold the last connection. Switch it off, and on again after a minute, or give another password";
 
-const NO_PROOF: &str = "the server did not prove that it knows the password, so whoever has the shared secret can pretend to be it";
-const NO_DNS: &str =
-    "the server names no DNS server any more, so questions still go to the one from before";
-
 /// What the user says about such a VPN. The server only tells an address and its DNS servers, so the networks are in
 /// the offer of the profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,8 +79,6 @@ pub struct Device {
     proven: BTreeSet<Purpose>,
     /// The last thing told, when that was an offer.
     offered: Option<Offer>,
-    /// The DNS servers of the last connection. A server that names none cannot send the questions into the open.
-    dns: Vec<IpAddr>,
 }
 
 impl Device {
@@ -114,7 +108,6 @@ impl Device {
             ended: false,
             leaving: false,
             offered: None,
-            dns: Vec::new(),
         }
     }
 
@@ -180,18 +173,9 @@ impl Device {
         match state {
             Stage::Up(given) => {
                 self.proven = [Purpose::Password, Purpose::SharedSecret].into();
-                let mut words = Vec::new();
-                if !given.mutual {
-                    words.push(NO_PROOF);
-                }
-                if !given.dns.is_empty() {
-                    self.dns = given.dns.into_iter().map(IpAddr::from).collect();
-                } else if !self.dns.is_empty() {
-                    words.push(NO_DNS);
-                }
                 let offer = Offer {
                     addresses: vec![given.address.into()],
-                    dns: self.dns.clone(),
+                    dns: given.dns.into_iter().map(IpAddr::from).collect(),
                     mtu: Some(given.mtu),
                     ..self.promised.clone()
                 };
@@ -199,10 +183,6 @@ impl Device {
                 if self.offered.as_ref() != Some(&offer) {
                     self.offered = Some(offer.clone());
                     actions.push(Action::Tell(News::Offer(offer)));
-                    if !words.is_empty() {
-                        let reason = words.join(". Also, ");
-                        actions.push(Action::Tell(News::Problem { reason }));
-                    }
                 }
             }
             // Whoever has another secret does not say so, but falls silent. The one that was kept may well be right.
@@ -211,8 +191,8 @@ impl Device {
             }
             // What was kept stays kept, because it may well be right.
             Stage::Refused(Fault::Password) if self.proven.contains(&Purpose::Password) => {
-                let reason = MAY_BE_BUSY.to_owned();
-                actions.push(Action::Tell(News::Problem { reason }));
+                let reason = Some(MAY_BE_BUSY.to_owned());
+                actions.push(Action::Tell(News::Lost { reason }));
                 self.ask(Purpose::Password, actions);
             }
             Stage::Refused(Fault::Password) => {
@@ -228,8 +208,8 @@ impl Device {
             }
             Stage::Connecting(None) => {}
             Stage::Connecting(Some(fault)) | Stage::Lost(fault) => {
-                let reason = format!("{fault}. It is tried again");
-                actions.push(Action::Tell(News::Problem { reason }));
+                let reason = Some(format!("{fault}. It is tried again"));
+                actions.push(Action::Tell(News::Lost { reason }));
             }
         }
     }
@@ -305,6 +285,11 @@ impl Adapter for Device {
 
     fn weak(&self) -> bool {
         self.client.as_ref().is_some_and(Client::weak)
+    }
+
+    fn unproven(&self) -> bool {
+        let state = self.client.as_ref().map(Client::state);
+        matches!(state, Some(Stage::Up(given)) if !given.mutual)
     }
 
     fn servers(&self) -> Vec<SocketAddr> {

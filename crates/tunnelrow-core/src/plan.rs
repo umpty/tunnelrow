@@ -5,7 +5,7 @@ use crate::settings::{Guard, Otherwise, Settings, Target, What};
 use crate::text::Name;
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +26,8 @@ pub enum Reason {
     Own(Name),
     /// A private network that this machine is connected to.
     Local,
+    /// The router of this network, which has to stay out of a VPN.
+    Router,
     Otherwise,
 }
 
@@ -61,7 +63,65 @@ pub struct Table {
 
 /// A table while it is made.
 #[derive(Default)]
-struct Draft(BTreeMap<IpNet, Entry>);
+struct Draft {
+    entries: BTreeMap<IpNet, Entry>,
+    /// Networks that one VPN leaves out and that go to another one, which only carries them as part of something
+    /// larger. A network that this machine is in still counts more than that.
+    parts: BTreeSet<IpNet>,
+}
+
+/// What a VPN says about networks: true for one that it carries, false for one that it leaves out.
+struct Says<'a> {
+    vpn: &'a Active<'a>,
+    networks: BTreeMap<IpNet, bool>,
+    lengths: Vec<u8>,
+}
+
+impl<'a> Says<'a> {
+    fn new(vpn: &'a Active<'a>) -> Self {
+        let mut own = vpn.offer.networks.clone();
+        let (most4, most6) = (most_of(&own, false), most_of(&own, true));
+        // A VPN for everything that knows only one family would let the other one out.
+        if most4 && !most6 {
+            own.push(all6());
+        }
+        if most6 && !most4 {
+            own.push(all4());
+        }
+        let mut networks: BTreeMap<IpNet, bool> =
+            own.into_iter().map(|network| (network, true)).collect();
+        for network in &vpn.offer.excluded {
+            networks.insert(*network, false);
+        }
+        let mut lengths: Vec<u8> = networks.keys().map(IpNet::prefix_len).collect();
+        lengths.sort_unstable_by(|one, other| other.cmp(one));
+        lengths.dedup();
+        Self {
+            vpn,
+            networks,
+            lengths,
+        }
+    }
+
+    /// True when it carries what is around a network that it leaves out.
+    fn leaves_out(&self, network: &IpNet) -> bool {
+        upwards(*network)
+            .skip(1)
+            .any(|around| self.networks.get(&around) == Some(&true))
+    }
+
+    /// The network with which it carries this one. `None` when it does not, or leaves it out.
+    fn carries(&self, network: &IpNet) -> Option<IpNet> {
+        let around = |length: &u8| Some(IpNet::new(network.addr(), *length).ok()?.trunc());
+        let (found, carried) = self
+            .lengths
+            .iter()
+            .filter(|length| **length <= network.prefix_len())
+            .filter_map(around)
+            .find_map(|around| Some((around, *self.networks.get(&around)?)))?;
+        carried.then_some(found)
+    }
+}
 
 pub fn all4() -> IpNet {
     IpNet::V4(Ipv4Net::default())
@@ -164,7 +224,7 @@ impl Table {
 
 impl From<Draft> for Table {
     fn from(draft: Draft) -> Self {
-        let mut entries: Vec<Entry> = draft.0.into_values().collect();
+        let mut entries: Vec<Entry> = draft.entries.into_values().collect();
         entries.sort_by_key(|entry| (std::cmp::Reverse(entry.network.prefix_len()), entry.network));
         let places = entries
             .iter()
@@ -188,22 +248,23 @@ impl Draft {
     fn paint(&mut self, entry: Entry) {
         let last = IpNet::from(entry.network.broadcast());
         let inside: Vec<IpNet> = self
-            .0
+            .entries
             .range(entry.network..=last)
             .map(|(network, _)| *network)
             .collect();
         for network in inside {
-            self.0.remove(&network);
+            self.entries.remove(&network);
         }
-        self.0.insert(entry.network, entry);
+        self.entries.insert(entry.network, entry);
     }
 
     /// Decides for a network, except for the parts that were decided before.
     fn fill(&mut self, entry: Entry) {
-        self.0.insert(entry.network, entry);
+        self.entries.insert(entry.network, entry);
     }
 
-    fn own(&mut self, active: &[Active<'_>], settings: &Settings) {
+    /// `rest` is true when everything else is guarded by the choice of the user.
+    fn own(&mut self, active: &[Active<'_>], settings: &Settings, rest: bool) {
         let guard = |vpn: &Active<'_>| {
             settings
                 .otherwise
@@ -211,41 +272,55 @@ impl Draft {
                 .unwrap_or_else(|| settings.guard(vpn.name))
         };
         let counts = |vpn: &&Active<'_>| !(vpn.lost && guard(vpn) == Guard::Never);
-        // Of two VPNs with the same network the one that was switched on first keeps it.
-        for vpn in active.iter().rev().filter(counts) {
-            let way = if vpn.on {
-                Way::Through(vpn.name.clone())
-            } else {
-                Way::Block
-            };
-            let guarded = guard(vpn) != Guard::Never;
-            let mut networks: Vec<IpNet> = vpn.offer.networks.clone();
-            let (most4, most6) = (most_of(&networks, false), most_of(&networks, true));
-            // A VPN for everything that knows only one family would let the other one out.
-            if most4 && !most6 {
-                networks.push(all6());
-            }
-            if most6 && !most4 {
-                networks.push(all4());
-            }
-            for network in networks {
-                self.fill(Entry {
-                    network,
-                    way: way.clone(),
-                    reason: Reason::Own(vpn.name.clone()),
-                    guarded,
-                });
-            }
-            // Only inside its own networks: a server cannot send the traffic of another VPN into the open.
-            let own =
-                |network: &&IpNet| vpn.offer.networks.iter().any(|own| own.contains(*network));
-            for network in vpn.offer.excluded.iter().filter(own) {
-                self.fill(Entry {
-                    network: *network,
-                    way: Way::Direct,
-                    reason: Reason::Own(vpn.name.clone()),
-                    guarded: false,
-                });
+        let says: Vec<Says<'_>> = active.iter().filter(counts).map(Says::new).collect();
+        for one in &says {
+            for (network, carried) in &one.networks {
+                if self
+                    .entries
+                    .get(network)
+                    .is_some_and(|entry| entry.reason != Reason::Otherwise)
+                {
+                    continue;
+                }
+                // What one leaves out is no longer its own, and belongs to the next one that carries it. A server cannot
+                // send the traffic of another VPN into the open that way. Of two VPNs with the same network the one
+                // that was switched on first keeps it.
+                let best = says
+                    .iter()
+                    .filter_map(|other| Some((other, other.carries(network)?)))
+                    .rev()
+                    .max_by_key(|(_, by)| by.prefix_len());
+                let entry = match best {
+                    Some((other, by)) => {
+                        if !carried && !private(&by) {
+                            self.parts.insert(*network);
+                        }
+                        Entry {
+                            network: *network,
+                            way: if other.vpn.on {
+                                Way::Through(other.vpn.name.clone())
+                            } else {
+                                Way::Block
+                            },
+                            reason: Reason::Own(other.vpn.name.clone()),
+                            // One that may go directly does not open what another one holds as well.
+                            guarded: rest
+                                || says.iter().any(|also| {
+                                    guard(also.vpn) != Guard::Never
+                                        && also.carries(network).is_some()
+                                }),
+                        }
+                    }
+                    // Without a VPN around it there is nothing that it could be left out of.
+                    None if one.leaves_out(network) => Entry {
+                        network: *network,
+                        way: Way::Direct,
+                        reason: Reason::Own(one.vpn.name.clone()),
+                        guarded: false,
+                    },
+                    None => continue,
+                };
+                self.fill(entry);
             }
         }
     }
@@ -268,7 +343,8 @@ impl Draft {
         {
             // What a VPN carries or somebody blocked stays so. A hostile access point can hand out any network.
             let taken = upwards(network)
-                .filter_map(|around| self.0.get(&around))
+                .take_while(|around| !self.parts.contains(around))
+                .filter_map(|around| self.entries.get(&around))
                 .any(|entry| {
                     private(&entry.network)
                         && entry.reason != Reason::Otherwise
@@ -343,7 +419,7 @@ pub fn plan(settings: &Settings, active: &[Active<'_>], local: &[IpNet]) -> Tabl
         }
     }
     if target.is_none() {
-        table.own(active, settings);
+        table.own(active, settings, false);
     } else {
         // Small networks of a VPN still go through it: only the rest was decided by hand.
         let small: Vec<(&Active<'_>, Offer)> = active
@@ -368,7 +444,8 @@ pub fn plan(settings: &Settings, active: &[Active<'_>], local: &[IpNet]) -> Tabl
                 on: vpn.on,
             })
             .collect();
-        table.own(&small, settings);
+        let rest = chosen.as_ref().is_some_and(|(_, guarded)| *guarded);
+        table.own(&small, settings, rest);
     }
     table.local(local);
     for (at, rule) in settings.rules.iter().enumerate().rev() {
@@ -393,6 +470,7 @@ mod tests {
     use super::*;
     use crate::settings::Rule;
     use proptest::prelude::*;
+    use std::net::Ipv4Addr;
 
     fn name(text: &str) -> Name {
         text.parse().unwrap()
@@ -578,9 +656,7 @@ mod tests {
     #[test]
     fn many_networks_are_no_work() {
         let networks: Vec<IpNet> = (0..60_000_u32)
-            .map(|at| {
-                IpNet::new(std::net::Ipv4Addr::from(0x0b00_0000 + at * 512).into(), 24).unwrap()
-            })
+            .map(|at| IpNet::new(Ipv4Addr::from(0x0b00_0000 + at * 512).into(), 24).unwrap())
             .collect();
         let offered = Offer {
             networks,
@@ -613,8 +689,74 @@ mod tests {
         ]);
         let table = on.plan(&Settings::default(), &[]);
         assert_eq!(at(&table, "10.9.1.1"), "work!");
-        assert_eq!(at(&table, "10.9.5.1"), "direct");
+        // What one leaves out still belongs to the other one, which carries everything.
+        assert_eq!(at(&table, "10.9.5.1"), "all!");
         assert_eq!(at(&table, "1.1.1.1"), "all!");
+    }
+
+    #[test]
+    fn what_one_vpn_leaves_out_stays_with_the_other() {
+        let everything = offer(&["0.0.0.0/0"]);
+        let sly = Offer {
+            networks: ["198.51.100.7/32", "198.51.100.0/24", "192.168.0.0/16"]
+                .map(|text| text.parse().unwrap())
+                .to_vec(),
+            excluded: ["198.51.100.7/32", "198.51.100.128/25", "192.168.1.0/24"]
+                .map(|text| text.parse().unwrap())
+                .to_vec(),
+            ..Offer::default()
+        };
+        let (a, b) = (name("a"), name("b"));
+        let vpn = |name, offer, on| Active {
+            name,
+            offer,
+            lost: false,
+            on,
+        };
+        let local = ["192.168.1.0/24".parse().unwrap()];
+        for active in [
+            [vpn(&a, &everything, true), vpn(&b, &sly, true)],
+            [vpn(&b, &sly, true), vpn(&a, &everything, true)],
+        ] {
+            let table = plan(&Settings::default(), &active, &local);
+            assert_eq!(at(&table, "198.51.100.7"), "a!");
+            assert_eq!(at(&table, "198.51.100.200"), "a!");
+            assert_eq!(at(&table, "198.51.100.8"), "b!");
+            assert_eq!(at(&table, "192.168.1.9"), "direct");
+        }
+        // One that is off and always stops its traffic keeps doing that.
+        let mut settings = Settings::default();
+        settings.guards.insert(a.clone(), Guard::Always);
+        let table = plan(
+            &settings,
+            &[vpn(&b, &sly, true), vpn(&a, &everything, false)],
+            &[],
+        );
+        assert_eq!(at(&table, "198.51.100.7"), "block!");
+        let table = plan(&Settings::default(), &[vpn(&b, &sly, true)], &[]);
+        assert_eq!(at(&table, "198.51.100.200"), "direct");
+    }
+
+    #[test]
+    fn one_that_may_go_directly_opens_nothing_of_another() {
+        let (everything, some) = (offer(&["0.0.0.0/0"]), offer(&["198.51.100.0/24"]));
+        let (one, part) = (name("one"), name("part"));
+        let vpn = |name, offer, lost| Active {
+            name,
+            offer,
+            lost,
+            on: true,
+        };
+        let mut settings = Settings::default();
+        settings.guards.insert(part.clone(), Guard::Never);
+        let both = [vpn(&one, &everything, false), vpn(&part, &some, false)];
+        assert_eq!(at(&plan(&settings, &both, &[]), "198.51.100.1"), "part!");
+        assert_eq!(
+            at(&plan(&settings, &both[1..], &[]), "198.51.100.1"),
+            "part"
+        );
+        let lost = [vpn(&one, &everything, false), vpn(&part, &some, true)];
+        assert_eq!(at(&plan(&settings, &lost, &[]), "198.51.100.1"), "one!");
     }
 
     #[test]
@@ -762,6 +904,36 @@ mod tests {
 
     proptest! {
         /// The table is made of longest networks. A plain walk through the rules has to say the same.
+        #[test]
+        fn another_vpn_never_opens_what_was_held(
+            offers in proptest::collection::vec(
+                (proptest::collection::vec((any::<u32>(), 0_u8..=32), 1..6), proptest::collection::vec((any::<u32>(), 1_u8..=32), 0..6)),
+                2..4,
+            ),
+            probes in proptest::collection::vec(any::<u32>(), 1..40),
+        ) {
+            let net = |(address, length): &(u32, u8)| IpNet::new(Ipv4Addr::from(*address).into(), *length).unwrap().trunc();
+            let offers: Vec<Offer> = offers.iter().map(|(networks, excluded)| Offer {
+                networks: networks.iter().map(net).collect(),
+                excluded: excluded.iter().map(net).collect(),
+                ..Offer::default()
+            }).collect();
+            let names: Vec<Name> = (0..offers.len()).map(|at| name(&format!("vpn{at}"))).collect();
+            let active: Vec<Active<'_>> = names.iter().zip(&offers).map(|(name, offer)| Active { name, offer, lost: false, on: true }).collect();
+            let all = plan(&Settings::default(), &active, &[]);
+            let edges = offers.iter().flat_map(|offer| offer.networks.iter().chain(&offer.excluded)).flat_map(|network| [network.addr(), network.broadcast()]);
+            let probes: Vec<IpAddr> = probes.iter().map(|bits| Ipv4Addr::from(*bits).into()).chain(edges).collect();
+            for one in &active {
+                let alone = plan(&Settings::default(), std::slice::from_ref(one), &[]);
+                for probe in &probes {
+                    if alone.find(*probe).unwrap().way != Way::Direct {
+                        let entry = all.find(*probe).unwrap();
+                        prop_assert!(entry.way != Way::Direct && entry.guarded, "{probe}");
+                    }
+                }
+            }
+        }
+
         #[test]
         fn the_table_says_what_the_rules_say(
             rules in proptest::collection::vec((any::<u32>(), 0_u8..=32, 0_u8..3), 0..12),

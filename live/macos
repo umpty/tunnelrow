@@ -7,7 +7,7 @@ set -uo pipefail
 program=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 internet=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
 work=$(mktemp -d)
-SECRET=$(openssl rand -hex 8) PASSWORD=$(openssl rand -hex 8)
+SECRET=$(od -An -N8 -tx8 /dev/urandom | tr -d " ") PASSWORD=$(od -An -N8 -tx8 /dev/urandom | tr -d " ")
 failed=0
 installed=/Library/PrivilegedHelperTools/tunnelrow
 old=$(route -n get default | awk '$1 == "gateway:" { print $2 }')
@@ -88,7 +88,7 @@ sudo ifconfig feth0 inet 10.77.0.2/24 up
 sudo ifconfig feth0 inet6 2001:db8::2 prefixlen 64
 sudo ifconfig feth1 up
 mkfifo "$work/orders"
-sudo env SECRET="$SECRET" PASSWORD="$PASSWORD" "$internet" feth1 "$work/open.ovpn" < "$work/orders" > "$work/wire" 2>&1 &
+sudo env SECRET="$SECRET" PASSWORD="$PASSWORD" "$internet" feth1 < "$work/orders" > "$work/wire" 2>&1 &
 exec 3> "$work/orders"
 sudo route -qn delete default > /dev/null
 sudo route -qn add default 10.77.0.1 > /dev/null
@@ -120,6 +120,7 @@ tr import "$work"/*.conf > /dev/null 2>&1
 tr on one
 is "goes out at the server" 203.0.113.1 "$(get 198.51.100.1)"
 watch_wire
+is "nothing is wrong" null "$(tr --json status | python3 -c 'import json, sys; print(json.dumps(json.load(sys.stdin)["problem"]))')"
 is "names are looked up inside" 203.0.113.1 "$(get web.example.com)"
 is "IPv6 does not go around a VPN without it" nothing "$(get '[2001:db8:f::1]')"
 bound() { python3 -c "import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(1); s.setsockopt(0, 25, socket.if_nametoindex('feth0')); s.sendto(b'x', ('$1', $2)); print(s.recv(99).decode())" 2> /dev/null || echo nothing; }
@@ -170,11 +171,11 @@ is "goes directly again" 10.77.0.2 "$(get 198.51.100.1)"
 is "names are looked up directly again" 10.77.0.2 "$(get web.example.com)"
 tr on one
 crash
+is "without the service it names the way back" 1 "$(tr status 2>&1 | grep -c 'sudo tunnelrow service repair')"
 sudo "$program" service repair
 same "the network is as before after a repair without the service"
 sudo mv "$installed.away" "$installed"
-sudo launchctl kickstart system/io.github.umpty.tunnelrow
-for _ in {1..50}; do ! tr status > /dev/null 2>&1 || break; sleep 0.1; done
+sudo "$program" service install
 tr off --all
 
 echo "== a VPN that may be passed by"
@@ -285,31 +286,6 @@ is "the default route and the DNS stay as they were" "" "$(default | diff "$work
 tr off split
 is "no secret is in the log" 0 "$(grep -c -e "$SECRET" -e "$PASSWORD" /Library/Logs/tunnelrow.log || true)"
 
-echo "== OpenVPN"
-tr import "$work/open.ovpn" > "$work/said" 2>&1
-is "a script in the file is named" 1 "$(grep -c 'a script, never run: up' "$work/said")"
-tr on open
-is "goes out at its server" 203.0.115.1 "$(get 198.51.100.1)"
-is "names are looked up inside" 203.0.115.1 "$(get web.example.com)"
-is "a large file comes through" 5000000 "$(size 198.51.100.1/size/5000000)"
-is "what the server says is read without rights" nobody "$(ps -axo user=,command= | awk '/service [s]peak/ { print $1 }')"
-order "off 203.0.115.1"
-watch_wire
-sleep 12
-is "traffic stops when its server is gone" nothing "$(get 198.51.100.1 2)"
-sudo pkill -9 -f 'service speak'
-sleep 1
-is "also when its process dies" nothing "$(get 198.51.100.1 2)"
-is "nothing leaked" 0 "$(leaked '> 203.0.115.1 17')"
-order "on 203.0.115.1"
-tr on open
-is "until somebody starts it again" 203.0.115.1 "$(get 198.51.100.1)"
-tr off --all
-tr chain add mixed one open
-tr on mixed
-is "it goes through another one" 203.0.115.1 "$(get 198.51.100.1)"
-tr off --all
-
 echo "== the service stops and starts as for an update"
 # Sends all the time, as programs do that were there before the VPN: over the table, and past it at the network card.
 send_all_the_time() {
@@ -391,6 +367,18 @@ is "and the rule is still there" 1 "$(sudo pfctl -s nat 2> /dev/null | grep -c 1
 awk '/^anchor/ { print "pass out quick all" } { print }' /etc/pf.conf | sudo pfctl -f - 2> /dev/null
 is "so it is with a rule that lets everything pass" 1 "$(tr on one 2>&1 | grep -c 'lets traffic pass before')"
 sudo pfctl -f /etc/pf.conf 2> /dev/null
+tr on one
+awk '/^anchor/ { print "pass out quick proto tcp to 198.51.100.9" } { print }' /etc/pf.conf | sudo pfctl -f - 2> /dev/null
+sudo launchctl kickstart -k system/io.github.umpty.tunnelrow
+wait_for 203.0.113.1
+is "a rule that lets something pass does not take the way into the VPN away" 203.0.113.1 "$(get 198.51.100.1)"
+is "and it is said" 1 "$(tr status 2>&1 | grep -c 'lets traffic pass before')"
+sleep 5
+is "and nothing is said to be put back" false "$(tr --json status | python3 -c 'import json, sys; print(str(json.load(sys.stdin)["disturbed"]).lower())')"
+sudo pfctl -f /etc/pf.conf 2> /dev/null
+sleep 6
+is "it is over when the owner takes the rule away" 0 "$(tr status 2>&1 | grep -c 'lets traffic pass before')"
+tr off --all
 sudo pfctl -F all 2> /dev/null
 tr on one
 is "an empty packet filter is filled" 203.0.113.1 "$(get 198.51.100.1)"
@@ -414,8 +402,41 @@ tr off --all
 
 echo "== servers by name"
 tr chain add named one-name two-name
-tr on named
+order "off 203.0.113.1"
+# Asks for the same name all the time, as root, at the DNS servers of this network.
+sudo python3 - $(scutil --dns | awk '/nameserver/ { print $3 }' | grep -v : | sort -u) << 'END' &
+import socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(0, 25, socket.if_nametoindex("feth0"))
+s.bind(("", 7777))
+while True:
+    for to in sys.argv[1:]:
+        try: s.sendto(b"\0\1\1\0\0\1\0\0\0\0\0\0\3one\7example\3com\0\0\1\0\1", (to, 53))
+        except OSError: pass
+    time.sleep(0.01)
+END
+watch_wire
+sleep 1
+is "the watcher sees another program ask" yes "$([ "$(leaked 'nothing' 2> /dev/null | tail -1)" -gt 0 ] && sed -n '/^cleared$/h; /^cleared$/!H; ${x;p;}' "$work/wire" | grep -q 'from 7777' && echo yes)"
+asked() { sed -n '/^cleared$/h; /^cleared$/!H; ${x;p;}' "$work/wire" | grep 'example.com from'; }
+watch_wire
+tr on named --no-wait
+sleep 1
+is "the service asks for the name of its server" yes "$(asked | grep -v 'from 7777' | grep -q 'one.example.com' && echo yes)"
+watch_wire
+sleep 5
+is "the same question of another program does not leave meanwhile, nor another name" 0 "$(asked | grep -c -e 'from 7777' -e two)"
+order "on 203.0.113.1"
+wait_for 203.0.114.1
 is "goes out at the last" 203.0.114.1 "$(get 198.51.100.1)"
+sleep 1
+watch_wire
+sleep 2
+is "nobody asks outside once it is connected" 0 "$(asked | wc -l | awk '{ print $1 }')"
+is "and there is no way for it" 0 "$(sudo pfctl -a com.apple/tunnelrow -s rules 2> /dev/null | grep -c '^pass.*port = [d5][o3]')"
+sudo pkill -f "python3 -"
+tr off --all
+tr on named
 
 echo "== another network"
 sudo ifconfig feth0 inet 10.77.0.2 delete
@@ -432,6 +453,16 @@ sudo route -qn add default 10.77.0.1 > /dev/null
 sleep 2
 wait_for 203.0.114.1
 is "it goes on when the same address comes back" 203.0.114.1 "$(get 198.51.100.1)"
+echo "== a new version over it"
+watch_wire
+( while [ ! -e "$work/done" ]; do get 198.51.100.1 1 >> "$work/seen"; echo >> "$work/seen"; done ) &
+sudo "$program" service install
+wait_for 203.0.114.1
+touch "$work/done"
+is "it is on again" 203.0.114.1 "$(get 198.51.100.1)"
+# The service itself has to ask the network where its server is.
+is "nothing leaked meanwhile" 0 "$(leaked '> 203[.]0[.]113[.]1 17$|17 one[.]example[.]com from [0-9]+$')"
+is "nobody was answered directly" 0 "$(grep -c 10.77.0 "$work/seen" || true)"
 tr off --all
 tr on one two
 is "both are on" 203.0.113.1 "$(get 198.51.100.1)"
@@ -440,6 +471,8 @@ is "uninstalling with VPNs on gives the network back" 10.77.0.9 "$(get 198.51.10
 sudo "$program" service install
 tr off --all
 is "no interface is left" "" "$(ifconfig | grep -F 198.18.53. || true)"
+tr on one two
+is "both are on" 203.0.113.1 "$(get 198.51.100.1)"
 sudo "$program" service uninstall
 is "nothing of it is left" "" "$(ls -d "$installed" /Library/LaunchDaemons/io.github.umpty.tunnelrow.plist /var/run/tunnelrow/control 2> /dev/null)"
 is "no rule of it is left" "" "$(sudo pfctl -a com.apple/tunnelrow -s rules 2> /dev/null)"

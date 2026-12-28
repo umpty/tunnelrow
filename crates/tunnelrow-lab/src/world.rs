@@ -10,11 +10,9 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 use tunnelrow_core::packet::{self, End, Kind, UDP};
-use tunnelrow_openvpn::lab as openvpn;
 
 pub const WHO: u16 = 7;
 pub const PORT: u16 = 51_820;
-pub const OPENVPN: u16 = 1194;
 const DNS: u16 = 53;
 const MOST: usize = 2048;
 
@@ -31,7 +29,6 @@ pub fn keys(seed: u8) -> (String, String) {
 
 enum Tunnel {
     WireGuard(Box<Tunn>),
-    OpenVpn(Box<openvpn::Server>),
     L2tp(Box<Gateway>),
 }
 
@@ -39,7 +36,6 @@ impl Tunnel {
     fn listens(&self, port: u16) -> bool {
         match self {
             Self::WireGuard(_) => port == PORT,
-            Self::OpenVpn(_) => port == OPENVPN,
             Self::L2tp(_) => matches!(port, 500 | 4500),
         }
     }
@@ -154,28 +150,6 @@ impl World {
         back
     }
 
-    /// Adds a server of `OpenVPN`. Gives the file for its client.
-    pub fn openvpn(&mut self, address: &str, client: &str, push: &str) -> String {
-        let papers = openvpn::Papers::new("server.example");
-        let server = openvpn::Server::new(&openvpn::Setup {
-            certificate: &papers.certificate,
-            key: &papers.key,
-            hidden: None,
-            push,
-        });
-        self.servers.push(Server {
-            tunnel: Tunnel::OpenVpn(Box::new(server)),
-            addresses: addresses(&[address]),
-            clients: addresses(&[client]),
-            peer: None,
-            awake: true,
-        });
-        format!(
-            "client\ndev tun\nremote {address} {OPENVPN} udp\nremote-cert-tls server\nup /usr/bin/false\n<ca>\n{}</ca>\n",
-            papers.authority
-        )
-    }
-
     pub fn name(&mut self, name: &str, address: &str) {
         self.names
             .insert(name.to_owned(), address.parse().expect("an address"));
@@ -288,10 +262,6 @@ impl World {
                 TunnResult::WriteToNetwork(data) => vec![(PORT, data.to_vec())],
                 _ => Vec::new(),
             },
-            Tunnel::OpenVpn(server) => {
-                let data = server.send(bytes);
-                data.map(|data| (OPENVPN, data)).into_iter().collect()
-            }
             Tunnel::L2tp(gateway) => gateway.enter(bytes).datagrams,
         };
         for (port, data) in datagrams {
@@ -315,18 +285,6 @@ impl World {
         back: &mut Vec<Vec<u8>>,
     ) {
         let mut buffer = [0; MOST];
-        if let Tunnel::OpenVpn(server) = &mut self.servers[at].tunnel {
-            let answers = server.take(&data);
-            let packets = std::mem::take(&mut server.packets);
-            self.servers[at].peer = Some(peer);
-            for answer in answers {
-                self.answer(at, OPENVPN, &answer, back);
-            }
-            for packet in packets {
-                self.leave_server(at, packet, back);
-            }
-            return;
-        }
         loop {
             let Tunnel::WireGuard(tunnel) = &mut self.servers[at].tunnel else {
                 return;

@@ -169,7 +169,7 @@ impl Engine {
             .map(|server| headers(*server))
             .max()
             .unwrap_or(0)
-            + adapter.overhead();
+            .saturating_add(adapter.overhead());
         let room = mtu.saturating_sub(most);
         let room = room - room % adapter.step().max(1);
         let mtu = offer.mtu.map_or(room, |wanted| wanted.min(room));
@@ -287,6 +287,11 @@ impl Engine {
     pub fn weak(&self, id: Id) -> bool {
         let tunnel = self.tunnels.get(&id);
         tunnel.is_some_and(|tunnel| tunnel.adapter.weak())
+    }
+
+    pub fn unproven(&self, id: Id) -> bool {
+        let tunnel = self.tunnels.get(&id);
+        tunnel.is_some_and(|tunnel| tunnel.adapter.unproven())
     }
 
     pub fn traffic(&self, id: Id) -> Option<Traffic> {

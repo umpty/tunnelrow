@@ -1,6 +1,6 @@
 //! Linux: a routing table of our own, nftables, and systemd-resolved or `/etc/resolv.conf`.
 
-use crate::arrange::{Arrangement, Dns, Questions, SystemError};
+use crate::arrange::{Arrangement, Dns, Holds, Questions, SystemError};
 use crate::command::{find, run};
 use crate::firewall::{self, MARK, TABLE};
 use crate::journal::{Journal, Resolv};
@@ -20,7 +20,14 @@ use tunnelrow_core::plan::Way;
 const SERVERS: &str = "5280";
 const OURS: &str = "5290";
 const RESOLV: &str = "/etc/resolv.conf";
+/// The first line of our own text for that file.
+const HEAD: &str = "# made by tunnelrow, which puts the earlier text back\n";
+/// Before each line of the earlier text, which our own carries with it. So it is never lost before ours is.
+const KEPT: &str = "#| ";
 const FAMILIES: [&str; 2] = ["-4", "-6"];
+/// Said about our rules and routes when they are made. systemd-networkd takes away all others that it does not know,
+/// whenever it starts.
+const KEEP: &str = "kernel";
 
 pub struct System {
     interface: String,
@@ -28,8 +35,10 @@ pub struct System {
     routes: BTreeSet<String>,
     /// The table of the firewall as the system shows it right after it was made.
     guard: Option<String>,
+    guards: bool,
     rules: BTreeSet<Vec<String>>,
-    dns: Option<Dns>,
+    /// What was asked for, and whether systemd-resolved was there to hear it.
+    dns: Option<(Option<Dns>, bool)>,
 }
 
 fn json(arguments: &[&str]) -> Vec<Value> {
@@ -45,6 +54,16 @@ fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 fn has_six(interface: &str) -> bool {
     let off = format!("/proc/sys/net/ipv6/conf/{interface}/disable_ipv6");
     fs::read_to_string(off).is_ok_and(|off| off.trim() == "0")
+}
+
+/// Whether the system checks senders strictly. The highest value of the two counts.
+fn is_strict(interface: &str) -> bool {
+    let read = |name: &str| {
+        let file = format!("/proc/sys/net/ipv4/conf/{name}/rp_filter");
+        let text = fs::read_to_string(file).ok()?;
+        text.trim().parse::<u8>().ok()
+    };
+    read("all").max(read(interface)) == Some(1)
 }
 
 /// More of them take too long to make.
@@ -73,6 +92,7 @@ pub fn link(own: Option<&str>) -> Link {
         .find_map(|route| text(route, "dev"))
         .map(str::to_owned);
     let mut link = Link {
+        strict: interface.as_deref().is_some_and(is_strict),
         gateway4: gateway(&four),
         gateway6: gateway(&six),
         mtu: USUAL_MTU,
@@ -153,6 +173,10 @@ fn resolved() -> bool {
 
 /// True when programs that read the usual file do not come to systemd-resolved by that.
 fn file_counts() -> bool {
+    // When the machine starts, the file it leads to can come after us.
+    if fs::read_link(RESOLV).is_ok_and(|to| to.to_string_lossy().contains("systemd/resolve")) {
+        return false;
+    }
     !resolved()
         || !fs::canonicalize(RESOLV).is_ok_and(|path| path.starts_with("/run/systemd/resolve"))
             && !fs::read_to_string(RESOLV).is_ok_and(|text| {
@@ -167,7 +191,11 @@ fn file_counts() -> bool {
 }
 
 /// The routes in our table. A network that goes directly is thrown back to the other tables.
-fn routes(arrangement: &Arrangement, interface: &str, six: bool) -> BTreeSet<String> {
+///
+/// So is the gateway of IPv4 itself when the system checks senders strictly. It otherwise takes a question of the
+/// gateway about who has our address for a false one, stays silent, and is soon not reached any more.
+/// The firewall still stops what programs send to it.
+fn routes(arrangement: &Arrangement, interface: &str, six: bool, link: &Link) -> BTreeSet<String> {
     let table = &arrangement.table;
     let mut routes = BTreeSet::new();
     for entry in table.entries() {
@@ -180,6 +208,11 @@ fn routes(arrangement: &Arrangement, interface: &str, six: bool) -> BTreeSet<Str
         } else if around.is_some_and(|around| *around != Way::Direct) {
             routes.insert(format!("throw {}", entry.network));
         }
+    }
+    if let Some((gateway, _)) = link.router_in(table) {
+        let network = IpNet::from(gateway);
+        routes.remove(&format!("{network} dev {interface}"));
+        routes.insert(format!("throw {network}"));
     }
     routes
 }
@@ -238,6 +271,7 @@ impl System {
             journal,
             routes: BTreeSet::new(),
             guard: None,
+            guards: false,
             rules: BTreeSet::new(),
             dns: None,
         }
@@ -294,31 +328,61 @@ impl System {
         Ok(())
     }
 
+    /// The interface is only known once there is one, and the guard does not wait for that.
+    pub fn lead_into(&mut self, interface: &str) {
+        interface.clone_into(&mut self.interface);
+    }
+
+    /// True while the firewall holds something back.
+    pub fn guards(&self) -> bool {
+        self.guards
+    }
+
+    /// Stops what may not leave, and nothing else. It comes before everything, also before the journal: whoever comes
+    /// after us finds the firewall itself.
+    pub fn hold(&mut self, arrangement: &Arrangement, _: &Link) -> Result<(), SystemError> {
+        if !firewall::needed(arrangement) {
+            return Ok(());
+        }
+        run(
+            "nft",
+            &["-f", "-"],
+            Some(&firewall::nft(arrangement, &self.interface)),
+        )?;
+        self.guards = true;
+        self.guard = Some(listed()?);
+        self.journal.update(|changes| changes.firewall = true);
+        Ok(())
+    }
+
     /// Makes the system look like this. The guard is first, so that nothing leaves in between.
-    pub fn apply(&mut self, arrangement: &Arrangement, _: &Link) -> Result<(), SystemError> {
-        let file = |error| SystemError::File("the journal", error);
+    pub fn apply(&mut self, arrangement: &Arrangement, link: &Link) -> Result<(), SystemError> {
         if arrangement.table.entries().len() > MOST_ROUTES {
             return Err(SystemError::Unable(format!(
                 "more than {MOST_ROUTES} networks at once"
             )));
         }
-        self.journal
-            .update(|changes| changes.firewall = true)
-            .map_err(file)?;
-        if firewall::needed(arrangement) {
-            run(
-                "nft",
-                &["-f", "-"],
-                Some(&firewall::nft(arrangement, &self.interface)),
-            )?;
-            self.guard = listed();
+        self.hold(arrangement, link)?;
+        self.lead(arrangement, link)?;
+        self.answer(arrangement.dns.as_ref())?;
+        if !firewall::needed(arrangement) {
+            self.guard = None;
+            clear_firewall()?;
+            self.guards = false;
+            self.journal.update(|changes| changes.firewall = false);
         }
+        self.journal
+            .check()
+            .map_err(|error| SystemError::File("the journal", error))
+    }
+
+    fn lead(&mut self, arrangement: &Arrangement, link: &Link) -> Result<(), SystemError> {
         self.address(arrangement.mtu)?;
         let six = has_six(&self.interface) && arrangement.mtu >= 1280;
-        let wanted = routes(arrangement, &self.interface, six);
+        let wanted = routes(arrangement, &self.interface, six, link);
         let mut batch = String::new();
         for route in wanted.iter().filter(|route| !self.routes.contains(*route)) {
-            let _ = writeln!(batch, "route replace {route} table {OURS}");
+            let _ = writeln!(batch, "route replace {route} table {OURS} proto {KEEP}");
         }
         for route in self.routes.iter().filter(|route| !wanted.contains(*route)) {
             // One that changed between "throw" and ours was replaced already.
@@ -338,13 +402,7 @@ impl System {
             run("ip", &["-batch", "-"], Some(&batch))?;
         }
         self.routes = wanted;
-        self.point(&rules(arrangement, six))?;
-        self.answer(arrangement.dns.as_ref())?;
-        if !firewall::needed(arrangement) {
-            self.guard = None;
-            clear_firewall()?;
-        }
-        Ok(())
+        self.point(&rules(arrangement, six))
     }
 
     fn point(&mut self, wanted: &BTreeSet<Vec<String>>) -> Result<(), SystemError> {
@@ -354,14 +412,14 @@ impl System {
             run("ip", &arguments, None)
         };
         let both = wanted.union(&self.rules).cloned().collect();
-        self.journal
-            .update(|changes| changes.rules = both)
-            .map_err(|error| SystemError::File("the journal", error))?;
+        self.journal.update(|changes| changes.rules = both);
         // Each is remembered at once, so that a second try after a failure does not add it twice.
         for rule in wanted.difference(&self.rules).cloned().collect::<Vec<_>>() {
             // One that is there already would be a second one.
             let _ = act("delete", &rule);
-            act("add", &rule)?;
+            let mut kept = rule.clone();
+            kept.extend(["protocol", KEEP].map(str::to_owned));
+            act("add", &kept)?;
             self.rules.insert(rule);
         }
         for rule in self.rules.difference(wanted).cloned().collect::<Vec<_>>() {
@@ -369,16 +427,17 @@ impl System {
             self.rules.remove(&rule);
         }
         let left = self.rules.iter().cloned().collect();
-        self.journal
-            .update(|changes| changes.rules = left)
-            .map_err(|error| SystemError::File("the journal", error))
+        self.journal.update(|changes| changes.rules = left);
+        Ok(())
     }
 
     fn answer(&mut self, dns: Option<&Dns>) -> Result<(), SystemError> {
-        if self.dns.as_ref() == dns && self.holds_resolv() {
+        let resolved = resolved();
+        let asked = Some((dns.cloned(), resolved));
+        if self.dns == asked && self.holds_resolv() {
             return Ok(());
         }
-        if resolved() {
+        if resolved {
             match dns {
                 None => drop(run("resolvectl", &["revert", &self.interface], None)?),
                 Some(dns) => {
@@ -405,50 +464,39 @@ impl System {
                 }
             }
         }
-        if self.journal.changes.resolv.is_some() || file_counts() {
+        if is_ours() || file_counts() {
             match dns.filter(|dns| dns.questions == Questions::All) {
                 Some(dns) => self.take_resolv(dns)?,
                 None => give_back_resolv(&mut self.journal)?,
             }
         }
-        self.dns = dns.cloned();
+        self.dns = asked;
         Ok(())
     }
 
     /// False when another program wrote its own DNS servers over ours, as one for a new network does.
     fn holds_resolv(&self) -> bool {
-        let ours = self
-            .journal
-            .changes
-            .resolv
-            .as_ref()
-            .map(|resolv| &resolv.ours);
-        ours.is_none_or(|ours| fs::read_to_string(RESOLV).is_ok_and(|now| now == *ours))
+        match &self.journal.changes.resolv {
+            Some(resolv) => fs::read_to_string(RESOLV).is_ok_and(|now| now == resolv.ours),
+            None => !is_ours(),
+        }
     }
 
-    /// Writes into the file itself: it can be a link, or the one file that a container has.
     fn take_resolv(&mut self, dns: &Dns) -> Result<(), SystemError> {
         let file = |error| SystemError::File(RESOLV, error);
-        give_back_resolv(&mut self.journal)?;
-        let before = fs::read_to_string(RESOLV).map_err(file)?;
-        let mut ours = String::from("# made by tunnelrow, which puts the earlier text back\n");
-        for server in &dns.servers {
-            let _ = writeln!(ours, "nameserver {server}");
-        }
-        for line in before
-            .lines()
-            .filter(|line| line.starts_with("search") || line.starts_with("options"))
-        {
-            let _ = writeln!(ours, "{line}");
-        }
-        let change = Resolv {
+        let now = fs::read_to_string(RESOLV).map_err(file)?;
+        let before = earlier(&now, self.journal.changes.resolv.as_ref());
+        let ours = ours(dns, before.as_deref());
+        // Without the earlier text there is nothing to remember. Ours is never taken for it.
+        let change = before.map(|before| Resolv {
             before,
             ours: ours.clone(),
-        };
-        self.journal
-            .update(|changes| changes.resolv = Some(change))
-            .map_err(|error| SystemError::File("the journal", error))?;
-        fs::write(RESOLV, ours).map_err(file)
+        });
+        self.journal.update(|changes| changes.resolv = change);
+        overwrite(&ours).map_err(|error| {
+            let _ = overwrite(&now);
+            file(error)
+        })
     }
 
     /// True when questions about single domains can be sent to a VPN.
@@ -456,10 +504,12 @@ impl System {
         resolved()
     }
 
-    /// False when another program took something of it away. The next arrangement puts it back.
-    pub fn holds(&mut self) -> bool {
-        let holds = self.guard.is_none() || self.guard == listed();
-        let rules = FAMILIES
+    /// Whether all of it is still there. The next arrangement puts back what is not.
+    pub fn holds(&mut self) -> Holds {
+        if self.guard.is_some() && self.guard != listed().ok() {
+            return Holds::Open;
+        }
+        let leads = FAMILIES
             .iter()
             .filter(|family| self.rules.iter().any(|rule| rule[0] == **family))
             .all(|family| {
@@ -469,10 +519,19 @@ impl System {
                         .is_some_and(|pref| pref.to_string() == OURS)
                 })
             });
-        if !rules {
+        if !leads {
             self.rules.clear();
+            return Holds::Unled;
         }
-        holds && rules && self.holds_resolv()
+        let heard = self
+            .dns
+            .as_ref()
+            .is_none_or(|(_, then)| *then == resolved());
+        if heard && self.holds_resolv() {
+            Holds::All
+        } else {
+            Holds::Again
+        }
     }
 
     /// The rules and routes name no address of this machine.
@@ -499,18 +558,17 @@ impl System {
 }
 
 /// The table of the firewall as it is now.
-fn listed() -> Option<String> {
-    run(
+fn listed() -> Result<String, SystemError> {
+    Ok(run(
         "nft",
         &["--stateless", "list", "table", "inet", TABLE],
         None,
-    )
-    .ok()
+    )?)
 }
 
 /// True when a firewall of ours is there, whoever knows of it.
 pub fn has_guard() -> bool {
-    listed().is_some()
+    listed().is_ok()
 }
 
 fn clear_firewall() -> Result<(), SystemError> {
@@ -524,54 +582,236 @@ fn clear_firewall() -> Result<(), SystemError> {
     Ok(())
 }
 
-fn give_back_resolv(journal: &mut Journal) -> Result<(), SystemError> {
-    let Some(resolv) = &journal.changes.resolv else {
-        return Ok(());
-    };
-    // Another program wrote its own servers since. Those are newer than what we remember.
-    if fs::read_to_string(RESOLV).is_ok_and(|now| now == resolv.ours) {
-        fs::write(RESOLV, &resolv.before).map_err(|error| SystemError::File(RESOLV, error))?;
+/// Our own text for the file with the DNS servers. The earlier text goes with it as remarks.
+fn ours(dns: &Dns, before: Option<&str>) -> String {
+    let mut ours = String::from(HEAD);
+    for server in &dns.servers {
+        let _ = writeln!(ours, "nameserver {server}");
     }
-    journal
-        .update(|changes| changes.resolv = None)
-        .map_err(|error| SystemError::File("the journal", error))
+    let Some(before) = before else {
+        return ours;
+    };
+    for line in before
+        .lines()
+        .filter(|line| line.starts_with("search") || line.starts_with("options"))
+    {
+        let _ = writeln!(ours, "{line}");
+    }
+    // Also tells whether the last line had an end.
+    for line in before.split('\n') {
+        let _ = writeln!(ours, "{KEPT}{line}");
+    }
+    ours
 }
 
-/// Takes back what an earlier run left behind. `guard` keeps the firewall until a new one replaces it.
+/// A line that sends questions to us, whoever wrote it.
+fn names_us(line: &str) -> bool {
+    line.trim()
+        .strip_prefix("nameserver")
+        .and_then(|address| address.trim().parse().ok())
+        .is_some_and(tunnelrow_core::engine::is_dns)
+}
+
+/// Whether this is our text, or somebody else's with ours in it. Programs save this file and put it back later, and
+/// write lines of their own above or below.
+fn has_ours(text: &str) -> bool {
+    text.lines()
+        .any(|line| line == HEAD.trim_end() || names_us(line))
+}
+
+/// The text of the owner: what is there now when nothing of ours is in it. Otherwise what ours or the journal remembers,
+/// after the lines that others added since.
+fn earlier(now: &str, resolv: Option<&Resolv>) -> Option<String> {
+    if !has_ours(now) {
+        return Some(now.to_owned());
+    }
+    let kept: Vec<&str> = now
+        .split('\n')
+        .filter_map(|line| line.strip_prefix(KEPT))
+        .collect();
+    let before = if kept.is_empty() {
+        resolv
+            .map(|resolv| resolv.before.clone())
+            .filter(|before| !has_ours(before))
+    } else {
+        Some(kept.join("\n"))
+    };
+    let known: BTreeSet<&str> = before.iter().flat_map(|before| before.lines()).collect();
+    let added: Vec<&str> = now
+        .lines()
+        .filter(|line| *line != HEAD.trim_end() && !line.starts_with(KEPT) && !names_us(line))
+        .filter(|line| !known.contains(line))
+        .collect();
+    let answers = added
+        .iter()
+        .any(|line| line.trim_start().starts_with("nameserver"));
+    if before.is_none() && !answers {
+        return None;
+    }
+    let added = added.iter().map(|line| format!("{line}\n"));
+    Some(added.chain(before).collect())
+}
+
+/// Also when it holds letters that are none. The files of systemd-resolved are left to that.
+fn is_ours() -> bool {
+    let theirs = fs::canonicalize(RESOLV).is_ok_and(|path| path.starts_with("/run/systemd"));
+    !theirs && fs::read(RESOLV).is_ok_and(|now| has_ours(&String::from_utf8_lossy(&now)))
+}
+
+/// True when questions still go to us, which has to be only while a VPN wants them.
+pub fn is_asked() -> bool {
+    is_ours()
+}
+
+/// Writes into the file itself: it can be a link, or the one file that a container has. A disk without room can always
+/// take a shorter text this way.
+fn overwrite(text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut file = fs::File::options().write(true).open(RESOLV)?;
+    file.write_all(text.as_bytes())?;
+    file.set_len(text.len() as u64)?;
+    file.sync_all()
+}
+
+fn give_back_resolv(journal: &mut Journal) -> Result<(), SystemError> {
+    // When it is not ours, another program wrote its own servers since. Those are newer than what we remember.
+    if let Ok(now) = fs::read_to_string(RESOLV)
+        && is_ours()
+        && let Some(before) = earlier(&now, journal.changes.resolv.as_ref())
+    {
+        overwrite(&before).map_err(|error| SystemError::File(RESOLV, error))?;
+    }
+    journal.update(|changes| changes.resolv = None);
+    Ok(())
+}
+
+/// Rules for routing that can only be ours, as the tool shows them: our own table, or the way to a server in exactly
+/// the words that we use.
+fn is_our_rule(rule: &str) -> bool {
+    let Some((pref, rest)) = rule.split_once(':') else {
+        return false;
+    };
+    let rest = rest.split_whitespace().collect::<Vec<_>>().join(" ");
+    if pref == OURS {
+        return rest == format!("from all lookup {OURS}");
+    }
+    let Some(way) = rest
+        .strip_prefix("from all ")
+        .and_then(|rest| rest.strip_suffix(" lookup main"))
+        .filter(|_| pref == SERVERS)
+    else {
+        return false;
+    };
+    let words: Vec<&str> = way.split(' ').collect();
+    let protocol = |name: &str| ["udp", "tcp"].contains(&name);
+    let end = |name: &str| ["sport", "dport"].contains(&name);
+    match words[..] {
+        ["fwmark", mark] => mark == format!("{MARK:#x}"),
+        ["to", _, "ipproto", name] => name == "esp",
+        ["to", _, "ipproto", name, port, _] => protocol(name) && end(port),
+        _ => false,
+    }
+}
+
+/// The arguments that take back each rule of ours that is there, whoever knows of it.
+fn our_rules() -> Vec<Vec<String>> {
+    let mut found = Vec::new();
+    for family in FAMILIES {
+        let rules = run("ip", &[family, "rule", "show"], None).unwrap_or_default();
+        for rule in rules.lines().filter(|rule| is_our_rule(rule)) {
+            let Some((pref, rest)) = rule.split_once(':') else {
+                continue;
+            };
+            let words = [family, "rule", "delete", "pref", pref];
+            found.push(
+                words
+                    .into_iter()
+                    .chain(rest.split_whitespace())
+                    .map(str::to_owned)
+                    .collect(),
+            );
+        }
+    }
+    found
+}
+
+/// Routes of ours that do not go away with the interface.
+fn our_throws(family: &str) -> bool {
+    run(
+        "ip",
+        &[family, "route", "show", "table", OURS, "type", "throw"],
+        None,
+    )
+    .is_ok_and(|routes| !routes.trim().is_empty())
+}
+
+/// What is still changed in the system, whatever the journal says. Empty when the machine is as it was.
+pub fn left() -> Vec<String> {
+    let mut left = Vec::new();
+    match run("nft", &["list", "tables", "inet"], None) {
+        Ok(tables)
+            if tables
+                .lines()
+                .any(|line| line.trim() == format!("table inet {TABLE}")) =>
+        {
+            left.push(format!(
+                "the table inet {TABLE} of nftables, which stops traffic"
+            ));
+        }
+        Ok(_) => {}
+        Err(error) => left.push(format!("maybe the table inet {TABLE} of nftables: {error}")),
+    }
+    if !our_rules().is_empty() {
+        left.push(format!("rules for routing (ip rule, {SERVERS} and {OURS})"));
+    }
+    if FAMILIES.iter().any(|family| our_throws(family)) {
+        left.push(format!("routes in the table {OURS}"));
+    }
+    if is_ours() {
+        left.push(format!(
+            "{RESOLV}, which names tunnelrow as DNS server. Its earlier text is lost, so write the DNS server of your network into it"
+        ));
+    }
+    left
+}
+
+/// Takes back what an earlier run left behind, whether the journal names it or not. `guard` keeps the firewall until a
+/// new one replaces it. One thing that fails does not stop the rest.
 pub fn recover(mut journal: Journal, guard: bool) -> Result<Journal, SystemError> {
     let mut first = give_back_resolv(&mut journal);
-    // Only rules that are known to be ours: another program can use the same place.
-    let rules = std::mem::take(&mut journal.changes.rules);
-    for rule in &rules {
-        let mut arguments = vec![rule[0].as_str(), "rule", "delete"];
-        arguments.extend(rule[1..].iter().map(String::as_str));
+    let known = std::mem::take(&mut journal.changes.rules);
+    let known = known.iter().map(|rule| {
+        let mut arguments = vec![rule[0].clone(), "rule".to_owned(), "delete".to_owned()];
+        arguments.extend_from_slice(&rule[1..]);
+        arguments
+    });
+    for rule in known.chain(our_rules()) {
+        let arguments: Vec<&str> = rule.iter().map(String::as_str).collect();
         // Until there is none left: a crash can leave more than one.
         while run("ip", &arguments, None).is_ok() {}
     }
-    if !rules.is_empty() {
-        for family in FAMILIES {
-            let _ = run("ip", &[family, "route", "flush", "table", OURS], None);
-        }
-        let left = FAMILIES.iter().any(|family| {
-            json(&["-j", family, "rule", "show"])
-                .iter()
-                .any(|rule| text(rule, "table") == Some(OURS))
-        });
-        if left && first.is_ok() {
-            first = Err(SystemError::Unable(
-                "routing rules of tunnelrow could not be removed".to_owned(),
-            ));
+    for family in FAMILIES {
+        if our_throws(family) {
+            let _ = run(
+                "ip",
+                &[family, "route", "flush", "table", OURS, "type", "throw"],
+                None,
+            );
         }
     }
-    let saved = journal
-        .save()
-        .map_err(|error| SystemError::File("the journal", error));
-    first = first.and(saved);
-    if !guard {
-        clear_firewall()?;
-        journal
-            .update(|changes| changes.firewall = false)
-            .map_err(|error| SystemError::File("the journal", error))?;
+    if guard {
+        journal.update(|_| {});
+    } else {
+        first = first.and(clear_firewall());
+        let left = left();
+        if left.is_empty() {
+            // Then it does not matter any more what went wrong on the way.
+            first = journal
+                .clear()
+                .map_err(|error| SystemError::File("the journal", error));
+        } else if first.is_ok() {
+            first = Err(SystemError::Left(left));
+        }
     }
     first.map(|()| journal)
 }
@@ -579,6 +819,106 @@ pub fn recover(mut journal: Journal, guard: bool) -> Result<Journal, SystemError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_earlier_text_is_never_ours() {
+        let dns = Dns {
+            servers: vec!["198.18.53.53".parse().unwrap()],
+            questions: Questions::All,
+        };
+        for text in [
+            "",
+            "nameserver 9.9.9.9",
+            "# x\n\nsearch home\nnameserver 9.9.9.9\n",
+        ] {
+            let first = ours(&dns, Some(text));
+            assert_eq!(earlier(&first, None).as_deref(), Some(text));
+            // As when the journal is lost while ours is there.
+            let again = ours(&dns, earlier(&first, None).as_deref());
+            assert_eq!(again, first);
+        }
+        let first = ours(&dns, Some("nameserver 9.9.9.9\n"));
+        for (text, expected) in [
+            // Another program writes above, below or between our lines.
+            (
+                format!("# x\nnameserver 7.7.7.7\n{first}"),
+                Some("# x\nnameserver 7.7.7.7\nnameserver 9.9.9.9\n"),
+            ),
+            (
+                first.replace("53.53\n", "53.53\nnameserver 7.7.7.7\n"),
+                Some("nameserver 7.7.7.7\nnameserver 9.9.9.9\n"),
+            ),
+            // Without our remarks.
+            (
+                "search home\nnameserver 198.18.53.53\nnameserver 7.7.7.7\n".to_owned(),
+                Some("search home\nnameserver 7.7.7.7\n"),
+            ),
+            ("search home\nnameserver 198.18.53.53\n".to_owned(), None),
+        ] {
+            assert!(has_ours(&text));
+            assert_eq!(earlier(&text, None).as_deref(), expected, "{text}");
+        }
+        let old = format!("{HEAD}nameserver 198.18.53.53\n");
+        let resolv = |before: &str| Resolv {
+            before: before.to_owned(),
+            ours: old.clone(),
+        };
+        assert_eq!(
+            earlier(&old, Some(&resolv("nameserver 1.1.1.1"))).as_deref(),
+            Some("nameserver 1.1.1.1")
+        );
+        assert_eq!(earlier(&old, Some(&resolv(&old))), None);
+        assert_eq!(earlier(&old, None), None);
+    }
+
+    #[test]
+    fn the_router_only_stays_out_when_senders_are_checked_strictly() {
+        let name = "work".parse().unwrap();
+        let offer = tunnelrow_core::profile::Offer {
+            networks: vec!["192.168.0.0/16".parse().unwrap()],
+            ..tunnelrow_core::profile::Offer::default()
+        };
+        let work = tunnelrow_core::plan::Active {
+            name: &name,
+            offer: &offer,
+            lost: false,
+            on: true,
+        };
+        let arrangement = Arrangement {
+            table: tunnelrow_core::plan::plan(
+                &tunnelrow_core::settings::Settings::default(),
+                &[work],
+                &[],
+            ),
+            ..Arrangement::default()
+        };
+        let mut link = Link {
+            gateway4: "192.168.7.1".parse().ok(),
+            ..Link::default()
+        };
+        let throw = "throw 192.168.7.1/32";
+        assert!(!routes(&arrangement, "t0", true, &link).contains(throw));
+        link.strict = true;
+        assert!(routes(&arrangement, "t0", true, &link).contains(throw));
+    }
+
+    #[test]
+    fn knows_its_own_rules() {
+        for (rule, is) in [
+            ("5290:\tfrom all lookup 5290", true),
+            ("5290:\tfrom 192.0.2.77 lookup main", false),
+            ("5280:\tfrom all fwmark 0x7472 lookup main", true),
+            ("5280:\tfrom all fwmark 0x1 lookup main", false),
+            (
+                "5280:\tfrom all to 203.0.113.1 ipproto udp dport 51820 lookup main",
+                true,
+            ),
+            ("5280:\tfrom all to 203.0.113.1 lookup main", false),
+            ("100:\tfrom all lookup 5290", false),
+        ] {
+            assert_eq!(is_our_rule(rule), is, "{rule}");
+        }
+    }
 
     #[test]
     fn reads_the_servers_of_the_dns() {

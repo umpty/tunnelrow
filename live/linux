@@ -45,6 +45,7 @@ finish() {
     ip netns pids "tr-$name" 2> /dev/null | xargs --no-run-if-empty kill -9 || true
     ip netns del "tr-$name" 2> /dev/null || true
   done
+  umount /run/tunnelrow /var/lib/tunnelrow 2> /dev/null || true
   rm -rf "$work" /etc/netns/tr-home /run/tunnelrow /var/lib/tunnelrow
 }
 trap finish EXIT
@@ -190,6 +191,15 @@ watch_wire
 tr on one
 is "goes out at the server" 203.0.113.1 "$(get 198.51.100.1)"
 is "names are looked up inside" 203.0.113.1 "$(get web.example.com)"
+# The router asks again who has our address. With a strict check of senders the answer depends on our routes.
+ip -n tr-net neigh flush dev home
+is "the router still finds this machine" 203.0.113.1 "$(get 198.51.100.1)"
+is "it is said that the router stays out" "192.0.2.1 goes nowhere, it is blocked" "$(tr which 192.0.2.1 | cut -d: -f1)"
+# A small tool that everybody may start and that can set our mark.
+probe() { home setpriv --reuid 1234 --regid 1234 --clear-groups mtr-packet <<< "1 send-probe ip-4 $1 protocol udp port $2 mark 29810 timeout 1"; } > /dev/null 2>&1
+watch_wire
+for _ in 1 2 3; do probe 198.51.100.53 53; probe 192.0.2.1 53; probe 203.0.113.1 51820; done
+is "another user gets nothing out with our mark" 0 "$(sleep 0.3; kill "$watcher"; grep -c 'length [0-3][0-9]\?$' "$work/wire" || true)"
 is "IPv6 does not go around a VPN without it" nothing "$(get '[2001:db8:f::1]')"
 is "the old DNS server cannot be asked around it" nothing "$(home timeout 2 python3 -c 'import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(1); s.setsockopt(1, 25, b"eth0"); s.sendto(b"x"*20, ("198.51.100.53", 53)); print(s.recv(99))' 2> /dev/null || echo nothing)"
 is "nothing else was on the wire" 0 "$(leaked '> 203.0.113.1.51820: UDP')"
@@ -240,10 +250,19 @@ tr off one
 same "the network is as before"
 is "goes directly again" 192.0.2.2 "$(get 198.51.100.1)"
 tr on one
+is "anybody can see that something is held" yes "$([ -e /run/tunnelrow/held ] && echo yes)"
 crash
+is "also without the service" yes "$([ -e /run/tunnelrow/held ] && echo yes)"
+is "the command line says so" 1 "$(tr status 2>&1 | grep -c "holds the internet closed")"
 tr service repair
 same "the network is as before after a repair without the service"
+is "nothing is held after that" "" "$(ls /run/tunnelrow/held 2> /dev/null)"
 start
+crash
+tr service open
+is "somebody can open the internet" 192.0.2.2 "$(get 198.51.100.1)"
+start
+is "and it stays open with the service" 192.0.2.2 "$(get 198.51.100.1)"
 tr off --all
 
 echo "== the service stops and starts as for an update"
@@ -366,6 +385,78 @@ tr off --all
 home sysctl -qw net.ipv4.ip_forward=0
 ip netns delete tr-guest
 
+echo "== the router and a machine at work with one address"
+grep -v AllowedIPs "$work/one.conf" > "$work/wide.conf"
+echo 'AllowedIPs = 192.0.0.0/16, 10.2.0.1/32' >> "$work/wide.conf"
+tr import "$work/wide.conf" > /dev/null 2>&1
+tr on wide 2> /dev/null
+is "a strict check of senders keeps the router out" 1 "$(tr status | grep -c "192.0.2.1 is the router of this network and stays out")"
+is "and which says so" 1 "$(tr which 192.0.2.1 | grep -c rp_filter)"
+is "its route does as well" 0 "$(home ip route get 192.0.2.1 | grep -c tunnelrow0 || true)"
+tr off --all
+home sysctl -qw net.ipv4.conf.all.rp_filter=2 net.ipv4.conf.eth0.rp_filter=2
+start_again() { kill "$service"; wait "$service" || true; start; }
+start_again
+tr on wide 2> /dev/null
+is "without it the address is the one at work" 1 "$(home ip route get 192.0.2.1 | grep -c tunnelrow0)"
+is "and which agrees" "192.0.2.1 goes through wide" "$(tr which 192.0.2.1 | cut -d: -f1)"
+tr off --all
+home sysctl -qw net.ipv4.conf.all.rp_filter=1 net.ipv4.conf.eth0.rp_filter=1
+tr remove wide
+start_again
+
+echo "== one that may go directly inside one that may not"
+grep -v AllowedIPs "$work/two.conf" > "$work/part.conf"
+echo 'AllowedIPs = 198.51.100.0/24' >> "$work/part.conf"
+tr import "$work/part.conf" > /dev/null 2>&1
+tr guard part never
+tr on one part
+is "it has its own network" 203.0.114.1 "$(get 198.51.100.1)"
+watch_wire
+crash
+get 198.51.100.1 1 > /dev/null
+is "nothing of it leaves after a crash" 0 "$(leaked "$servers")"
+start
+tr off --all
+tr remove part
+
+echo "== our DNS address comes back"
+resolv=/etc/netns/tr-home/resolv.conf
+cp "$resolv" "$work/resolv"
+stale() { grep -c 198.18.53.53 "$resolv" || true; }
+tr on one
+cp "$resolv" "$work/saved"
+tr off --all
+cat "$work/saved" > "$resolv"
+is "status says so" 1 "$(tr status 2>&1 | grep -c "the DNS setting of this machine names tunnelrow")"
+tr off --all
+is "off gives the text back although nothing was on" "" "$(diff "$work/resolv" "$resolv")"
+# In the file itself, because the service sees the one that was there when it started.
+above() { { echo "$1"; cat "$resolv"; } > "$work/above"; cat "$work/above" > "$resolv"; }
+for way in off open repair uninstall; do
+  tr on one
+  above 'nameserver 198.51.100.54'
+  if [ "$way" = off ]; then
+    sleep 5
+    above '# written by somebody else'
+    tr off --all
+  else
+    crash
+    tr service "$way"
+  fi
+  is "$way: ours is gone from a text with lines of others" 0 "$(stale)"
+  is "$way: both others are there" 2 "$(grep -c '^nameserver 198.51.100.5[34]' "$resolv")"
+  [ "$way" = off ] || start
+  tr off --all
+  cat "$work/resolv" > "$resolv"
+done
+crash
+printf 'nameserver 198.18.53.53\n' > "$resolv"
+is "it is no success when nobody knows the text" 1 "$(tr service repair > "$work/said" 2>&1; echo $?)"
+is "and it says what to do" 1 "$(grep -c "write the DNS server of your network into it" "$work/said")"
+cat "$work/resolv" > "$resolv"
+start
+
 echo "== what belongs to others"
 home ip rule add pref 5290 from 192.0.2.77 lookup main
 tr on one
@@ -479,10 +570,106 @@ tr off --all
 
 echo "== servers by name"
 tr chain add named one-name two-name
+questions() {
+  ip netns exec tr-net tcpdump --immediate-mode -lni home "inbound and port 53" > "$work/questions" 2> "$work/tcpdump" &
+  watcher=$!
+  until grep -q listening "$work/tcpdump"; do sleep 0.05; done
+}
+# The one question that may leave in the open: from the service, for the name of its own server, to the DNS server of
+# this network. The program below asks the same from port 7777.
+question='^[0-9:.]+ IP 192\.0\.2\.2\.[0-9]+ > 198\.51\.100\.53\.53: [0-9]+\+ (A|AAAA)\? one\.example\.com\. \([0-9]+\)$'
+others() { sleep 0.3; kill "$watcher"; wait "$watcher" 2> /dev/null || true; { grep -Ev "^\$|$question" "$work/questions" || true; } | tee /dev/stderr | wc -l; }
+ip netns exec tr-home python3 - << 'END' &
+import socket, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, 25, b"eth0")
+s.bind(("", 7777))
+while True:
+    try: s.sendto(b"\0\1\1\0\0\1\0\0\0\0\0\0\3one\7example\3com\0\0\1\0\1", ("198.51.100.53", 53))
+    except OSError: pass
+    time.sleep(0.005)
+END
+asker=$!
+questions
+sleep 0.5
+is "the watcher sees another program ask" yes "$(kill "$watcher"; grep -q '2\.7777 >' "$work/questions" && echo yes)"
+ip -n tr-one link set wg0 down
+questions
+tr on named --no-wait || true
+sleep 3
+is "the service asks for the name of its server" yes "$(grep -Ev '2\.7777 >' "$work/questions" | grep -Eq "$question" && echo yes)"
+kill "$watcher"
+is "the same question of another program does not leave meanwhile" 0 "$(awk '/2\.[0-9]+ > .*one.example/ && !/2\.7777 >/ { on = 1 } on && /2\.7777 >/' "$work/questions" | wc -l)"
+ip -n tr-one link set wg0 up
 watch_wire
-tr on named
+for _ in {1..80}; do [ "$(get 198.51.100.1 1)" = nothing ] || break; sleep 0.1; done
 is "goes out at the last" 203.0.114.1 "$(get 198.51.100.1)"
-is "only the first name is asked outside" 0 "$(leaked '> 203.0.113.1.51820: UDP|A\+? one.example.com|> 198.51.100.53.53: UDP')"
+is "nothing leaked" 0 "$(leaked '> 203.0.113.1.51820: UDP|> 198.51.100.53.53: UDP')"
+questions
+sleep 1
+is "nobody asks outside once it is connected" 0 "$(cat "$work/questions" | wc -l)"
+is "and there is no way for it" 0 "$(home nft list table inet tunnelrow | grep -c 'dport 53 accept' || true)"
+kill "$asker" "$watcher"
+tr off --all
+questions
+tr on two-name
+is "another name would count" yes "$([ "$(others)" -gt 0 ] && echo yes)"
+tr off --all
+questions
+tr on named
+is "only the first name is asked outside" 0 "$(others)"
+
+echo "== no room, no interface, no place"
+tr off --all
+network > "$work/before"
+tr on one
+send_all_the_time
+crash
+for place in /var/lib/tunnelrow /run/tunnelrow; do
+  cp -a "$place" "$work/place"
+  mount -t tmpfs -o size=2m none "$place"
+  cp -a "$work/place/." "$place/"
+  rm -r "$work/place"
+  cat /dev/zero > "$place/full" 2> /dev/null || true
+done
+home nft delete table inet tunnelrow
+start
+watch_wire
+sleep 1
+is "nothing gets out when the disk is full" 0 "$(leaked "$servers")"
+is "the VPN works all the same" 203.0.113.1 "$(get 198.51.100.1)"
+crash
+is "a repair works without room" 0 "$(tr service repair > /dev/null 2>&1; echo $?)"
+same "and the network is as before"
+umount /run/tunnelrow /var/lib/tunnelrow
+start
+crash
+home nft flush ruleset
+ip netns exec tr-home sh -c 'mount --bind /dev/null /dev/net/tun && exec "$0" service run --owner 0' "$program" 2>> "$work/log" &
+service=$!
+for _ in {1..100}; do ! tr status > /dev/null 2>&1 || break; sleep 0.05; done
+sleep 0.5
+watch_wire
+sleep 1
+is "nothing gets out without an interface" 0 "$(leaked "$servers")"
+is "and it says why" 1 "$(tr status 2>&1 | grep -c "no network interface could be made")"
+crash
+stop_sending
+start
+for _ in {1..50}; do [ "$(get 198.51.100.1 1)" != 203.0.113.1 ] || break; sleep 0.1; done
+is "all is well afterwards" 203.0.113.1 "$(get 198.51.100.1)"
+home python3 -c 'import socket, time
+held = [socket.socket(socket.AF_UNIX) for _ in range(8)]
+for s in held: s.connect("/run/tunnelrow/control")
+time.sleep(3)' &
+sleep 1
+is "one program too many is told so" 1 "$(tr status 2>&1 | grep -c "too many programs ask at the same time")"
+wait $!
+tr off --all
+crash
+is "without the service it names the way back" 1 "$(tr status 2>&1 | grep -c "sudo tunnelrow service repair")"
+start
+tr on named
 
 echo "== another network"
 ip -n tr-home address del 192.0.2.2/24 dev eth0

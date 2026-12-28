@@ -259,7 +259,7 @@ mod l2tp {
                     }
                     Reply::Tell(news) => output.push(Output::Tell { tunnel: id, news }),
                     Reply::About(about) => self.engine.learn(id, about, self.now),
-                    Reply::Bye => {}
+                    Reply::Ready | Reply::Bye => {}
                 }
             }
             output
@@ -342,8 +342,7 @@ mod l2tp {
         }
 
         fn told(&self, part: &str) -> bool {
-            let has =
-                |news: &News| matches!(news, News::Problem { reason } if reason.contains(part));
+            let has = |news: &News| matches!(news, News::Lost { reason: Some(reason) } if reason.contains(part));
             self.news.iter().any(has)
         }
 
@@ -378,7 +377,7 @@ mod l2tp {
             panic!("{:?}", lab.news)
         };
         // This server only takes the password in plain text, so it proves nothing.
-        assert!(lab.told("did not prove"));
+        assert!(lab.engine.unproven(id));
         assert_eq!(offer.addresses, ["10.2.0.2".parse::<IpAddr>().unwrap()]);
         assert_eq!(offer.dns, ["10.2.0.1".parse::<IpAddr>().unwrap()]);
         assert!(!lab.engine.weak(id));
@@ -903,9 +902,17 @@ mod l2tp {
         lab.says(id, |gateway| gateway.delete(false));
         lab.wait(Duration::from_secs(10));
         assert_eq!(lab.state(id), State::Up);
-        assert_eq!(lab.offers().len(), 2);
-        assert_eq!(lab.offers().pop().unwrap(), before);
-        assert!(lab.told("names no DNS server any more"));
+        let mut offer = lab.offers().pop().unwrap();
+        assert_eq!(offer.dns.len(), 0);
+        // The service does this with every offer, and knows the one from before after a restart as well.
+        assert!(offer.hold_dns(&before));
+        assert_eq!(offer, before);
+        let mut other = Offer {
+            dns: vec!["10.2.0.9".parse().unwrap()],
+            ..before.clone()
+        };
+        assert!(!other.hold_dns(&before) && other.dns != before.dns);
+        assert!(!Offer::default().hold_dns(&Offer::default()));
     }
 
     #[test]

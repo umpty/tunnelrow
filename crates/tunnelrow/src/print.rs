@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::io::{self, ErrorKind, Write};
 use std::net::IpAddr;
 use tunnelrow_client::bring::Outcome;
-use tunnelrow_core::control::{Answer, Condition, Line, Status};
+use tunnelrow_core::control::{Answer, Condition, Line, Status, Warning};
 use tunnelrow_core::plan::{Reason, Way};
 use tunnelrow_core::settings::{Guard, Settings, Target, What};
 use tunnelrow_core::text::shown;
@@ -115,12 +115,21 @@ fn row(text: &mut String, line: &Line, width: usize) {
             amount(line.sent)
         );
     }
-    if line.weak {
+    if line.open {
         let _ = write!(
             text,
-            "\n{:width$}  weak: its server only knows ciphers that can be broken",
+            "\n{:width$}  goes directly until it is known what this one carries",
             ""
         );
+    }
+    for warning in &line.warnings {
+        let words = match warning {
+            Warning::Weak => "weak: its server only knows ciphers that can be broken",
+            Warning::Unproven => {
+                "its server did not prove that it knows the password, so whoever has the shared secret can pretend to be it"
+            }
+        };
+        let _ = write!(text, "\n{:width$}  {words}", "");
     }
     if let Some(asked) = &line.asked {
         let _ = write!(
@@ -215,8 +224,13 @@ impl Printer {
                 .problem
                 .as_deref()
                 .map_or_else(|| condition(line.condition).to_owned(), shown);
+            let traffic = if line.open {
+                "Traffic goes directly until it is known what it carries"
+            } else {
+                "Its traffic is stopped until it is, or until: tunnelrow off"
+            };
             complain(&format!(
-                "{} is not connected: {reason}. Its traffic is stopped until it is, or until: tunnelrow off",
+                "{} is not connected: {reason}. {traffic}",
                 line.name
             ));
         }
@@ -232,6 +246,7 @@ impl Printer {
             Reason::Rule(place) => format!("rule {place}"),
             Reason::Own(name) => format!("{name} carries {}", answer.network),
             Reason::Local => format!("{} is a network of this machine", answer.network),
+            Reason::Router => "it is the router of this network, which stays out of every VPN because this system checks senders strictly (rp_filter)".to_owned(),
             Reason::Otherwise => "no rule".to_owned(),
         };
         write(&format!(
@@ -290,17 +305,14 @@ impl Printer {
             } else {
                 String::new()
             };
-            let what = if networks.is_empty() {
-                "it says what it carries once connected".to_owned()
-            } else {
-                format!("carries {}{more}", named.join(", "))
-            };
-            write(&format!("{}: {what}\n", profile.name))?;
+            write(&format!(
+                "{}: carries {}{more}\n",
+                profile.name,
+                named.join(", ")
+            ))?;
             for left in &outcome.left_out {
                 let what = if left.script {
                     "a script, never run"
-                } else if left.unknown {
-                    "it has no effect here"
                 } else {
                     "arranged by tunnelrow itself"
                 };
@@ -309,7 +321,7 @@ impl Printer {
                     profile.name, left.line, left.key, left.value
                 ));
             }
-            if profile.kind.knows_offer() && profile.offer.dns.is_empty() {
+            if profile.offer.dns.is_empty() {
                 complain(&format!("{}: names no DNS server", profile.name));
             }
         }
