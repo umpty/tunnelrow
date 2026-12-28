@@ -1,6 +1,8 @@
 //! What every kind of VPN is to the router: something that takes packets and gives packets.
 
+use crate::apart::{About, Order};
 use crate::kind::{Answer, News};
+use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -16,9 +18,12 @@ pub enum Action {
     /// Something that the service has to know, as a driver says it. For a kind that learns its addresses while
     /// connecting, asks for a password, or can end. The state itself is in [`Adapter::health`].
     Tell(News),
+    /// Something for the process that this adapter runs in, see [`crate::apart`].
+    Order(Order),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum State {
     Connecting,
     Up,
@@ -63,6 +68,14 @@ pub trait Adapter: Send {
     fn set_state(&mut self, _: State, _: Instant) {}
     /// Takes the answer to the last question.
     fn answer(&mut self, _: Answer, _: Instant, _: &mut Vec<Action>) {}
+    /// The connection to the server is gone. Only for protocols over TCP.
+    fn broken(&mut self, _: Instant, _: &mut Vec<Action>) {}
+    /// Takes over how an adapter in another process is.
+    fn learn(&mut self, _: About, _: Instant) {}
+    /// Whether something may be sent to this address for the VPN.
+    fn allows(&self, _: SocketAddr) -> bool {
+        true
+    }
     /// Says goodbye, for a server that would keep the session otherwise. Nothing is called after this.
     fn close(&mut self, _: Instant, _: &mut Vec<Action>) {}
 }

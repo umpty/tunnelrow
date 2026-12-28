@@ -1,10 +1,9 @@
 //! Sockets that go around our own interface, and the question who is at the other end.
 
 use nix::unistd::Uid;
-use socket2::{Domain, Protocol, SockRef, Socket, Type};
+use socket2::{Domain, Protocol, Socket, Type};
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
-use std::os::fd::BorrowedFd;
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
@@ -59,11 +58,6 @@ pub fn connect(server: SocketAddr, interface: &str, patience: Duration) -> io::R
     socket.connect_timeout(&server.into(), patience)?;
     socket.set_tcp_nodelay(true)?;
     Ok(socket.into())
-}
-
-/// Makes a socket of somebody else go the same way.
-pub fn adopt(socket: BorrowedFd<'_>, interface: &str, six: bool) -> io::Result<()> {
-    around(&SockRef::from(&socket), interface, six)
 }
 
 /// The user who holds the other end of a local socket.

@@ -1,14 +1,17 @@
 //! The part that runs as root: one loop that owns the router, the store and what the system was changed into.
 
+mod apart;
 mod drivers;
 mod exit;
 mod network;
 mod nodes;
 mod report;
 
+pub(crate) use apart::speak;
+
 use crate::store::{Store, StoreError};
-use crate::threads::{self, Event, Far, Lookup, Way as Out};
-use std::collections::BTreeMap;
+use crate::threads::{self, Event, Lookup, Way as Out};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::Arc;
@@ -18,6 +21,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 use tunnelrow_client::places;
 use tunnelrow_core::adapter::State;
+use tunnelrow_core::apart::Order;
 use tunnelrow_core::control::{Answer, Condition, Line, Reply, Request, Status};
 use tunnelrow_core::dns;
 use tunnelrow_core::engine::{DNS4, DNS6, Engine, Id, Output, Resolver};
@@ -61,11 +65,17 @@ struct Node {
     tickets: BTreeMap<u16, (usize, u16)>,
     /// For a kind with a driver: what runs, and which start of all it was.
     running: Option<Box<dyn Running>>,
+    /// For an adapter in a process of its own, and its connection when that is over TCP.
+    apart: Option<apart::Apart>,
+    stream: Option<apart::Stream>,
     turn: u64,
     /// Its driver looks for a server by name.
     asking: bool,
-    /// Servers that the driver asked for, and whether another program holds the socket.
-    opened: BTreeMap<Server, bool>,
+    /// Servers that the driver asked for.
+    opened: BTreeSet<Server>,
+    /// An offer that came too soon after the last one, and until when that is too soon.
+    waiting: Option<Offer>,
+    calm: Instant,
     asked: Option<(u64, Question)>,
     /// Texts of the user that did not work yet, and whether they are kept once they do.
     given: BTreeMap<Purpose, (SecretText, bool)>,
@@ -80,8 +90,11 @@ impl Node {
     fn let_go(&mut self) {
         self.alive.store(false, Ordering::Relaxed);
         self.running = None;
+        self.apart = None;
+        self.stream = None;
         self.asking = false;
         self.opened.clear();
+        self.waiting = None;
         self.asked = None;
         self.given.clear();
     }
@@ -180,6 +193,10 @@ impl Service {
                 }
                 Output::Far { tunnel, to, data } => {
                     let node = self.nodes.values().find(|node| node.id == Some(tunnel));
+                    if let Some(stream) = node.and_then(|node| node.stream.as_ref()) {
+                        stream.send(to, data);
+                        continue;
+                    }
                     let socket = node
                         .and_then(|node| node.sockets.iter().find(|(six, _)| *six == to.is_ipv6()));
                     if let Some((_, socket)) = socket {
@@ -190,6 +207,12 @@ impl Service {
                     let node = self.nodes.values_mut().find(|node| node.id == Some(tunnel));
                     if let Some(running) = node.and_then(|node| node.running.as_mut()) {
                         running.packet(&data);
+                    }
+                }
+                Output::Order { tunnel, order } => {
+                    let node = self.nodes.values().find(|node| node.id == Some(tunnel));
+                    if let Some(apart) = node.and_then(|node| node.apart.as_ref()) {
+                        apart.order(order);
                     }
                 }
                 Output::Tell { tunnel, news } => self.told_by(tunnel, news),
@@ -211,6 +234,7 @@ impl Service {
         }
         self.looked = now;
         self.look_after();
+        self.take_waiting();
         self.forget_exits(now);
         let wall = SystemTime::now();
         let passed = wall.duration_since(self.clock.1).unwrap_or_default();
@@ -413,8 +437,17 @@ impl Service {
         let mut output = Vec::new();
         match event {
             Event::Near(packet) => self.engine.near(packet, now, &mut output),
-            Event::Far(Far { tunnel, from, data }) => {
-                self.engine.far(tunnel, from, &data, now, &mut output);
+            Event::Far(far) => {
+                let node = self.nodes.iter();
+                let mut node = node.filter(|(_, node)| node.id == Some(far.tunnel));
+                let name = node.next().map(|(name, _)| name.clone());
+                self.careful(name, |service| {
+                    let mut output = Vec::new();
+                    service
+                        .engine
+                        .far(far.tunnel, far.from, &far.data, now, &mut output);
+                    service.send(output);
+                });
             }
             Event::Asked { request, reply } => {
                 match *request {
@@ -428,16 +461,49 @@ impl Service {
             }
             Event::Moved => self.moved(),
             Event::Found { vpn, peer, found } => self.found(&vpn, peer, found),
-            Event::News { turn, news } => self.told(turn, news),
+            Event::News { turn, news } => {
+                self.careful(self.turned(turn), |service| service.told(turn, news));
+            }
+            Event::Did { turn, reply, place } => {
+                self.careful(self.turned(turn), |service| service.did(turn, reply));
+                drop(place);
+            }
+            Event::Came {
+                turn, from, data, ..
+            } => self.careful(self.turned(turn), |service| {
+                let mut output = Vec::new();
+                if let Some((id, _)) = service.apart(turn) {
+                    service.engine.far(id, from, &data, now, &mut output);
+                }
+                service.send(output);
+            }),
+            Event::Broken { turn, connection } => {
+                let mut nodes = self.nodes.values().filter(|node| node.turn == turn);
+                let is_now = nodes
+                    .next()
+                    .and_then(|node| node.stream.as_ref())
+                    .is_some_and(|stream| stream.is_now(connection));
+                if let Some((_, apart)) = self.apart(turn).filter(|_| is_now) {
+                    apart.order(Order::Broken);
+                }
+            }
             Event::Open {
                 turn,
                 server,
-                adopted,
                 reply,
-            } => self.open(turn, server, adopted, &reply),
+            } => self.open(turn, server, &reply),
             Event::Stop => *stop = true,
         }
         self.send(output);
+    }
+
+    /// The last net below everything that comes from one VPN: a mistake of ours in it ends that VPN and not the others.
+    /// Its traffic stays stopped, as after every end.
+    fn careful(&mut self, name: Option<Name>, act: impl FnOnce(&mut Self)) {
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| act(self)));
+        if let (Err(_), Some(name)) = (done, name) {
+            self.end(&name, "what its server or its process said led to an error");
+        }
     }
 
     fn work(&mut self, events: &Receiver<Event>) {
@@ -529,6 +595,9 @@ pub(crate) fn run(owner: u32) -> anyhow::Result<()> {
     };
     if let Err(error) = platform::recover(journal, guard) {
         tell(&error);
+    }
+    if let Ok(program) = std::env::current_exe() {
+        tunnelrow_system::cage::sweep_all(&program);
     }
     let missing = System::missing();
     anyhow::ensure!(

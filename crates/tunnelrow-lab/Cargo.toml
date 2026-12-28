@@ -14,8 +14,9 @@ workspace = true
 [dependencies]
 base64.workspace = true
 boringtun.workspace = true
+ipnet.workspace = true
 smoltcp.workspace = true
 tunnelrow-core = { workspace = true, features = ["made-up"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc.workspace = true

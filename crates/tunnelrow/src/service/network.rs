@@ -120,10 +120,9 @@ impl Service {
         )
     }
 
-    /// Servers that we have to reach ourselves, over the network of this machine, and those of them that another
-    /// program has the socket for.
-    pub(super) fn outside(&self) -> (Vec<Server>, Vec<Server>) {
-        let (mut servers, mut adopted) = (Vec::new(), Vec::new());
+    /// Servers that we have to reach ourselves, over the network of this machine.
+    pub(super) fn outside(&self) -> Vec<Server> {
+        let mut servers = Vec::new();
         let mut asks = false;
         for (name, node) in self.nodes.iter().filter(|(_, node)| node.via.is_none()) {
             let Some(profile) = self.store.profile(name) else {
@@ -147,13 +146,7 @@ impl Service {
                 );
             }
             asks |= node.asking;
-            servers.extend(node.opened.keys().copied());
-            adopted.extend(
-                node.opened
-                    .iter()
-                    .filter(|(_, adopted)| **adopted)
-                    .map(|(server, _)| *server),
-            );
+            servers.extend(node.opened.iter().copied());
         }
         if asks {
             servers.extend(self.link.resolvers.iter().map(|server| Server {
@@ -161,11 +154,9 @@ impl Service {
                 protocol: Protocol::Udp,
             }));
         }
-        for list in [&mut servers, &mut adopted] {
-            list.sort_unstable();
-            list.dedup();
-        }
-        (servers, adopted)
+        servers.sort_unstable();
+        servers.dedup();
+        servers
     }
 
     pub(super) fn arrange(&mut self) -> Result<(), String> {
@@ -192,11 +183,10 @@ impl Service {
             .min();
         let mtu = mtu.or(self.mtu).unwrap_or(1280);
         self.mtu = Some(mtu);
-        let (servers, adopted) = self.outside();
+        let servers = self.outside();
         let arrangement = Arrangement {
             table,
             servers,
-            adopted,
             mtu,
             dns,
         };

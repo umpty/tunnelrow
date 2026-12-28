@@ -24,8 +24,6 @@ pub struct Arrangement {
     pub table: Table,
     /// Servers that we talk to over the network ourselves.
     pub servers: Vec<Server>,
-    /// Those of `servers` that a program without our rights talks to, over a socket that it handed to us.
-    pub adopted: Vec<Server>,
     pub mtu: u16,
     pub dns: Option<Dns>,
 }

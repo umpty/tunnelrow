@@ -39,7 +39,7 @@ fn description(owner: u32) -> String {
 #[cfg(not(target_os = "macos"))]
 fn description(owner: u32) -> String {
     format!(
-        "[Unit]\nDescription=tunnelrow\nDefaultDependencies=no\nRequiresMountsFor=/var/lib/tunnelrow /usr/local/libexec\nAfter=systemd-modules-load.service systemd-sysctl.service systemd-remount-fs.service systemd-tmpfiles-setup-dev.service nftables.service\nWants=network-pre.target\nBefore=network-pre.target shutdown.target\nConflicts=shutdown.target\nStartLimitIntervalSec=0\n\n[Service]\nType=notify\nNotifyAccess=main\nTimeoutStartSec=30\nTimeoutStopSec=10\nExecStart={} service run --owner {owner}\nRestart=always\nRestartSec=1\nCapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_KILL\nNoNewPrivileges=yes\nProtectSystem=no\nProtectHome=yes\nRestrictSUIDSGID=yes\nMemoryDenyWriteExecute=yes\nLockPersonality=yes\nUMask=0077\n\n[Install]\nWantedBy=multi-user.target\n",
+        "[Unit]\nDescription=tunnelrow\nDefaultDependencies=no\nRequiresMountsFor=/var/lib/tunnelrow /usr/local/libexec\nAfter=systemd-modules-load.service systemd-sysctl.service systemd-remount-fs.service systemd-tmpfiles-setup-dev.service nftables.service\nWants=network-pre.target\nBefore=network-pre.target shutdown.target\nConflicts=shutdown.target\nStartLimitIntervalSec=0\n\n[Service]\nType=notify\nNotifyAccess=main\nTimeoutStartSec=30\nTimeoutStopSec=10\nExecStart={} service run --owner {owner}\nRestart=always\nOOMPolicy=continue\nRestartSec=1\nCapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_KILL\nNoNewPrivileges=yes\nProtectSystem=no\nProtectHome=yes\nRestrictSUIDSGID=yes\nMemoryDenyWriteExecute=yes\nLockPersonality=yes\nUMask=0077\n\n[Install]\nWantedBy=multi-user.target\n",
         places::PROGRAM
     )
 }
@@ -266,6 +266,10 @@ fn give_back() -> anyhow::Result<()> {
     } else {
         None
     };
+    if let Ok(program) = std::env::current_exe() {
+        // A process that reads a server and does not listen stays when its service is gone.
+        tunnelrow_system::cage::sweep_all(&program);
+    }
     platform::recover(Journal::open(places::journal()), false)?;
     remove(&places::held())?;
     remove(&places::socket())

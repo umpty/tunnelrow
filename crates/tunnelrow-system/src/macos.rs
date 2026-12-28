@@ -5,9 +5,10 @@ use crate::command::{find, run, spawn};
 use crate::firewall;
 use crate::journal::Journal;
 use crate::link::{Link, USUAL_MTU};
+use crate::routes::act;
 use ipnet::IpNet;
 use std::collections::BTreeSet;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::net::IpAddr;
 use std::process::{Child, Command, Stdio};
 use tunnelrow_core::engine::{NEAR4, NEAR6, ROUTER4};
@@ -38,13 +39,8 @@ impl Route {
     }
 }
 
-fn act(arguments: &[String]) -> Result<String, SystemError> {
-    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
-    Ok(run("route", &arguments, None)?)
-}
-
-/// Each needs a process of its own, so more of them take too long to make.
-const MOST_ROUTES: usize = 5000;
+/// More of them take too long to make.
+const MOST_ROUTES: usize = 50_000;
 
 pub struct System {
     interface: String,
@@ -544,8 +540,12 @@ impl System {
             let _ = act(&route.with("delete"));
         }
         for route in wanted.difference(&self.routes) {
-            if act(&route.with("add"))?.contains("File exists") {
-                act(&route.with("change"))?;
+            let failed = |error| SystemError::File("a route", error);
+            match act(&route.with("add")) {
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                    act(&route.with("change")).map_err(failed)?;
+                }
+                result => result.map_err(failed)?,
             }
         }
         self.routes = wanted;

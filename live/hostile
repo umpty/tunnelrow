@@ -1,0 +1,204 @@
+#!/usr/bin/env bash
+# The service next to a process that somebody took over, on Linux and on macOS, as root. The program is built with
+# --features made-up. Only for a container, a worker or a virtual Mac. live/hostile <tunnelrow>
+set -uo pipefail
+
+program=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+work=$(mktemp -d)
+failed=0
+# Where every user can read it, as the installed one.
+install -m 755 "$program" /usr/local/tunnelrow-hostile
+program=/usr/local/tunnelrow-hostile
+case $(uname) in Linux) run=/run/tunnelrow state=/var/lib/tunnelrow ;; *) run=/var/run/tunnelrow state="/Library/Application Support/tunnelrow" ;; esac
+is() {
+  if [ "$2" = "$3" ]; then echo "ok    $1"; else echo "WRONG $1: expected \"$2\", got \"$3\""; failed=1; fi
+}
+tr() { "$program" "$@"; }
+finish() {
+  [ "$failed" = 0 ] || tail -40 "$work/log"
+  kill "$service" 2> /dev/null
+  wait "$service" 2> /dev/null
+  "$program" service repair > /dev/null 2>&1
+  rm -rf "$work" "$state" "$program"
+}
+trap finish EXIT
+start() {
+  "$program" service run --owner 0 2>> "$work/log" &
+  service=$!
+  for _ in {1..100}; do ! tr status > /dev/null 2>&1 || return 0; sleep 0.1; done
+}
+line() { tr --json status | python3 -c 'import json, sys
+print([line.get(sys.argv[2]) for line in json.load(sys.stdin)["lines"] if line["name"] == sys.argv[1]][0])' "$1" "$2"; }
+until_it_is() {
+  for _ in {1..100}; do [ "$(line "$1" condition)" != "$2" ] || break; sleep 0.1; done
+  is "$3" "$2" "$(line "$1" condition)"
+}
+back() {
+  python3 - "$1" << 'END'
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(1)
+try:
+    s.sendto(b"hello", (sys.argv[1], 7))
+    print(s.recv(99).decode())
+except OSError:
+    print("nothing")
+END
+}
+# Kilobytes.
+memory() { ps -o rss= -p "$1" | awk '{ print $1 }'; }
+readers() { ps -axo pid=,uid= | awk '$2 >= 1952000000 && $2 < 1952000064 { print $1 }'; }
+quick() { python3 -c 'import subprocess, sys, time
+began = time.monotonic()
+subprocess.run(sys.argv[1:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+print("yes" if time.monotonic() - began < 3 else time.monotonic() - began)' "$program" "$@"; }
+
+rm -rf "$state"
+start
+python3 - "$run/control" << 'END'
+import json, socket, sys
+names = {"work": "eva"} | {f"h-{what}": f"hostile {what}" for what in "probe numbers offers news packets garbage deaf memory shared threads end".split()}
+for name, user in names.items():
+    s = socket.socket(socket.AF_UNIX)
+    s.connect(sys.argv[1])
+    profile = {"name": name, "offer": {"addresses": [], "networks": []}, "kind": {"made-up": {"user": user}}}
+    texts = {"password": "right"} if name == "work" else {}
+    s.sendall(json.dumps({"add": {"profile": profile, "secrets": {"texts": texts}, "replace": False}}).encode() + b"\n")
+    assert "done" in s.makefile().readline(), name
+END
+tr on work > /dev/null 2>&1
+is "a VPN that means well is on" hello "$(back 10.66.200.1)"
+
+tr on h-probe --no-wait > /dev/null 2>&1
+until_it_is h-probe ended "a process that was taken over ends"
+is "there is nothing that it could do" "it could: " "$(line h-probe problem)"
+tr off h-probe
+
+for what in numbers offers news packets garbage deaf memory shared threads end; do
+  before=$(memory "$service")
+  tr on "h-$what" --no-wait > /dev/null 2>&1
+  sleep 1
+  case $what in
+    # These are over at once, and it is said why.
+    garbage | numbers | memory | shared | threads | end) ;;
+    *) is "$what: it is at work" yes "$([ -n "$(readers)" ] && echo yes)" ;;
+  esac
+  sleep 5
+  # Packets for one that does not read them, or that is busy.
+  python3 -c 'import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+for _ in range(60000):
+    try: s.sendto(b"x" * 1300, ("10.67.0.1", 9))
+    except OSError: pass'
+  is "$what: the service still runs" yes "$(kill -0 "$service" && echo yes)"
+  is "$what: it answers" yes "$(quick status)"
+  is "$what: the other VPN goes on" hello "$(back 10.66.200.1)"
+  after=$(memory "$service")
+  is "$what: it does not grow" yes "$([ $((after - before)) -lt 60000 ] && echo yes || echo "$before to $after kB")"
+  case $what in
+    memory | shared)
+      is "$what: it had an end" ended "$(line "h-$what" condition)"
+      # Linux gives no more. On macOS the service ends a process that takes more.
+      took=$(line "h-$what" problem)
+      if [ "$(uname)" = Linux ]; then
+        is "$what: it got no more than it may" yes "$([ "${took% MB}" -le 256 ] && echo yes || echo "$took")"
+      else
+        is "$what: it was ended" "the part that speaks with the server stopped" "$took"
+      fi
+      ;;
+    threads)
+      if [ "$(uname)" = Linux ]; then
+        reader=$(readers)
+        is "threads: there are no more than it may have" 8 "$(awk '/^Threads/ { print $2 }' "/proc/$reader/status")"
+        is "threads: and they go last" 19 "$(ps -o ni= -p "$reader" | xargs)"
+      else
+        is "threads: it was ended" ended "$(line h-threads condition)"
+      fi
+      ;;
+    end)
+      is "end: it is over" ended "$(line h-end condition)"
+      is "end: and its process is gone" "" "$(readers)"
+      tr on h-end --no-wait > /dev/null 2>&1
+      sleep 1
+      is "end: it can be started again" ended "$(line h-end condition)"
+      ;;
+  esac
+  is "$what: it can be switched off" yes "$(quick off "h-$what")"
+  is "$what: and is off" off "$(line "h-$what" condition)"
+done
+sleep 1
+is "nothing of them is left" "" "$(readers)"
+
+echo "== one process and another"
+tr on h-deaf h-news --no-wait > /dev/null 2>&1
+sleep 1
+pids=$(readers | xargs)
+users=$(ps -axo uid= | awk '$1 >= 1952000000 && $1 < 1952000064' | sort -u | wc -l | awk '{ print $1 }')
+is "each has a user of its own" 2 "$users"
+cat > "$work/other.py" << 'END'
+import ctypes, os, sys
+os.setgid(1952000060)
+os.setuid(1952000060)
+libc = ctypes.CDLL(None, use_errno=True)
+could = []
+for pid in map(int, sys.argv[1:]):
+    for signal in (0, 9):
+        try:
+            os.kill(pid, signal)
+            could.append(f"signal {signal}")
+        except PermissionError:
+            pass
+    if sys.platform == "linux":
+        for file in ("mem", "maps", "environ"):
+            try:
+                open(f"/proc/{pid}/{file}", "rb").read(1)
+                could.append(f"read {file}")
+            except OSError:
+                pass
+        # PTRACE_ATTACH
+        if libc.ptrace(16, pid, 0, 0) == 0:
+            could.append("ptrace")
+    else:
+        port = ctypes.c_uint(0)
+        if libc.task_for_pid(libc.mach_task_self(), pid, ctypes.byref(port)) == 0:
+            could.append("task_for_pid")
+        # PT_ATTACHEXC
+        if libc.ptrace(14, pid, 0, 0) == 0:
+            could.append("ptrace")
+print("it could:", ", ".join(could))
+END
+chmod 755 "$work"
+chmod 644 "$work/other.py"
+# shellcheck disable=SC2086
+is "one cannot read or stop another" "it could: " "$(python3 "$work/other.py" $pids)"
+# shellcheck disable=SC2086
+is "they are still there" "$pids" "$(readers | xargs)"
+if [ "$(uname)" = Linux ]; then
+  reader=${pids%% *}
+  is "it has no new rights and a filter for calls" "1 2" "$(awk '/^(NoNewPrivs|Seccomp):/ { print $2 }' "/proc/$reader/status" | xargs)"
+  is "and no capability" 0000000000000000 "$(awk '/^CapEff/ { print $2 }' "/proc/$reader/status")"
+fi
+kill -9 "$service"
+wait "$service" 2> /dev/null
+sleep 1
+# On macOS one that does not listen stays until the next service comes.
+[ "$(uname)" != Linux ] || is "they end with the service" "" "$(readers)"
+# One that stayed, as after a crash of the service.
+leave_one() { python3 -c 'import os, time
+if os.fork() == 0:
+    os.setsid(); os.setgid(1952000003); os.setuid(1952000003); time.sleep(600)'; }
+leave_one
+is "one is left behind" yes "$([ -n "$(readers)" ] && echo yes)"
+start
+sleep 1
+tr off --all
+sleep 1
+is "the next service ends it" "" "$(readers)"
+kill -9 "$service"
+wait "$service" 2> /dev/null
+leave_one
+is "one is left behind" yes "$([ -n "$(readers)" ] && echo yes)"
+"$program" service uninstall
+is "uninstall ends it" "" "$(readers)"
+is "no error of ours" 0 "$(grep -c panicked "$work/log")"
+exit "$failed"

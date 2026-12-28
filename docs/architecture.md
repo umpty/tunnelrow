@@ -22,16 +22,40 @@ It connects to nothing else.
 | `adapter`, `wireguard` | What the router needs of a VPN, and the first kind | `boringtun` |
 | `kind` | What a kind with a protocol of its own has to do, and what it can ask | `profile` |
 | `engine` | The router between the interface and all VPNs | All of the above |
+| `apart` | What the service and the process of an adapter say to each other | `adapter`, `kind` |
 | `crates/tunnelrow-system` | The interface, routes, firewall, DNS, sockets around our own routes, and the journal | The core |
 | `crates/tunnelrow-client` | Finding files, and talking to the service | The core |
 | `crates/tunnelrow` | The command line and the service in one program | All of the above |
 | `crates/tunnelrow-lab` | A small internet for the tests. Never in a package | The core |
 
-`tunnelrow-system` holds the only code of the program that is not safe Rust, in `device.rs`. The lab has some of its own in `card.rs`.
+`tunnelrow-system` holds the only code of the program that is not safe Rust, in `device.rs` and `cage.rs`. The lab has some of its own in `card.rs`.
 
 ## Concurrency
 
 The service is one loop that owns everything. What waits has a thread and tells the loop through one bounded channel: one for the interface, one for each socket, one for each request, one for changes of the network, one for signals. Nothing is shared and nothing is locked. When the loop is behind, packets wait in the queues of the system and are dropped there, as on any network.
+
+Protocols other than WireGuard run in a process of their own for each VPN: `tunnelrow service speak`, with one socket to the service and nothing else. The service sends it datagrams and packets and gets the same back. When the process dies the VPN ends, and its traffic stays stopped.
+
+What that process says is as hostile as the server that it listens to:
+
+- An address to send to has to be a server of the profile, an offer is checked, and a packet has to fit a known flow.
+- What waits has a limit in bytes in every direction: 1 MB from the process, 4 MB to it, 4 MB to a server over TCP. Above it packets are dropped, or the process waits.
+- What makes the service look at the whole, such as an offer, may come 32 times at once and then twice a second. Taking offers gets a tenth of the time.
+- An error of ours in what one VPN said ends that VPN, and not the service.
+
+The process is in a cage from `cage.rs` before it gets a secret or a byte of the server. It says `Ready`, and then the service sends the rest.
+
+| | Linux | macOS |
+|---|---|---|
+| User | One of 64 numbers from 1952000000, for one process at a time | The same |
+| Network | No call that opens a socket | Sandbox |
+| Files, other programs | No call that opens or starts one | Sandbox: only libraries of the system, and only itself |
+| Memory | 256 MB by the system, and no memory that can be shared | 512 MB, looked at twenty times a second |
+| Threads | 8 by the system | 8, looked at just as often by a thread that goes before all others |
+| Processor | After everything else | The same |
+| Its end | With the service, and everything of its user | The next service, `repair` or `uninstall` ends what is left |
+
+The cage is only for readers of our own. A program of others needs more, such as files, and has no cage yet.
 
 ## Data
 
@@ -73,7 +97,7 @@ The socket is `/run/tunnelrow/control` or `/var/run/tunnelrow/control`. One line
 1. Add its settings to `Kind` in `profile.rs`, with a check for what a hostile file can say, and its servers to `Kind::servers`. Secrets are texts under a `Purpose` and never part of the profile.
 2. Read its files in a module of its own next to `import.rs`. What is not known is left out and named, a script is never run.
 3. Write a `Driver` from `kind.rs`. `start` returns at once with something that is `Running`, and dropping that stops everything. Name it in `speaker` in `drivers.rs` of the service.
-4. Take every connection to a server from `Outside`, or hand a socket of a library to `adopt`. Anything else ends in our own routes, or at the firewall.
+4. Take every connection to a server from `Outside`. Anything else ends in our own routes, or at the firewall.
 5. Say everything through `Teller`: `Offer` once connected and after each change, `Packet` for what comes out, `Lost` while the server is silent. Packets are whole, with their IP header.
 6. Ask with `Ask` and wait for `answer`. Say `Refused` when the server does not take a text, and never send the same one again: an account can be locked by that.
 7. Say `Ended` when only the user can go on. The service keeps the traffic stopped as its guard says, and never starts it again by itself.
@@ -100,7 +124,8 @@ A private network that the machine is in does not win from the same network of a
 | The name of a server | A file that names it so | Inside to outside | The network sees which VPN is used | Known and said. Only the service may ask, for that name, while that VPN connects: by user 0 with the mark on Linux, because the mark alone can be set by small tools of every user, and by root with the group 5290 on macOS |
 | Traffic | Another VPN, whose server says what it does not carry | Server to machine | It opens a hole for what the first one carries | What one leaves out goes to the next one that carries it |
 | Traffic | Another program, or a rule of the owner | Beside the service | The firewall is flushed or passed by | It is looked at every few seconds and put back. A VPN is refused when a rule before ours lets traffic pass. When that rule comes later, it is said, and the routes still lead into the VPN |
-| Traffic | A server that sends on to other servers | Server to machine | Holes in the firewall for any address | Two public addresses besides those of the profile, never for the DNS, and only for the user that speaks the protocol |
+| Traffic | A server that sends on to other servers | Server to machine | Holes in the firewall for any address | Two public addresses besides those of the profile, never for the DNS, and only for the service |
+| The machine, other VPNs | A process that a server took over | Process to root | Memory, numbers and orders without end, looking into another process | The cage and the limits above. `live/hostile` runs such a process |
 | The machine | A VPN server | Server to machine | Connections to services here, answers that nobody asked for, broken packets | Only answers to known flows, of the VPN that was asked. Every length is checked. Limits on flows and pieces |
 | Keys | Files, logs, messages | Root to user | Reading them | One file for root. The types hide themselves. Values of keys are never in a message |
 | The program | Its own file | User to root | Replacing what root runs | `service install` copies it to a place that only root can write |
