@@ -89,7 +89,9 @@ mod hostile {
             // Keys that would be shown line by line.
             "-----BEGIN OpenVPN Static key V1-----\n0123456789abcdef",
         ] {
-            assert!(matches!(problem(bad), Problem::Unsupported(_)), "{bad}");
+            let problem = problem(bad);
+            let is_refused = matches!(problem, Problem::Unsupported(_) | Problem::Program(_));
+            assert!(is_refused, "{bad}");
         }
         for bad in [
             "remote 0.0.0.0",
@@ -117,6 +119,57 @@ mod hostile {
         let deep = "setenv opt ".repeat(90_000) + "tls-verify x";
         let (_, _, left) = openvpn(&file(&deep));
         assert_eq!(left.len(), 1);
+    }
+
+    #[test]
+    fn a_fallback_comes_behind_what_is_there() {
+        for (more, wanted) in [
+            (
+                "data-ciphers-fallback AES-256-CBC",
+                "AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-256-CBC",
+            ),
+            (
+                "data-ciphers-fallback AES-256-CBC\ndata-ciphers AES-128-GCM",
+                "AES-128-GCM:AES-256-CBC",
+            ),
+            (
+                "data-ciphers AES-128-GCM\ndata-ciphers-fallback AES-256-CBC",
+                "AES-128-GCM:AES-256-CBC",
+            ),
+            (
+                "cipher AES-128-CBC\ndata-ciphers-fallback AES-256-CBC",
+                "AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-128-CBC:AES-256-CBC",
+            ),
+            ("data-ciphers-fallback AES-256-GCM", ""),
+        ] {
+            assert_eq!(openvpn(&file(more)).0.ciphers.join(":"), wanted, "{more}");
+        }
+    }
+
+    #[test]
+    fn a_route_that_cannot_be_read_is_named() {
+        for (route, count) in [
+            ("route intranet.example 255.255.255.255", 1),
+            ("route vpn_gateway", 1),
+            ("route 10.0.0.0 255.0.255.0", 1),
+            ("route-ipv6 intranet.example/64", 1),
+            ("route 10.0.0.0 255.0.0.0 vpn_gateway 5", 0),
+            ("route 10.0.0.1", 0),
+            ("route 10.0.0.1 default", 0),
+            ("route-ipv6 fd00::/8", 0),
+        ] {
+            let (_, _, left) = openvpn(&file(&format!("remote-cert-tls server\n{route}")));
+            assert_eq!(left.len(), count, "{route}: {left:?}");
+        }
+    }
+
+    #[test]
+    fn what_is_missing_is_said_with_what_to_do() {
+        let text = |text: &str| read("a".parse().unwrap(), None, text.as_bytes(), &|_| None);
+        let told = text("client\nremote a.example").unwrap_err().to_string();
+        assert!(told.contains("<ca>"), "{told}");
+        let told = problem("tls-verify /bin/x").to_string();
+        assert!(told.contains("verify-x509-name"), "{told}");
     }
 
     #[test]

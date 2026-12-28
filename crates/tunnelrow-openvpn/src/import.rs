@@ -1,7 +1,7 @@
 //! Reading an `.ovpn` file. It is written by a stranger: nothing in it is run, and no other file is opened for it.
 
-use crate::data::Cipher;
-use crate::push::Pushed;
+use crate::data::{self, Cipher};
+use crate::push::{self, Pushed};
 use crate::session;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -147,7 +147,6 @@ const OPTIONS: &[&str] = &[
 const IMPOSSIBLE: &[&str] = &[
     "plugin",
     "tls-export-cert",
-    "tls-verify",
     "x509-track",
     "capath",
     "ns-cert-type",
@@ -192,6 +191,7 @@ struct Read {
     digest: Digest,
     cipher: Option<String>,
     ciphers: Vec<String>,
+    fallback: Option<String>,
     server_name: Option<ServerName>,
     server_only: bool,
     names_usage: bool,
@@ -210,27 +210,45 @@ fn bad(setting: &'static str, reason: impl fmt::Display) -> Problem {
     }
 }
 
-/// The words of a line. Quotes hold words together, and a mark for a remark ends the line.
-fn words(line: &str) -> Option<Vec<String>> {
+/// The words of a line, read as `OpenVPN` does it. `None` when it does not take the line either.
+pub(crate) fn words(line: &str) -> Option<Vec<String>> {
+    let is_space = |letter: char| letter.is_ascii_whitespace() || letter == '\x0b';
     let mut words: Vec<String> = Vec::new();
     let mut word: Option<String> = None;
     let mut quote = None;
     let mut letters = line.chars();
     while let Some(letter) = letters.next() {
-        match (quote, letter) {
-            (Some(mark), _) if letter == mark => quote = None,
-            (None | Some('"'), '\\') => word.get_or_insert_default().push(letters.next()?),
-            (None, '"' | '\'') => {
-                quote = Some(letter);
-                word.get_or_insert_default();
+        let (letter, is_plain) = if letter == '\\' && quote != Some('\'') {
+            let after = letters.next()?;
+            if !(is_space(after) || matches!(after, '\\' | '"')) {
+                return None;
             }
-            (None, '#' | ';') if word.is_none() => break,
-            (None, _) if letter.is_whitespace() => words.extend(word.take()),
-            _ => word.get_or_insert_default().push(letter),
+            (after, true)
+        } else {
+            (letter, false)
+        };
+        match (&mut word, quote) {
+            (Some(_), Some(mark)) if letter == mark && !is_plain => {
+                quote = None;
+                words.extend(word.take());
+            }
+            (Some(_), None) if is_space(letter) && !is_plain => words.extend(word.take()),
+            (Some(word), _) => word.push(letter),
+            (None, _) if is_space(letter) => {}
+            (None, _) if matches!(letter, '#' | ';') => break,
+            // A quote only counts at the beginning of a word.
+            (None, _) if matches!(letter, '"' | '\'') && !is_plain => {
+                quote = Some(letter);
+                word = Some(String::new());
+            }
+            (None, _) => word = Some(String::from(letter)),
         }
     }
+    if quote.is_some() {
+        return None;
+    }
     words.extend(word);
-    quote.is_none().then_some(words)
+    Some(words)
 }
 
 /// Blocks whose content is taken over, by their names.
@@ -317,8 +335,11 @@ pub fn read(
             let reason = "a key or certificate that is in no block, such as <ca>";
             return Err(here(Problem::Unsupported(reason.to_owned())));
         }
-        let words = words(line)
-            .ok_or_else(|| here(Problem::Unsupported("a quote without an end".to_owned())))?;
+        let words = words(line).ok_or_else(|| {
+            here(Problem::Unsupported(
+                "a quote without an end, or a single \\".to_owned(),
+            ))
+        })?;
         if let Some((setting, values)) = words.split_first() {
             read.take(setting.trim_start_matches("--"), values, number, beside)
                 .map_err(here)?;
@@ -445,7 +466,7 @@ impl Read {
                     .map(|name| name.trim_start_matches('?').to_owned())
                     .collect();
             }
-            "data-ciphers-fallback" => self.ciphers.push(value(0).to_owned()),
+            "data-ciphers-fallback" => self.fallback = Some(value(0).to_owned()),
             "verify-x509-name" => {
                 let by = match value(1) {
                     "name" => By::Name,
@@ -532,12 +553,17 @@ impl Read {
                 self.options
                     .push([&[key.to_owned()], values].concat().join(" "));
             }
+            "route" | "route-ipv6" if !push::is_route(key, values) => {
+                let route = [&[key.to_owned()], values].concat().join(" ");
+                self.warn(line, &route, "no address with a mask, so this goes directly. Names are not looked up for routes");
+            }
             _ if OPTIONS.contains(&key) => self
                 .options
                 .push([&[key.to_owned()], values].concat().join(" ")),
             _ if NOTHING.contains(&key) => {}
             _ if SCRIPTS.contains(&key) => self.leave(line, key, values, Why::Script),
             _ if ELSEWHERE.contains(&key) => self.leave(line, key, values, Why::Elsewhere),
+            "tls-verify" => return Err(Problem::Program("tls-verify")),
             _ if IMPOSSIBLE.contains(&key) => return Err(Problem::Unsupported(key.to_owned())),
             _ => self.leave(line, key, values, Why::Unknown),
         }
@@ -682,27 +708,30 @@ impl Read {
     /// The ciphers that both the file and this program allow. Empty for the usual ones.
     fn allowed(&self) -> Result<Vec<String>, Problem> {
         let known = |name: &String| Some(Cipher::named(name)?.name().to_owned());
-        if !self.ciphers.is_empty() {
-            let mut allowed: Vec<String> = self.ciphers.iter().filter_map(known).collect();
-            allowed.dedup();
-            if allowed.is_empty() {
-                return Err(Problem::Unsupported(shown(&self.ciphers.join(":"))));
-            }
-            return Ok(allowed);
-        }
-        // A single cipher is what old servers have. Newer ones choose a better one.
-        let Some(single) = self.cipher.as_ref().and_then(known) else {
-            return Ok(Vec::new());
-        };
-        let usual = crate::data::USUAL
+        let usual: Vec<String> = data::USUAL
             .iter()
-            .map(|cipher| cipher.name().to_owned());
-        let mut allowed: Vec<String> = usual.collect();
-        if allowed.contains(&single) {
-            return Ok(Vec::new());
+            .map(|cipher| cipher.name().to_owned())
+            .collect();
+        let mut allowed: Vec<String> = self.ciphers.iter().filter_map(known).collect();
+        if self.ciphers.is_empty() {
+            allowed.clone_from(&usual);
+            // A single cipher is what old servers have. Newer ones choose a better one.
+            allowed.extend(self.cipher.as_ref().and_then(known));
+        } else if allowed.is_empty() {
+            return Err(Problem::Unsupported(shown(&self.ciphers.join(":"))));
         }
-        allowed.push(single);
-        Ok(allowed)
+        allowed.extend(self.fallback.as_ref().and_then(known));
+        let mut seen = Vec::new();
+        allowed.retain(|name| {
+            let is_new = !seen.contains(name);
+            seen.push(name.clone());
+            is_new
+        });
+        Ok(if allowed == usual {
+            Vec::new()
+        } else {
+            allowed
+        })
     }
 }
 

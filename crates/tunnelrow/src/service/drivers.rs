@@ -545,7 +545,8 @@ impl Service {
     pub(super) fn offered(&mut self, name: &Name, raw: Offer) -> Result<(), String> {
         raw.check().map_err(|error| error.to_string())?;
         let before = self.store.offer(name).cloned().unwrap_or_default();
-        let (offer, lost, names) = super::agree::keep(&before, &raw);
+        let waiting = self.wanted.get(name).map_or(&[][..], Vec::as_slice);
+        let (offer, opens) = super::agree::keep(&before, &raw, waiting);
         offer.check().map_err(|error| error.to_string())?;
         let same = self.store.offer(name) == Some(&offer);
         let Some(node) = self.nodes.get_mut(name) else {
@@ -554,7 +555,7 @@ impl Service {
         node.asked = None;
         node.problem = None;
         node.raw = Some(raw);
-        node.opens = (lost, names);
+        node.opens = opens;
         let (id, given) = (node.id, std::mem::take(&mut node.given));
         let mut kept = Ok(());
         for (purpose, (text, keep)) in given {

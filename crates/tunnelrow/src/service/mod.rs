@@ -12,7 +12,6 @@ pub(crate) use apart::speak;
 
 use crate::store::{Store, StoreError};
 use crate::threads::{self, Event, Lookup, Way as Out};
-use ipnet::IpNet;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -81,12 +80,11 @@ struct Node {
     asked: Option<(u64, Question)>,
     /// What the server handed out the last time, before anything was kept of what it did earlier.
     raw: Option<Offer>,
-    /// Networks that are still held although the server does not carry them any more, and whether the same is so for
-    /// who is asked for names.
-    opens: (Vec<IpNet>, bool),
-    /// What the user has to agree to, and what they did not agree to.
-    change: Option<(u64, Question)>,
-    declined: Option<Question>,
+    /// What is still held although the server gave it up.
+    opens: agree::Opens,
+    /// What the user has to agree to, all of it, and what they did not agree to.
+    change: Option<(u64, agree::Change)>,
+    declined: Option<agree::Change>,
     /// Texts of the user that did not work yet, and whether they are kept once they do.
     given: BTreeMap<Purpose, (SecretText, bool)>,
     /// Those that worked, for as long as it is switched on.

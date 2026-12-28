@@ -76,6 +76,10 @@ pub enum Problem {
     OtherFile(&'static str),
     #[error("{0} is not supported")]
     Unsupported(String),
+    #[error(
+        "{0} starts a program that looks at the server, and none is started here. Put verify-x509-name with the name of the server in its place"
+    )]
+    Program(&'static str),
     #[error("this VPN cannot work: {0}")]
     Profile(#[from] BadProfile),
 }

@@ -1,9 +1,12 @@
 import { accessible, asked, expect, open, test } from './app.ts';
 
 test('asks for a password once and keeps it only when told to', async ({ page }) => {
-  await open(page, 'full', { text: { purpose: 'password', user: 'eva' } });
+  await open(page, 'full', {
+    text: { purpose: 'password', user: 'eva', why: 'the server did not take the password' },
+  });
   const dialog = page.getByRole('dialog', { name: 'Sign in to office' });
   await expect(dialog).toContainText('eva');
+  await expect(dialog).toContainText('the server did not take the password');
   await accessible(page);
   await page.getByLabel('Password').fill('secret');
   await page.keyboard.press('Enter');
@@ -67,12 +70,19 @@ test('names the place that the browser goes to', async ({ page }) => {
 });
 
 test('shows what a server wants to change, and agrees to nothing by itself', async ({ page }) => {
-  const change = { domains: ['example.org'], networks: ['0.0.0.0/0'], names: true };
+  const change = {
+    domains: ['example.org'],
+    networks: Array.from({ length: 50 }, (_, at) => `10.${at}.0.0/16`),
+    in_all: 60,
+    gone: ['corp.example'],
+    names: true,
+  };
   await open(page, 'full', { change });
   const dialog = page.getByRole('dialog');
   await expect(dialog).toContainText('The server of office wants a change');
   await expect(dialog).toContainText('example.org');
-  await expect(dialog).toContainText('0.0.0.0/0');
+  await expect(dialog).toContainText('10.7.0.0/16 and 52 more, 60 in all');
+  await expect(dialog).toContainText('corp.example');
   await expect(dialog).toContainText('Looked up in the open');
   await accessible(page);
   await page.keyboard.press('Enter');

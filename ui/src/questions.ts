@@ -23,7 +23,7 @@ function secret(): HTMLInputElement {
 /** What the user answers. `undefined` leaves the question standing. */
 function dialog(name: string, question: Question): Promise<Reply | undefined> {
   if ('text' in question) {
-    const { purpose, user } = question.text;
+    const { purpose, user, why } = question.text;
     const input = purpose === 'user' ? text() : secret();
     input.required = true;
     const keep = el('input', { with: { type: 'checkbox' } });
@@ -31,6 +31,7 @@ function dialog(name: string, question: Question): Promise<Reply | undefined> {
       title: `Sign in to ${name}`,
       action: 'Sign in',
       body: [
+        why === null ? undefined : el('p', { class: 'told' }, why),
         user === null ? undefined : el('p', {}, user),
         field(purposes[purpose], input),
         el('label', { class: 'check' }, keep, 'Keep it on this computer'),
@@ -72,9 +73,12 @@ function dialog(name: string, question: Question): Promise<Reply | undefined> {
     });
   }
   if ('change' in question) {
-    const { domains, networks, names } = question.change;
-    const list = (all: readonly string[]): string =>
-      all.length > MOST ? `${all.slice(0, MOST).join(', ')} and more` : all.join(', ');
+    const { domains, networks, in_all: inAll, gone, names } = question.change;
+    const list = (all: readonly string[], count = all.length): string => {
+      const first = all.slice(0, MOST);
+      const more = count > first.length ? ` and ${count - first.length} more, ${count} in all` : '';
+      return first.join(', ') + more;
+    };
     const row = (what: string, isAsked: boolean, value: string): HTMLElement[] =>
       isAsked ? [el('dt', {}, what), el('dd', { class: 'told' }, value)] : [];
     return ask({
@@ -86,7 +90,8 @@ function dialog(name: string, question: Question): Promise<Reply | undefined> {
           'dl',
           { class: 'facts' },
           ...row('Look up all names under', domains.length > 0, list(domains)),
-          ...row('Goes directly', networks.length > 0, list(networks)),
+          ...row('Goes directly', networks.length > 0, list(networks, inAll)),
+          ...row('No longer looks up names under', gone.length > 0, list(gone)),
           ...row('Names', names, 'Looked up in the open'),
         ),
       ],

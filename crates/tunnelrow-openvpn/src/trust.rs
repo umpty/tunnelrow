@@ -43,6 +43,8 @@ struct Judge {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum BadCertificate {
+    #[error("<ca> is missing, the certificate that vouches for the server")]
+    NoAuthority,
     #[error("the certificate that vouches for the server cannot be read")]
     Authority,
     #[error("the file holds no certificate that stands by itself, only some that others vouch for")]
@@ -436,6 +438,9 @@ pub(crate) fn config(
         return Err(BadCertificate::NoTop);
     }
     if authorities.is_empty() && profile.fingerprints.is_empty() {
+        if profile.authorities.trim().is_empty() {
+            return Err(BadCertificate::NoAuthority);
+        }
         return Err(BadCertificate::Authority);
     }
     #[expect(

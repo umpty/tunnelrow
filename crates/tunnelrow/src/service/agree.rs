@@ -65,24 +65,74 @@ fn missing(before: &Offer, now: &Offer) -> Vec<IpNet> {
     sorted(IpNet::aggregate(&left))
 }
 
-/// An offer that still holds everything from before, and what of that nobody carries any more.
-pub(super) fn keep(before: &Offer, now: &Offer) -> (Offer, Vec<IpNet>, bool) {
+/// What a server gave up and is still held.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Opens {
+    networks: Vec<IpNet>,
+    domains: Vec<Domain>,
+    /// It names nobody any more who is asked for names.
+    names: bool,
+}
+
+/// Everything that a yes is for. The user sees the beginning of a long list and how long it is.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Change {
+    /// Names that the server wants.
+    domains: Vec<Domain>,
+    opens: Opens,
+}
+
+impl Change {
+    pub(super) fn question(&self) -> Question {
+        let networks = &self.opens.networks;
+        Question::Change {
+            domains: self.domains.clone(),
+            networks: networks.iter().take(MOST_SHOWN).copied().collect(),
+            in_all: networks.len(),
+            gone: self.opens.domains.clone(),
+            names: self.opens.names,
+        }
+    }
+}
+
+/// Whether names under one domain are also names under the other.
+fn lies_in(domain: &Domain, around: &Domain) -> bool {
+    let (domain, around) = (domain.to_string(), around.to_string());
+    let rest = domain.strip_suffix(&around);
+    rest.is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+}
+
+/// An offer that still holds everything from before, and what of that the server gave up. Names in `waiting` were never
+/// looked up at the server, because the user did not agree.
+pub(super) fn keep(before: &Offer, now: &Offer, waiting: &[Domain]) -> (Offer, Opens) {
     let mut kept = now.clone();
-    let mut lost = missing(before, now);
-    kept.excluded.retain(|hole| !covers(&lost, hole));
-    kept.networks.extend(&lost);
+    let mut networks = missing(before, now);
+    kept.excluded.retain(|hole| !covers(&networks, hole));
+    kept.networks.extend(&networks);
     // The network between the VPN and its server. It differs from server to server, so nobody is asked about it.
     let between: Vec<&IpNet> = before
         .networks
         .iter()
         .filter(|around| private(around) && before.addresses.iter().any(|own| around.contains(own)))
         .collect();
-    lost.retain(|network| !between.iter().any(|around| around.contains(network)));
+    networks.retain(|network| !between.iter().any(|around| around.contains(network)));
     let names = now.dns.is_empty() && !before.dns.is_empty();
     if names {
         kept.dns.clone_from(&before.dns);
     }
-    (kept, lost, names)
+    let is_gone = |domain: &&Domain| {
+        !now.domains.iter().any(|around| lies_in(domain, around))
+            && !waiting.contains(domain)
+            && !is_public(domain)
+    };
+    let domains: Vec<Domain> = before.domains.iter().filter(is_gone).cloned().collect();
+    kept.domains.extend(domains.iter().cloned());
+    let opens = Opens {
+        networks,
+        domains,
+        names,
+    };
+    (kept, opens)
 }
 
 /// A name under which everybody can have one, such as `com` or `co.uk`. A name that no list knows, such as `corp`,
@@ -126,56 +176,50 @@ impl Service {
         wishes
     }
 
-    /// Puts what servers want before the user, or takes it away when it does not matter any more.
+    /// Puts what servers want before the user, or takes it away when it does not matter any more. Anything that is
+    /// different is a new question with a new number.
     pub(super) fn ask_changes(&mut self) {
         for (name, node) in &mut self.nodes {
-            let mut domains = self.wanted.get(name).cloned().unwrap_or_default();
-            domains.truncate(MOST_SHOWN);
-            let mut networks = node.opens.0.clone();
-            networks.truncate(MOST_SHOWN);
-            let names = node.opens.1;
-            let question = Question::Change {
-                domains,
-                networks,
-                names,
+            let change = Change {
+                domains: self.wanted.get(name).cloned().unwrap_or_default(),
+                opens: node.opens.clone(),
             };
-            let nothing = Question::Change {
-                domains: Vec::new(),
-                networks: Vec::new(),
-                names: false,
-            };
-            let is_there = node
+            if change == Change::default() || node.declined.as_ref() == Some(&change) {
+                node.change = None;
+            } else if node
                 .change
                 .as_ref()
-                .is_some_and(|(_, before)| *before == question);
-            if question == nothing || node.declined.as_ref() == Some(&question) {
-                node.change = None;
-            } else if !is_there {
+                .is_none_or(|(_, before)| *before != change)
+            {
                 self.turn += 1;
-                node.change = Some((self.turn, question));
+                node.change = Some((self.turn, change));
             }
         }
     }
 
-    /// The user answers such a question.
+    /// The user answers such a question. A yes is for what belonged to its number, and for nothing that came after it.
     pub(super) fn change(&mut self, name: &Name, agrees: bool) -> Result<(), String> {
         let Some(node) = self.nodes.get_mut(name) else {
             return Ok(());
         };
-        let Some((_, question)) = node.change.take() else {
+        let Some((_, change)) = node.change.take() else {
             return Ok(());
         };
         if !agrees {
-            node.declined = Some(question);
+            node.declined = Some(change);
             return Ok(());
         }
-        let opens = std::mem::take(&mut node.opens);
+        if node.opens != change.opens {
+            self.ask_changes();
+            return Err("the server changed it in the meantime. Look at it again".to_owned());
+        }
         let raw = node.raw.clone();
         let failed = |error: StoreError| error.to_string();
-        if let Some(domains) = self.wanted.remove(name) {
-            self.store.agree(name, domains).map_err(failed)?;
+        if !change.domains.is_empty() {
+            self.store.agree(name, change.domains).map_err(failed)?;
+            self.wanted.remove(name);
         }
-        if let Some(raw) = raw.filter(|_| opens.1 || !opens.0.is_empty()) {
+        if let Some(raw) = raw.filter(|_| change.opens != Opens::default()) {
             self.store.offered(name, raw.clone()).map_err(failed)?;
             return self.offered(name, raw);
         }
@@ -222,14 +266,16 @@ mod tests {
     fn what_was_held_stays_held() {
         let all = offer(&["0.0.0.0/0"], &[]);
         let some = offer(&["10.0.0.0/8"], &[]);
-        let (kept, lost, _) = keep(&some, &all);
+        let (kept, opens) = keep(&some, &all, &[]);
+        let lost = opens.networks;
         assert!(lost.is_empty() && kept == all);
-        let (kept, lost, _) = keep(&all, &some);
+        let (kept, Opens { networks: lost, .. }) = keep(&all, &some, &[]);
         assert_eq!(texts(&IpNet::aggregate(&kept.networks)), ["0.0.0.0/0"]);
         assert_eq!(lost.len(), 8);
         // A new exception is as good as a network that is gone.
         let holes = offer(&["0.0.0.0/0"], &["198.51.100.0/24", "10.0.0.0/8"]);
-        let (kept, lost, _) = keep(&offer(&["0.0.0.0/0"], &["10.0.0.0/8"]), &holes);
+        let (kept, Opens { networks: lost, .. }) =
+            keep(&offer(&["0.0.0.0/0"], &["10.0.0.0/8"]), &holes, &[]);
         assert_eq!(texts(&lost), ["198.51.100.0/24"]);
         assert_eq!(texts(&kept.excluded), ["10.0.0.0/8"]);
     }
@@ -240,9 +286,55 @@ mod tests {
         before.addresses = vec!["10.8.0.2".parse().unwrap()];
         before.dns = vec!["10.8.0.1".parse().unwrap()];
         let now = offer(&["10.9.0.0/24", "10.20.0.0/16"], &[]);
-        let (kept, lost, names) = keep(&before, &now);
+        let (kept, opens) = keep(&before, &now, &[]);
+        let (lost, names) = (opens.networks, opens.names);
         assert!(lost.is_empty() && kept.networks.len() == 3);
         assert!(names && kept.dns == before.dns);
+    }
+
+    #[test]
+    fn domains_stay_until_the_user_agrees() {
+        let with = |domains: &[&str]| Offer {
+            domains: domains.iter().map(|name| name.parse().unwrap()).collect(),
+            ..offer(&["10.0.0.0/8"], &[])
+        };
+        let before = with(&["corp.example", "lab.example", "waits.example", "com"]);
+        let waiting = ["waits.example".parse().unwrap()];
+        let (kept, opens) = keep(&before, &with(&["example.net", "lab.example"]), &waiting);
+        assert_eq!(
+            kept.domains,
+            with(&["example.net", "lab.example", "corp.example"]).domains
+        );
+        assert_eq!(opens.domains, with(&["corp.example"]).domains);
+        // One around it answers the same names.
+        let (kept, opens) = keep(&with(&["a.corp.example"]), &with(&["corp.example"]), &[]);
+        assert_eq!((kept.domains.len(), opens), (1, Opens::default()));
+        let (_, opens) = keep(&with(&["xcorp.example"]), &with(&["corp.example"]), &[]);
+        assert_eq!(opens.domains.len(), 1);
+    }
+
+    #[test]
+    fn a_long_list_says_how_long_it_is() {
+        let networks: Vec<IpNet> = (0..60)
+            .map(|at| format!("198.51.100.{at}/32").parse().unwrap())
+            .collect();
+        let made = |count: usize| Change {
+            opens: Opens {
+                networks: networks[..count].to_vec(),
+                ..Opens::default()
+            },
+            ..Change::default()
+        };
+        let Question::Change {
+            networks: shown,
+            in_all,
+            ..
+        } = made(60).question()
+        else {
+            panic!("a change")
+        };
+        assert_eq!((shown.len(), in_all), (MOST_SHOWN, 60));
+        assert_ne!(made(59), made(60));
     }
 
     #[test]
@@ -276,7 +368,7 @@ mod tests {
             ..Offer::default()
         };
         let start = std::time::Instant::now();
-        let (kept, lost, _) = keep(&made(&one, &[]), &made(&two, &one));
+        let (kept, Opens { networks: lost, .. }) = keep(&made(&one, &[]), &made(&two, &one), &[]);
         assert_eq!((kept.networks.len(), lost.len()), (8192, 4096));
         assert_eq!(kept.excluded, []);
         assert!(start.elapsed().as_secs() < 2, "{:?}", start.elapsed());
@@ -303,7 +395,7 @@ mod tests {
                 }
             };
             let (before, now) = (made(&before), made(&now));
-            let (kept, lost, _) = keep(&before, &now);
+            let (kept, Opens { networks: lost, .. }) = keep(&before, &now, &[]);
             let edges = before.networks.iter().chain(&before.excluded).chain(&now.networks).chain(&now.excluded).flat_map(|net| [net.addr(), net.broadcast()]);
             for address in probes.into_iter().map(|bits| IpAddr::V4(bits.into())).chain(edges) {
                 let (was, is) = (carries(&before, address), carries(&now, address));

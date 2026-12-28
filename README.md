@@ -52,7 +52,7 @@ A file for OpenVPN works with servers of 2.4 and newer, over UDP and TCP. Keys a
 
 What the file itself puts in the VPN, such as `redirect-gateway`, is held from the first moment. Often only the server says it. Then nothing can be held back before the very first connection, and `status` says so.
 
-What was held stays held. When a server comes back and carries less, or names no DNS server any more, tunnelrow goes on as before and asks you first. It also asks before a server may look up names of its own next to another VPN that carries everything. All names under an ending that belongs to everybody, such as `com` or `co.uk`, are never given to it.
+What was held stays held. When a server comes back and carries less, or no longer names a DNS server or a domain, tunnelrow goes on as before and asks you first. It also asks before a server may look up names of its own next to another VPN that carries everything. All names under an ending that belongs to everybody, such as `com` or `co.uk`, are never given to it.
 
 A file can name several servers, also in `<connection>` blocks and with UDP and TCP mixed. When one of them cannot be trusted or does not answer, the next one gets its turn.
 

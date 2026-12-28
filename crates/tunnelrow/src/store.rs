@@ -645,10 +645,13 @@ mod tests {
         };
         store.offered(&name, offer.clone()).unwrap();
         store.end(&name, Some("no".to_owned())).unwrap();
+        let domains: Vec<Domain> = vec!["corp.example".parse().unwrap()];
+        store.agree(&name, domains.clone()).unwrap();
         // A window that shows the settings has nothing new to show.
         assert_eq!(store.changes, before);
         let mut again = Store::open(place.path().to_owned()).unwrap();
         assert_eq!(again.offer(&name), Some(&offer));
+        assert_eq!(again.agreed(&name), domains);
         assert_eq!(again.ended(&name).unwrap(), "no");
         again.end(&name, None).unwrap();
         let (profile, secrets) = vpn("a");

@@ -81,7 +81,7 @@ impl Service {
                 calm: Instant::now(),
                 asked: None,
                 raw: None,
-                opens: (Vec::new(), false),
+                opens: super::agree::Opens::default(),
                 change: None,
                 declined: None,
                 given: BTreeMap::new(),

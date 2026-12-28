@@ -4,6 +4,7 @@ use crate::channel::{
     CONTROL, Channel, Hello, RESET_CLIENT, RESET_CLIENT_OWN, RESET_SERVER, SOFT_RESET,
 };
 use crate::data::{self, Cipher, Keys, frame, unframe};
+use crate::import::words;
 use crate::push::Pushed;
 use crate::trust::{self, BadCertificate};
 use crate::wrap::{HEAD, Wrap};
@@ -104,6 +105,8 @@ pub struct Session {
     stage: Stage,
     worked: bool,
     cipher: Option<Cipher>,
+    /// Why it asks once more.
+    why: Option<String>,
 }
 
 enum Trouble {
@@ -115,6 +118,38 @@ enum Trouble {
     Over(String),
     /// The server did not take the user.
     Refused(String),
+}
+
+/// What a server says about a refusal, behind a sentence of ours.
+fn because(told: &str) -> String {
+    let told = tunnelrow_core::text::shown(told.trim());
+    if told.is_empty() {
+        return told;
+    }
+    format!(": {told}")
+}
+
+/// Reads `[backoff 5,advance no]:reason`. A server cannot keep the user waiting for longer than an hour that way.
+fn later(rest: &str) -> (Duration, &str) {
+    let inside = rest.strip_prefix('[').and_then(|rest| rest.split_once(']'));
+    let (flags, told) = inside.unwrap_or(("", rest));
+    let wait = flags
+        .split(',')
+        .find_map(|flag| flag.trim().strip_prefix("backoff ")?.trim().parse().ok());
+    let wait = Duration::from_secs(wait.unwrap_or(0)).min(Duration::from_hours(1));
+    (wait, told.trim_start_matches(':'))
+}
+
+/// Where a connection stopped that nobody answers.
+fn silence(connection: &Connection, is_hidden: bool) -> String {
+    let what = if connection.remote.is_some() {
+        return "the server answers, and then says nothing more".to_owned();
+    } else if is_hidden {
+        "Is its address right, and is the key in <tls-auth> or <tls-crypt> still the one of the server?"
+    } else {
+        "Is its address right, and is it one that wants no key in <tls-auth> or <tls-crypt>?"
+    };
+    format!("the server does not answer. {what}")
 }
 
 fn text(secret: Option<&SecretText>) -> &str {
@@ -153,6 +188,7 @@ impl Session {
             stage: Stage::Pauses(Instant::now()),
             worked: false,
             cipher: None,
+            why: None,
             profile: start.profile.clone(),
         })
     }
@@ -164,15 +200,16 @@ impl Session {
             .as_ref()
             .is_some_and(|key| trust::is_locked(key.text()));
         if locked && self.passphrase.is_none() {
-            let (purpose, user) = (Purpose::Passphrase, None);
-            return Some((Asked::Text(purpose), Question::Text { purpose, user }));
+            let (purpose, user, why) = (Purpose::Passphrase, None, self.why.clone());
+            return Some((Asked::Text(purpose), Question::Text { purpose, user, why }));
         }
         if !self.profile.signs_in || self.token.is_some() {
             return None;
         }
         let ask = |purpose| {
             let user = self.user.clone().filter(|_| purpose != Purpose::User);
-            Some((Asked::Text(purpose), Question::Text { purpose, user }))
+            let why = self.why.clone();
+            Some((Asked::Text(purpose), Question::Text { purpose, user, why }))
         };
         if self.user.is_none() {
             return ask(Purpose::User);
@@ -235,6 +272,7 @@ impl Session {
                 Ok(config) => self.config = Some(config),
                 Err(BadCertificate::Passphrase) => {
                     self.passphrase = None;
+                    self.why = Some(BadCertificate::Passphrase.to_string());
                     actions.push(Action::Tell(News::Refused(Purpose::Passphrase)));
                     return self.begin(now, actions);
                 }
@@ -505,7 +543,16 @@ impl Session {
     ) -> Result<(), Trouble> {
         let (word, rest) = said.split_once(',').unwrap_or((said, ""));
         match word {
-            "PUSH_REPLY" => self.pushed(rest, now, actions)?,
+            // OpenVPN takes nothing of such a message either.
+            "PUSH_REPLY"
+                if rest
+                    .trim_end_matches(['\r', '\n'])
+                    .contains(|letter: char| letter.is_ascii_control()) =>
+            {
+                let reason = "the server hands out options with characters that nobody can see";
+                return Err(Trouble::Next(reason.to_owned()));
+            }
+            "PUSH_REPLY" => self.pushed(rest.trim_end(), now, actions)?,
             "AUTH_FAILED" => return Err(Trouble::Refused(rest.to_owned())),
             "AUTH_PENDING" => {
                 let wait = rest
@@ -564,17 +611,28 @@ impl Session {
         }
         let mut more = false;
         for option in options.split(',') {
-            if option == "push-continuation 2" {
+            let words = words(option);
+            let read = words.as_ref().map(|words| words.join(" "));
+            if read.as_deref() == Some("push-continuation 2") {
                 more = true;
                 continue;
             }
-            let word = option.split_whitespace().next().unwrap_or_default();
+            let word = words.as_ref().and_then(|words| words.first());
+            let word = word.map_or("", String::as_str);
             let about_routes = matches!(
                 word,
                 "route" | "route-ipv6" | "redirect-gateway" | "dhcp-option" | "dns"
             );
             let mut filters = self.profile.filters.iter();
-            let filter = filters.find(|filter| option.starts_with(filter.text.as_str()));
+            // OpenVPN compares the line without the spaces before it. What the line means has to pass as well, because
+            // quotes and tabs would hide it.
+            let line = option.trim_start_matches(|letter: char| {
+                letter.is_ascii_whitespace() || letter == '\x0b'
+            });
+            let filter = filters.find(|filter| {
+                let fits = |text: &str| text.starts_with(filter.text.as_str());
+                fits(line) || read.as_deref().is_some_and(fits)
+            });
             match filter.map(|filter| filter.verdict) {
                 Some(Verdict::Ignore) => {}
                 Some(Verdict::Reject) => {
@@ -584,7 +642,11 @@ impl Session {
                     )));
                 }
                 _ if about_routes && self.profile.own_routes => {}
-                _ => connection.got.take(option),
+                _ => {
+                    if let Some(words) = &words {
+                        connection.got.option(words);
+                    }
+                }
             }
         }
         if more {
@@ -651,6 +713,22 @@ impl Session {
 
     fn refused(&mut self, told: &str, now: Instant, actions: &mut Vec<Action>) {
         self.tries = 0;
+        if let Some(rest) = told.strip_prefix("TEMP") {
+            let (flags, told) = later(rest);
+            let reason = format!("the server says to try again later{}", because(told));
+            self.again(Some(reason), now, actions);
+            if let Stage::Pauses(until) = &mut self.stage {
+                *until = (*until).max(now + flags);
+            }
+            return;
+        }
+        if told.starts_with("Data channel cipher negotiation failed") {
+            let reason = format!(
+                "the server and the file have no way of encrypting in common{}",
+                because(told)
+            );
+            return self.again(Some(reason), now, actions);
+        }
         let had_code = self.code.take().is_some() && self.worked;
         self.challenge = None;
         let had_token = self.token.take().is_some();
@@ -668,18 +746,17 @@ impl Session {
             return;
         }
         if !self.profile.signs_in {
-            let told = tunnelrow_core::text::shown(told);
-            let reason = if told.is_empty() {
-                String::new()
-            } else {
-                format!(": {told}")
-            };
+            let reason = because(told);
             return self.end(
                 format!("the server does not let this client in{reason}"),
                 actions,
             );
         }
         self.password = None;
+        self.why = Some(format!(
+            "the server did not take the password{}",
+            because(told)
+        ));
         actions.push(Action::Tell(News::Refused(Purpose::Password)));
         self.stage = Stage::Pauses(now);
     }
@@ -719,7 +796,10 @@ impl Session {
             return Ok(());
         }
         if now > connection.until {
-            return Err(Trouble::Again);
+            return Err(Trouble::Next(silence(
+                connection,
+                self.profile.hidden.is_some(),
+            )));
         }
         let agreed = connection
             .channels
@@ -878,6 +958,7 @@ impl Adapter for Session {
         let Some(asked) = self.asked.take() else {
             return;
         };
+        self.why = None;
         match (asked, answer) {
             (Asked::Text(Purpose::User), Answer::Text { text, .. }) => {
                 self.user = Some(text.text().to_owned());
@@ -908,7 +989,10 @@ impl Adapter for Session {
     fn broken(&mut self, now: Instant, actions: &mut Vec<Action>) {
         // One over UDP does not break. What is said here is about an earlier one then.
         if self.is_over_tcp() {
-            self.again(None, now, actions);
+            let is_new =
+                matches!(&self.stage, Stage::Tries(connection) if connection.remote.is_none());
+            let reason = is_new.then(|| "no connection to the server over TCP. Is its address and port right, and is TCP let through?".to_owned());
+            self.again(reason, now, actions);
         }
     }
 

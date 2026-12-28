@@ -650,6 +650,131 @@ mod server {
     }
 
     #[test]
+    fn no_spelling_gets_around_a_filter() {
+        for (spelling, is_read) in [
+            (" redirect-gateway def1", true),
+            ("  redirect-gateway   def1", true),
+            ("\"redirect-gateway\" def1", true),
+            ("'redirect-gateway' def1", true),
+            ("\"redirect-gateway\"def1", true),
+            ("redirect-gateway def1 # x", true),
+            ("redirect-gateway \"def1\"", true),
+            ("redirect\"-gateway\" def1", false),
+            ("redirect\\-gateway def1", false),
+            ("\"redirect-gateway def1\"", false),
+            ("\"redirect-gateway", false),
+            ("Redirect-Gateway def1", false),
+            ("--redirect-gateway def1", false),
+            ("\u{a0}redirect-gateway def1", false),
+            ("#redirect-gateway def1", false),
+            (";redirect-gateway def1", false),
+        ] {
+            let push = PUSH.replace(",ifconfig", &format!(",{spelling},ifconfig"));
+            let all = "0.0.0.0/0".parse().unwrap();
+            let takes = |more: &str| {
+                let mut lab = Lab::new(&push, more);
+                lab.settle();
+                offer(&lab.told).map(|offer| offer.networks.contains(&all))
+            };
+            assert_eq!(takes(""), Some(is_read), "{spelling:?}");
+            let filter = |verdict| format!("pull-filter {verdict} \"redirect-gateway\"");
+            assert_eq!(takes(&filter("ignore")), Some(false), "{spelling:?}");
+            if is_read {
+                assert_eq!(takes(&filter("reject")), None, "{spelling:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn options_with_characters_that_nobody_sees_are_not_taken() {
+        for spelling in [
+            "\tredirect-gateway def1",
+            "route\x0b10.1.0.0",
+            "echo \x1b[2J",
+            "echo \n x",
+        ] {
+            let mut lab = Lab::new(
+                &PUSH.replace(",ifconfig", &format!(",{spelling},ifconfig")),
+                "",
+            );
+            lab.settle();
+            assert!(offer(&lab.told).is_none(), "{spelling:?}");
+            assert!(lab.reason().contains("nobody can see"), "{}", lab.reason());
+        }
+    }
+
+    const SIGNS_IN: &str = "auth-user-pass\n<auth-user-pass>\neva\nsecret\n</auth-user-pass>";
+
+    #[test]
+    fn a_refusal_that_is_not_about_the_password_keeps_it() {
+        for (said, reason) in [
+            (
+                "AUTH_FAILED,Data channel cipher negotiation failed (no shared cipher)",
+                "no shared cipher",
+            ),
+            ("AUTH_FAILED,TEMP[backoff 30]:busy", "busy"),
+            ("AUTH_FAILED,TEMP", "later"),
+        ] {
+            let mut lab = Lab::new(said, SIGNS_IN);
+            lab.settle();
+            let is_about_it = |news: &News| matches!(news, News::Refused(_) | News::Ask(_));
+            assert!(!lab.told.iter().any(is_about_it), "{:?}", lab.told);
+            assert!(lab.reason().contains(reason), "{}", lab.reason());
+            if said.contains("backoff") {
+                let count = lab.server.said.len();
+                lab.pass(25);
+                assert_eq!(lab.server.said.len(), count);
+            }
+            for _ in 0..10 {
+                lab.pass(40);
+            }
+            // It goes on, however often the server says that.
+            assert_eq!(lab.state(), State::Connecting);
+            assert!(!lab.told.iter().any(is_about_it), "{:?}", lab.told);
+        }
+    }
+
+    #[test]
+    fn a_password_without_an_answer_is_sent_three_times() {
+        let mut lab = Lab::new("INFO,nothing", SIGNS_IN);
+        lab.settle();
+        let mut sent = 0;
+        for _ in 0..200 {
+            lab.server.said.clear();
+            lab.pass(5);
+            sent += lab
+                .server
+                .said
+                .iter()
+                .filter(|said| *said == "secret")
+                .count();
+        }
+        assert_eq!(sent, 2);
+        assert_eq!(
+            lab.told.last(),
+            Some(&News::Ended {
+                reason: "the server gives no answer to the password".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn it_says_that_nobody_answers() {
+        let mut lab = Lab::new(PUSH, "");
+        lab.server.asleep = true;
+        lab.settle();
+        assert_eq!(lab.reason(), "");
+        for _ in 0..25 {
+            lab.pass(1);
+        }
+        assert!(lab.reason().contains("does not answer"), "{:?}", lab.told);
+        assert_eq!(lab.state(), State::Connecting);
+        lab.server.asleep = false;
+        lab.pass(5);
+        assert_eq!(lab.state(), State::Up);
+    }
+
+    #[test]
     fn routes_of_the_server_are_left_when_the_file_has_its_own() {
         let push = PUSH.replace(
             ",ifconfig",

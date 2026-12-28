@@ -90,6 +90,8 @@ pub enum Question {
     Text {
         purpose: Purpose,
         user: Option<String>,
+        /// What was wrong with the last answer, in a sentence.
+        why: Option<String>,
     },
     /// A code that works once, with what the server says about it.
     Code { text: String },
@@ -106,20 +108,33 @@ pub enum Question {
     /// under these domains may be looked up at the server, and whether these networks may go directly from now on.
     Change {
         domains: Vec<Domain>,
+        /// The first of them. `in_all` says how many there are.
         networks: Vec<IpNet>,
+        in_all: usize,
+        /// Names under these are not looked up at the server any more.
+        gone: Vec<Domain>,
         /// Whether names may be looked up in the open, because the server names nobody for that any more.
         names: bool,
     },
 }
 
 impl Question {
+    /// What was wrong with the last answer.
+    pub fn why(&self) -> Option<&str> {
+        match self {
+            Self::Text { why, .. } => why.as_deref(),
+            _ => None,
+        }
+    }
+
     /// Cuts what a server says to a length that can be shown, and refuses an address that is not one of the web.
     pub fn checked(self) -> Result<Self, &'static str> {
         let short = |text: String| -> String { text.chars().take(LONGEST_TEXT).collect() };
         Ok(match self {
-            Self::Text { purpose, user } => Self::Text {
+            Self::Text { purpose, user, why } => Self::Text {
                 purpose,
                 user: user.map(short),
+                why: why.map(short),
             },
             Self::Code { text } => Self::Code { text: short(text) },
             Self::Certificate {

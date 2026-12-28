@@ -165,17 +165,36 @@ file 4 client auth-user-pass 'static-challenge "Code of your phone" 1' 'tls-vers
 try 4 || true
 asked() { tr --json status | jq -c '.lines[] | select(.name == "vpn4").asked.question'; }
 answer() { printf '%s\n' "$1" | tr answer vpn4 > /dev/null 2>&1 || true; }
-is "asks for the name" '{"text":{"purpose":"user","user":null}}' "$(asked)"
+is "asks for the name" '{"text":{"purpose":"user","user":null,"why":null}}' "$(asked)"
 answer eva
-is "asks for the password" '{"text":{"purpose":"password","user":"eva"}}' "$(asked)"
+is "asks for the password" '{"text":{"purpose":"password","user":"eva","why":null}}' "$(asked)"
 answer wrong
 is "asks for the code" '{"code":{"text":"Code of your phone"}}' "$(asked)"
 answer 123456
-is "a wrong password is asked again" '{"text":{"purpose":"password","user":"eva"}}' "$(asked)"
+is "a wrong password is asked again" '{"text":{"purpose":"password","user":"eva","why":"the server did not take the password"}}' "$(asked)"
 is "it went to the server once" 1 "$(grep -c 'verification failed for peer\|Auth Username/Password verification failed' server4.log)"
 answer secret
 answer 123456
 reaches "the right one connects" 4
+tr off --all
+restart4() {
+  kill -9 "$(pgrep -f 'dev tun4 ')"
+  sleep 0.5
+  server 4 --setenv WANTED "$1" --auth-user-pass-verify ./check via-file --push "route 198.51.100.0 255.255.255.0"
+}
+restart4 secret
+sed -i '/static-challenge/d' vpn4.ovpn
+mv vpn4.ovpn vpn9.ovpn
+tr import vpn9.ovpn > /dev/null 2>&1
+tr on vpn9 < /dev/null > /dev/null 2>&1 || true
+printf 'eva\n' | tr answer vpn9 --keep > /dev/null 2>&1 || true
+printf 'secret\n' | tr answer vpn9 --keep > /dev/null 2>&1 || true
+kept() { grep -c secret /var/lib/tunnelrow/keys.json || true; }
+is "a password that works is kept" "10.8.4.2 1" "$(get 198.51.100.7) $(kept)"
+restart4 another
+for _ in {1..30}; do [ "$(tr --json status | jq -r '.lines[] | select(.name == "vpn9").condition')" != asks ] || break; sleep 1; done
+is "one that is refused is kept no longer" 0 "$(kept)"
+is "and it is said" "the server did not take the password" "$(tr --json status | jq -r '.lines[] | select(.name == "vpn9").problem')"
 tr off --all
 
 echo "== over TCP"
@@ -230,9 +249,9 @@ tr import apart > import8.log 2>&1 || true
 asked() { tr --json status | jq -c ".lines[] | select(.name == \"$1\").asked.question"; }
 for form in old new; do
   tr on "$form-key" < /dev/null > /dev/null 2>&1 || true
-  is "asks for the passphrase of the $form form" '{"text":{"purpose":"passphrase","user":null}}' "$(asked "$form-key")"
+  is "asks for the passphrase of the $form form" '{"text":{"purpose":"passphrase","user":null,"why":null}}' "$(asked "$form-key")"
   printf 'wrong\n' | tr answer "$form-key" > /dev/null 2>&1 || true
-  is "a wrong one is asked again" '{"text":{"purpose":"passphrase","user":null}}' "$(asked "$form-key")"
+  is "a wrong one is asked again" '{"text":{"purpose":"passphrase","user":null,"why":"the passphrase of the private key is wrong"}}' "$(asked "$form-key")"
   printf 'open\n' | tr answer "$form-key" > /dev/null 2>&1 || true
   reaches "the right one connects" 8
   tr off --all

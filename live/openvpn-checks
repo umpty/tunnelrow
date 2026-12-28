@@ -58,10 +58,13 @@ cp -a /usr/sbin sbin
 printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> %s/names.log\n' "$work" > sbin/resolvectl
 chmod 755 "$work" sbin/resolvectl
 : > names.log
-home sh -c "mount --bind sbin /usr/sbin && mount -t tmpfs tmpfs /run/systemd 2> /dev/null || { mkdir -p /run/systemd && mount -t tmpfs tmpfs /run/systemd; }
-  mkdir -p /run/systemd/resolve && : > /run/systemd/resolve/stub-resolv.conf && exec '$program' service run --owner 0" 2> service.log &
-service=$!
-for _ in {1..50}; do ! tr status > /dev/null 2>&1 || break; sleep 0.1; done
+run() {
+  home sh -c "mount --bind sbin /usr/sbin && mount -t tmpfs tmpfs /run/systemd 2> /dev/null || { mkdir -p /run/systemd && mount -t tmpfs tmpfs /run/systemd; }
+    mkdir -p /run/systemd/resolve && : > /run/systemd/resolve/stub-resolv.conf && echo \$\$ > service.pid && exec '$program' service run --owner 0" 2>> service.log &
+  service=$!
+  for _ in {1..50}; do ! tr status > /dev/null 2>&1 || break; sleep 0.1; done
+}
+run
 
 exec 3>&1 > made.log 2>&1
 now=(-days 30)
@@ -207,6 +210,47 @@ print=$(openssl x509 -in good.crt -noout -fingerprint -sha256 | cut -d= -f2)
 both "the fingerprint of the file" good "peer-fingerprint $print" on on
 both "another fingerprint" good "peer-fingerprint ${print//[1-9]/0}" no no "the certificate of the server is not the one that the file names"
 
+echo "== how options are written"
+# Each has a network of its own. OpenVPN says in its environment which it took.
+spellings=('route %s' ' route %s' '"route" %s' "'route' %s" '"route"%s' 'route "%s"' 'rou"te" %s' '"route %s"'
+  'Route %s' 'ROUTE %s' '--route %s' '#route %s' ' ;route %s' 'route %s # more' 'route %s;more' 'route#%s' '"route %s' 'route\ %s' 'rou\te %s'
+  '\"route %s' 'route \ %s' "route '%s'" '  "" route %s' 'route  %s  ' 'route %s"' "ro'ute %s")
+printf '#!/bin/sh\nenv | sed -n "s/^route_network_[0-9]*=//p" > %s/theirs\n' "$work" > took
+chmod 755 took
+spelled() {
+  for at in "${!spellings[@]}"; do
+    line=${spellings[at]/\%s/10.77.$at.0}
+    line=${line//\\/\\\\}
+    printf 'push "%s 255.255.255.0"\n' "${line//\"/\\\"}"
+  done > pushes
+  serve 1200 good --config pushes
+  file spelled "remote 192.0.2.1 1200\n$tls\n$1"
+  : > theirs
+  home openvpn --config spelled.ovpn --dev tunx --ifconfig-noexec --route-noexec --script-security 2 --route-up ./took --verb 3 > spelled.log 2>&1 &
+  for _ in {1..80}; do ! grep -q 'Initialization Sequence Completed\|Exiting' spelled.log || break; sleep 0.1; done
+  home pkill -9 -f spelled.ovpn || true
+  turn_on spelled
+  until_on spelled
+  tr --json status | jq -r '.lines[] | select(.name == "spelled").networks[]' | sed -n 's/^\(10\.77\..*\)\/.*/\1/p' | sort > ours
+  sort -o theirs theirs
+  tr off --all
+  tr remove spelled > /dev/null
+  stop
+}
+spelled ""
+is "every spelling is read as OpenVPN reads it" "$(cat theirs)" "$(cat ours)"
+is "and some were taken" yes "$([ "$(wc -l < ours)" -gt 8 ] && echo yes)"
+echo "      $(wc -l < ours) of ${#spellings[@]} are taken"
+spelled 'pull-filter ignore "route "'
+is "OpenVPN lets these around its filter" "10.77.2.0 10.77.3.0 10.77.4.0" "$(xargs < theirs)"
+is "we let none" "" "$(cat ours)"
+spellings=($'\troute %s' 'route %s')
+spelled ""
+is "neither takes a list with a tab in it" "" "$(cat theirs ours)"
+spellings=($'\xc2\xa0route %s')
+spelled ""
+is "or a space that is none" "" "$(cat theirs ours)"
+
 echo "== lists of what was revoked"
 both "nothing revoked" good "$(crl top.none)" on on
 both "a list that is too old" good "$(crl top.old)" no no "the list of revoked certificates is too old"
@@ -249,8 +293,9 @@ is "a file that names everything holds before its server answers" nothing "$(get
 home python3 -c 'import socket
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 for port in (53, 853, 9):
-    try: s.sendto(b"x", ("198.51.100.7", port))
-    except OSError: pass'
+    for to in ("198.51.100.7", "192.0.2.1"):
+        try: port == 9 and to != "198.51.100.7" or s.sendto(b"x", (to, port))
+        except OSError: pass'
 is "also questions for names" nothing "$(get 198.51.100.53 1)"
 sleep 0.5
 far pkill tcpdump
@@ -298,11 +343,77 @@ until_on office
 sleep 1
 told() { grep -c "^domain .*$1" names.log || true; }
 is "next to one that carries everything it is asked first" '["corp.example"]' "$(asks office | jq -c .domains)"
+number() { tr --json status | jq --arg name "$1" '.lines[] | select(.name == $name).asked.number'; }
 is "until then nobody looks there" 0 "$(told corp.example)"
 is "all of com is refused" 1 "$(problem office | grep -c 'under com, which belongs to everybody')"
 echo y | tr answer office > /dev/null 2>&1 || true
 sleep 1
 is "after yes it is asked no more" null "$(asks office)"
+cat > names.py << 'END'
+# Answers each question with the number of the server that was asked: 10, 11, or 0 for the one of the network itself.
+import select, socket
+socks = {}
+for address in ("10.10.0.1", "10.11.0.1", "192.0.2.1"):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_IP, 15, 1)
+    s.bind((address, 53))
+    socks[s] = int(address.split(".")[1])
+while True:
+    for s in select.select(list(socks), [], [])[0]:
+        data, to = s.recvfrom(999)
+        question = data[12:data.index(b"\0", 12) + 5]
+        answer = b"\xc0\x0c\0\1\0\1\0\0\0\1\0\4" + bytes([192, 0, 2, socks[s]])
+        s.sendto(data[:2] + b"\x81\x80\0\1\0\1\0\0\0\0" + question + answer, to)
+END
+far python3 names.py > names.out 2>&1 &
+who() {
+  home python3 -c 'import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(3)
+name = b"".join(bytes([len(part)]) + part.encode() for part in sys.argv[1].split("."))
+s.sendto(b"\1\2\1\0\0\1\0\0\0\0\0\0" + name + b"\0\0\1\0\1", ("198.18.53.53", 53))
+try: print(s.recv(999)[-1])
+except OSError: print("nobody")' "$1"
+}
+sleep 0.5
+is "and those names go to it, and others to the first" "10 11 11" "$(who a.corp.example) $(who example.net) $(who example.com)"
+stop
+serve 1200 good --local 192.0.2.3 --push "route 10.77.0.0 255.255.0.0" --push "dhcp-option DNS 10.10.0.1"
+for _ in {1..30}; do [ "$(asks office)" = null ] || break; sleep 1; done
+is "a server that names a domain no more is asked about" '["corp.example"]' "$(asks office | jq -c .gone)"
+is "until then those names go to it" 10 "$(who b.corp.example)"
+kill -9 "$(cat service.pid)"
+wait "$service" 2> /dev/null || true
+run
+for _ in {1..30}; do [ "$(asks office)" = null ] || break; sleep 1; done
+is "also after a crash" '10 ["corp.example"]' "$(who c.corp.example) $(asks office | jq -c .gone)"
+echo y | tr answer office > /dev/null 2>&1 || true
+sleep 1
+is "after yes they do not" "11 null" "$(who d.corp.example) $(asks office)"
+stop
+routes() { for at in $(seq 1 "$1"); do printf -- '--push\0route 203.0.113.%s 255.255.255.255\0' "$((at * 2))"; done; }
+mapfile -d '' -t many < <(routes 60)
+serve 1200 good --local 192.0.2.3 "${many[@]}" --push "route 10.77.0.0 255.255.0.0" --push "dhcp-option DNS 10.10.0.1"
+for _ in {1..30}; do [ "$(tr --json status | jq '.lines[] | select(.name == "office").networks_in_all')" -lt 60 ] || break; sleep 1; done
+stop
+serve 1200 good --local 192.0.2.3 --push "route 203.0.113.120 255.255.255.255" --push "route 10.77.0.0 255.255.0.0" \
+  --push "dhcp-option DNS 10.10.0.1"
+for _ in {1..30}; do [ "$(asks office)" = null ] || break; sleep 1; done
+is "a long list says how long it is" "50 59" "$(asks office | jq -r '"\(.networks | length) \(.in_all)"')"
+before=$(number office)
+stop
+serve 1200 good --local 192.0.2.3 --push "route 10.77.0.0 255.255.0.0" --push "dhcp-option DNS 10.10.0.1"
+for _ in {1..30}; do [ "$(asks office | jq .in_all)" = 59 ] || break; sleep 1; done
+is "one more is another question" "60 yes" "$(asks office | jq .in_all) $([ "$(number office)" != "$before" ] && echo yes)"
+old=$(home python3 -c 'import json, socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.connect("/run/tunnelrow/control")
+s.sendall(json.dumps({"answer": {"name": "office", "number": int(sys.argv[1]), "answer": {"agree": {}}}}).encode() + b"\n")
+print(s.makefile().readline(), end="")' "$before")
+is "a yes to the one before does nothing" "1 60" "$(grep -c 'not asked any more' <<< "$old" || true) $(asks office | jq .in_all)"
+echo y | tr answer office > answered.log 2>&1 || true
+sleep 1
+is "a yes to this one does" "null 1" "$(asks office) $(grep -c 'and 52 more, 60 in all' answered.log || true)"
 is "and com never was" 0 "$(grep -c '^domain .*[ ~.]com\( \|$\)' names.log || true)"
 tr off --all
 kill -9 "$first"

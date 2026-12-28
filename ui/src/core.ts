@@ -21,6 +21,7 @@ const question = z.union([
     text: z.object({
       purpose: z.enum(['user', 'password', 'shared-secret', 'passphrase']),
       user: z.string().nullable(),
+      why: z.string().nullable(),
     }),
   }),
   z.object({ code: z.object({ text: z.string() }) }),
@@ -37,6 +38,8 @@ const question = z.union([
     change: z.object({
       domains: z.array(z.string()),
       networks: z.array(z.string()),
+      in_all: z.number(),
+      gone: z.array(z.string()),
       names: z.boolean(),
     }),
   }),

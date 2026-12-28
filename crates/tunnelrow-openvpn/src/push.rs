@@ -1,6 +1,7 @@
 //! What a server hands out, and the same options in a file. Everything that is not known here is left out.
 
 use crate::data::Cipher;
+use crate::import::words;
 use ipnet::{IpNet, Ipv4Net};
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
@@ -29,10 +30,23 @@ fn network(address: &str, mask: Option<&str>) -> Option<IpNet> {
     Some(Ipv4Net::with_netmask(address, mask).ok()?.trunc().into())
 }
 
+/// Whether a route says where it leads. A name in it is not looked up.
+pub(crate) fn is_route(key: &str, values: &[String]) -> bool {
+    let mut pushed = Pushed::default();
+    pushed.option(&[&[key.to_owned()], values].concat());
+    !(pushed.offer.networks.is_empty() && pushed.offer.excluded.is_empty())
+}
+
 impl Pushed {
     /// Takes one option, by its words.
     pub(crate) fn take(&mut self, option: &str) {
-        let words: Vec<&str> = option.split_whitespace().collect();
+        if let Some(words) = words(option) {
+            self.option(&words);
+        }
+    }
+
+    pub(crate) fn option(&mut self, words: &[String]) {
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
         let word = |at: usize| words.get(at).copied().unwrap_or_default();
         let offer = &mut self.offer;
         if offer.networks.len() + offer.excluded.len() + offer.domains.len() + offer.dns.len()
