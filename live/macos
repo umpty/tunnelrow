@@ -224,7 +224,8 @@ tr off --all
 echo "== the service stops and starts as for an update"
 # Sends all the time, as programs do that were there before the VPN: over the table, and past it at the network card.
 send_all_the_time() {
-  python3 - << 'END' &
+  # As root, because macOS asks its user before other programs reach the local network.
+  sudo python3 - << 'END' &
 import socket, time
 def make(family, option=None):
     s = socket.socket(family, socket.SOCK_DGRAM)
@@ -289,7 +290,7 @@ is "names are looked up inside" 203.0.113.1 "$(get web.example.com)"
 sleep 1
 is "nothing leaked" 0 "$(leaked '> 203.0.113.1 17')"
 tr off --all
-kill "$sender"
+sudo pkill -f "python3 -"
 
 echo "== rules of the owner"
 sudo pfctl -s rules > "$work/rules" 2> /dev/null
@@ -314,7 +315,7 @@ tr guard work always
 sudo ifconfig feth0 alias 10.9.0.5/24
 sleep 2
 watch_wire
-get 10.9.0.7 1 > /dev/null
+sudo curl --silent --max-time 1 http://10.9.0.7/ > /dev/null
 is "nothing leaked" 0 "$(leaked '> 17\.')"
 is "it says what happens" 1 "$(tr which 10.9.0.7 | grep -c 'it is blocked')"
 sudo ifconfig feth0 -alias 10.9.0.5
