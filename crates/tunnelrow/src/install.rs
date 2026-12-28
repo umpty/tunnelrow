@@ -141,10 +141,12 @@ pub(crate) fn install(owner: u32) -> anyhow::Result<()> {
     copy_program()?;
     write_whole(Path::new(places::SERVICE), description(owner).as_bytes())?;
     fs::set_permissions(places::SERVICE, fs::Permissions::from_mode(0o644))?;
+    // One that was killed leaves its socket behind.
+    remove(&places::socket())?;
     start()?;
     wait(
         "the service was started and does not answer. Its log says why",
-        || places::socket().exists(),
+        || tunnelrow_client::service::status().is_ok(),
     )
 }
 

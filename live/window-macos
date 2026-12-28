@@ -67,9 +67,23 @@ tr rule add 192.0.2.7 --to office
 tr rule add 10.9.0.0/16 --to direct
 tr on quiet
 sleep 3
+is "nothing is wrong" null "$(tr --json status | python3 -c 'import json, sys; print(json.dumps(json.load(sys.stdin)["problem"]))')"
 is "a program goes out at the last VPN" 203.0.114.1 "$(curl --silent --max-time 5 http://198.51.100.1/)"
 picture window
-ask 'click menu bar item 1 of menu bar 2' > /dev/null &
+# The menu opens at a click of the mouse and not at one of System Events.
+click_menu() {
+  osascript -l JavaScript - << 'END' > /dev/null
+ObjC.import("CoreGraphics");
+const item = Application("System Events").processes.byName("tunnelrow-app").menuBars[1].menuBarItems[0];
+const [x, y] = item.position(), [width, height] = item.size();
+const at = $.CGPointMake(x + width / 2, y + height / 2);
+for (const kind of [$.kCGEventMouseMoved, $.kCGEventLeftMouseDown, $.kCGEventLeftMouseUp]) {
+  $.CGEventPost($.kCGHIDEventTap, $.CGEventCreateMouseEvent($(), kind, at, $.kCGMouseButtonLeft));
+  delay(0.2);
+}
+END
+}
+click_menu
 sleep 2
 picture menu
 names=$(ask 'get name of every menu item of menu 1 of menu bar item 1 of menu bar 2')
@@ -107,11 +121,16 @@ ask 'keystroke "q" using command down' > /dev/null
 sleep 2
 is "quit ends it" 0 "$(pgrep -x tunnelrow-app | wc -l | awk '{ print $1 }')"
 is "the VPN stays on without the window" 1 "$(tr --json status | python3 -c 'import json, sys; print(sum(line["condition"] == "on" for line in json.load(sys.stdin)["lines"] if line["hops"]))')"
+[ "$failed" = 0 ] || { tr --json status; tail -20 /Library/Logs/tunnelrow.log; }
 sudo pkill -STOP -f 'tunnelrow service run'
 open "$app"
 sleep 12
 picture held
-is "the window says who holds the internet" 1 "$(ask 'entire contents of window 1' | grep -c 'holds the internet closed')"
+click_menu
+sleep 2
+picture held-menu
+is "the menu has a way out" 1 "$(ask 'get name of every menu item of menu 1 of menu bar item 1 of menu bar 2' | grep -c 'Open the Internet Again')"
+ask 'key code 53' > /dev/null
 sudo "$app/Contents/MacOS/tunnelrow" service open
 is "and there is a way out when the service hangs" 10.77.0.2 "$(curl --silent --max-time 5 http://198.51.100.1/)"
 sudo "$app/Contents/MacOS/tunnelrow" service install

@@ -126,6 +126,14 @@ fn tunnel(name: &str) -> bool {
         .any(|kind| name.starts_with(kind))
 }
 
+/// Whether the route for everything leads into our own interface. Without such a route the system answers with the half
+/// of everything that we made ourselves, which is as it should be.
+fn is_astray(route: &str, own: Option<&str>) -> bool {
+    own.is_some()
+        && field(route, "destination") == Some("default")
+        && field(route, "interface") == own
+}
+
 /// What the network of this machine looks like now, apart from our own interface.
 pub fn link(own: Option<&str>) -> Link {
     let default =
@@ -145,10 +153,7 @@ pub fn link(own: Option<&str>) -> Link {
             .and_then(|_| gateway(&six)),
         mtu: USUAL_MTU,
         resolvers: resolvers(),
-        astray: own.is_some()
-            && [&four, &six]
-                .iter()
-                .any(|text| field(text, "interface") == own),
+        astray: [&four, &six].iter().any(|text| is_astray(text, own)),
         ..Link::default()
     };
     for found in interfaces(&run("ifconfig", &["-a"], None).unwrap_or_default()) {
@@ -791,6 +796,15 @@ mod tests {
                 "192.168.1.0/24".parse().unwrap()
             ]
         );
+    }
+
+    #[test]
+    fn our_own_half_of_everything_is_not_astray() {
+        let own = Some("utun4");
+        let half = "   route to: ::\ndestination: ::\n       mask: 8000::\n  interface: utun4\n      flags: <UP,DONE,STATIC>\n";
+        assert!(!is_astray(half, own));
+        let whole = "   route to: default\ndestination: default\n       mask: default\n  interface: utun4\n";
+        assert!(is_astray(whole, own) && !is_astray(whole, Some("en0")) && !is_astray(whole, None));
     }
 
     #[test]
