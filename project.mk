@@ -30,6 +30,7 @@ endif
 
 bundle-linux: notices
 	cargo build --release --locked --package tunnelrow --package tunnelrow-app
+	openconnect/pack $(MACHINE)-unknown-linux-musl target/release
 	cd crates/tunnelrow-app && ../../ui/node_modules/.bin/tauri bundle --bundles deb,appimage --config ../../packaging/bundle.json
 	mkdir -p dist
 	cp target/release/bundle/deb/*.deb dist/tunnelrow-v$(VERSION)-linux-$(MACHINE).deb
@@ -39,15 +40,17 @@ MAC_TARGETS ?= aarch64-apple-darwin x86_64-apple-darwin
 
 bundle-macos: contents := target/bundle/tunnelrow.app/Contents
 bundle-macos: notices
-	for target in $(MAC_TARGETS); do rustup target add $$target && cargo build --release --locked --package tunnelrow --package tunnelrow-app --target $$target || exit 1; done
+	for target in $(MAC_TARGETS); do rustup target add $$target && cargo build --release --locked --package tunnelrow --package tunnelrow-app --target $$target && openconnect/pack $$target target/$$target/release || exit 1; done
 	rm -rf target/bundle
 	mkdir -p "$(contents)/MacOS" "$(contents)/Resources" dist
-	for program in tunnelrow tunnelrow-app; do lipo -create -output "$(contents)/MacOS/$$program" $$(for target in $(MAC_TARGETS); do echo target/$$target/release/$$program; done) || exit 1; done
+	for program in tunnelrow tunnelrow-app tunnelrow-openconnect; do lipo -create -output "$(contents)/MacOS/$$program" $$(for target in $(MAC_TARGETS); do echo target/$$target/release/$$program; done) || exit 1; done
 	cp packaging/Info.plist "$(contents)/Info.plist"
 	cp crates/tunnelrow-app/icons/icon.icns LICENSE NOTICES ui/dist/licenses.md "$(contents)/Resources/"
+	cp target/$(firstword $(MAC_TARGETS))/release/NOTICES-openconnect "$(contents)/Resources/"
 	plutil -replace CFBundleShortVersionString -string "$(VERSION)" "$(contents)/Info.plist"
 	plutil -replace CFBundleVersion -string "$(VERSION)" "$(contents)/Info.plist"
 	plutil -lint "$(contents)/Info.plist"
+	codesign --force --options runtime --sign - "$(contents)/MacOS/tunnelrow-openconnect"
 	codesign --force --options runtime --sign - "$(contents)/MacOS/tunnelrow"
 	codesign --force --options runtime --sign - target/bundle/tunnelrow.app
 	codesign --verify --strict target/bundle/tunnelrow.app

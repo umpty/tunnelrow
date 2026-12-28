@@ -131,7 +131,7 @@ tunnelrow add fortigate work --server vpn.example.com --user eva
 tunnelrow on work
 ```
 
-`on` asks for what it needs: whether an unknown certificate is right, the password, a code. From a script, `tunnelrow answer work` takes one answer from standard input. An unknown certificate is shown with its SHA-256 before anything is sent, and one that changed is asked about again. On macOS the system judges it, with the authorities that you or your company added. On Linux the list of the system does, and a server that forgets to send a certificate in between is asked about too. A password and a code are sent once. When the server refuses the password it is asked for again; after a refused code, and when the session of the server runs out, only `tunnelrow on work` starts again.
+`on` asks for what it needs: whether an unknown certificate is right, the password, a code. From a script, `tunnelrow answer work` takes one answer from standard input. An unknown certificate is shown with its SHA-256 before anything is sent, and one that changed is asked about again. On macOS the system judges it, with the authorities that you or your company added. On Linux the list of the system does, and a server that forgets to send a certificate in between is asked about too. A certificate that the system vouches for is taken without a question, also in place of one that you trusted. A password and a code are sent once. When the server refuses the password it says why and asks again, and only a wrong password is no longer kept. A kept one that got no answer, because the service or the machine stopped, is asked about too; after a refused code, and when the session of the server runs out, only `tunnelrow on work` starts again.
 
 | Option of `add fortigate` | |
 |---|---|
@@ -148,13 +148,14 @@ It works with rules, next to other VPNs and behind one, like a VPN from a file.
 - A server that wants FortiClient to check the machine first is not possible. tunnelrow says so and does not claim to have passed a check.
 - The connection is TLS over TCP. DTLS, which is faster on a bad line, is not there yet.
 - Behind another VPN it is not signed out when it is switched off, because that would show its server. Nor is it when the service is killed. The server ends such a session by itself after a while.
-- A server can also name domains whose names are asked inside. One that stands for a whole top-level domain, such as `com`, is not taken, unless it comes from `--domain`.
+- Next to a VPN that carries everything, the networks and domains that its server names are only taken once you agree. `tunnelrow status` says that it asks.
 - What belongs in the VPN is known once the server has said it. Before the first connection nothing is held back.
 - Whether a certificate was revoked is not asked on Linux. On macOS that is up to the system.
 - A connection that breaks before the password is tried again for some minutes. One that breaks right after it ends the VPN, because the password is not sent twice.
+- On Linux it needs a kernel from 5.9 on, which can say that the program is in its cage.
 - On Linux, names of single domains are only asked inside where systemd-resolved runs.
 
-A program of its own, `tunnelrow-openconnect`, speaks the protocol. It runs as a user of its own that may do nothing but talk to the service, belongs next to `tunnelrow`, and is there in every package. See [openconnect/README.md](openconnect/README.md), and [what is checked, and by which test](docs/fortigate-conformance.md).
+A program of its own, `tunnelrow-openconnect`, speaks the protocol. It runs as a user of its own that may do nothing but talk to the service, belongs next to `tunnelrow`, and is there in every package. `service install` puts it at `/Library/PrivilegedHelperTools/tunnelrow-openconnect` on macOS and at `/usr/local/libexec/tunnelrow-openconnect` on Linux. You can put another build of it there. See [openconnect/README.md](openconnect/README.md), and [what is checked, and by which test](docs/fortigate-conformance.md).
 
 ### When a VPN drops
 

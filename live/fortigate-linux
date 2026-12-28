@@ -317,7 +317,8 @@ shows() {
   printf 'subjectAltName=IP:%s\nextendedKeyUsage=%s\n' "$2" "$3" > "$work/more"
   openssl x509 -req -in "$work/request" -CA "$work/$1.pem" -CAkey "$work/$1.key" -CAcreateserial -days "$4" -extfile "$work/more" -out "$work/shows/cert.pem" 2> /dev/null
   order "shows $work/shows"
-  sleep 0.5
+  # One for no day at all runs out meanwhile.
+  sleep 2
   tr on known --no-wait > /dev/null 2>&1
   until_it_is asks "it asks" known
 }
@@ -331,7 +332,7 @@ done << 'END'
 for_another_address strong 203.0.115.9 serverAuth 30 mismatch
 by_an_authority_with_a_short_key weak 203.0.115.1 serverAuth 30 weak
 only_for_clients strong 203.0.115.1 clientAuth 30 purpose
-that_has_run_out strong 203.0.115.1 serverAuth -1 expired
+that_has_run_out strong 203.0.115.1 serverAuth 0 expired
 END
 tr off known
 cat "$work/authorities" > "$list"

@@ -108,11 +108,14 @@ fn lies_in(domain: &Domain, around: &Domain) -> bool {
     rest.is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
 }
 
-/// Every domain that an offer has a server for, each once.
+/// Every domain that an offer names, each once.
 fn asked_for(offer: &Offer) -> Vec<Domain> {
-    let mut domains = Vec::new();
-    for (domain, _) in offer.resolvers(false) {
-        domains.extend(domain.filter(|domain| !domains.contains(domain)));
+    let others = offer.names.iter().flat_map(|names| &names.domains);
+    let mut domains: Vec<Domain> = Vec::new();
+    for domain in others.chain(&offer.domains) {
+        if !domains.contains(domain) {
+            domains.push(domain.clone());
+        }
     }
     domains
 }
@@ -214,7 +217,15 @@ pub(super) struct Wishes {
 impl Wishes {
     fn sort(offer: &Offer, is_beside: bool, is_known: impl Fn(&Domain) -> bool) -> Self {
         let mut wishes = Self::default();
-        for domain in asked_for(offer) {
+        let mut domains = asked_for(offer);
+        // Without a server nobody can be asked about them.
+        let served = offer.resolvers(false);
+        domains.retain(|one| {
+            served
+                .iter()
+                .any(|(domain, _)| domain.as_ref() == Some(one))
+        });
+        for domain in domains {
             let place = if is_public(&domain) {
                 &mut wishes.refused
             } else if is_beside && !is_known(&domain) {

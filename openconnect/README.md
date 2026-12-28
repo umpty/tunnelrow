@@ -12,11 +12,20 @@ It needs a C compiler, `make`, `perl` and `curl`, and on Linux the headers of th
 
 ## License
 
-`tunnelrow-openconnect.c` is under [MIT](../LICENSE), like tunnelrow. libopenconnect is under the LGPL, version 2.1. To use a changed one, unpack it, change it, put its new archive and SHA-256 in `sources`, and build. The new program takes the place of the old one next to `tunnelrow`.
+`tunnelrow-openconnect.c` is under [MIT](../LICENSE), like tunnelrow. libopenconnect is under the LGPL, version 2.1. To use a changed one, unpack it, change it, put its new archive and SHA-256 in `sources`, and build. The new program takes the place of the installed one:
+
+```sh
+sudo install -m 755 target/openconnect/arm64/tunnelrow-openconnect /Library/PrivilegedHelperTools/tunnelrow-openconnect   # macOS
+sudo install -m 755 target/openconnect/x86_64/tunnelrow-openconnect /usr/local/libexec/tunnelrow-openconnect              # Linux
+```
+
+The next `tunnelrow on` uses it. `tunnelrow service install` puts the one of the package back.
+
+On Linux musl is inside too, under MIT. Its text is in `musl-COPYRIGHT` and in `NOTICES-openconnect`.
 
 ## Its cage
 
-Once it runs it can open no file and no connection, and start nothing. On Linux it takes a list of allowed calls from the service and puts it on before it reads anything of a server, on macOS a sandbox is around it from the start. So a call that a new version of a library needs may be refused. `cage.rs` in `crates/tunnelrow-system` has the list. `HOSTILE=1 openconnect/build target/openconnect` also makes the program that tries to get out.
+Once it runs it can open no file and no connection, and start nothing. On Linux it takes a list of allowed calls from the service and puts it on before it reads anything of a server, on macOS a sandbox is around it from the start. So a call that a new version of a library needs may be refused. `cage.rs` in `crates/tunnelrow-system` has the list. `HOSTILE=1 openconnect/build target/openconnect` also makes one that tries to get out, and one that does not put on its part of the cage.
 
 ## Packages
 

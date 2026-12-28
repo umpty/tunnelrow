@@ -6,6 +6,8 @@ Tests:
 
 - `gate`: `crates/tunnelrow-openconnect/tests/gate.rs`, driver and program against a server of the lab, which can also mean harm. `make fortigate`, in CI on Linux.
 - `linux`: `live/fortigate-linux`, the service as root, with every packet on the wire. In CI.
+- `words`: `crates/tunnelrow-openconnect/tests/program.rs`, small scripts in the place of the program that say what they have no reason to say. On every system, in every test run.
+- `systemd`: `live/fortigate-systemd`, the installed service under systemd. In CI.
 - `macos`: `live/fortigate-macos`, the installed service. Only on a virtual Mac by hand.
 
 There was no test against a real FortiGate yet.
@@ -18,12 +20,15 @@ It reads what a server says with code in C, so it is treated as if somebody will
 |---|---|---|---|
 | A user of its own for each VPN, without any right of root | `tunnelrow-system` `cage.rs` `enter` | `linux`, `macos` its program has a user of its own | `macos` and `linux` there is nothing that it could do |
 | It makes no connection. The service opens each one, only to the server of the profile, and hands it over | `driver.rs` `connect`, `program` `connect` | `gate` `a_password_connects_and_packets_go_both_ways` | the same, for an address, this machine and the service |
+| Not more than 16 descriptors | `cage.rs` `limit` | - | `linux`, `macos` there is nothing that it could do |
 | It opens, writes and lists no file, also not in `/tmp`, `/var/tmp`, `/dev/shm` and `/proc` | Linux: `cage.rs` `filters`. macOS: `PROFILE` and `JUDGE`, where it can read what belongs to the system | `gate` `a_realm_and_a_client_certificate_reach_the_server`: the certificate is given to it in memory | the same |
 | It starts no process or program | `filters`, `PROFILE` | - | the same |
 | It names no other program as the receiver of a packet | `filters` `sendto`, `PROFILE` | - | the same, and `linux` nobody heard from it |
 | No shared memory, no memory that runs, no `prctl` but for names (Linux) | `filters` | - | `linux`, the same |
-| 256 MB, 8 threads, 16 descriptors, no file. On macOS a watcher ends it at 512 MB or more than 8 threads | `cage.rs` `limit`, `watch` | `macos` no more threads than it may | `linux`, the same. macOS: `live/hostile`, for the same watcher |
-| Without its cage it does not go on, and nothing secret goes over before the system confirms it | `process.rs` `is_closed`, `driver.rs` `word` | - | `linux`, `macos` without its cage it does not go on, without a password |
+| 256 MB, 8 threads, no file. On macOS a watcher ends it at 512 MB or more than 8 threads | `cage.rs` `limit`, `watch` | `macos` no more threads than it may | `linux`, the same. macOS: `live/hostile`, for the same watcher |
+| Without its cage it does not go on. On Linux the kernel has to count two filters more than the service has, which has some from systemd. On macOS the system has to say that it refuses the program to connect, to start another one and to write | `cage.rs` `is_closed` | `systemd` the right one connects, `cage.rs` `a_process_without_a_sandbox_is_noticed` | `systemd` a program without its filters does not go on and gets no password, `cage.rs` `filters_are_counted_and_not_only_seen` |
+| Each word has its time. Before it is ready only `ready`, `detail`, `log` and `ended` count, and a word at the wrong time ends the program | `turns.rs` | `turns.rs` `each_word_has_its_time`, every test of `gate` | `words` `before_it_is_ready_it_gets_nothing` |
+| It fills no disk: 200 lines a minute for each VPN, whatever the word, and on macOS a log that begins anew at 8 MB and keeps the one before | `driver.rs` `bounded`, `tunnelrow` `threads.rs` `turn_over` | `threads.rs` `a_log_that_is_too_large_begins_anew` | `words` `no_word_fills_the_log` |
 | It ends with the service | `cage.rs` `alone`, and the end of its socket | - | `linux`, `macos` its program ends with the service |
 | A service that sends to a server that stalls does not grow | `process.rs` `give`, `driver.rs` `MOST_WORDS` | `linux` it comes back | `linux` neither program grows by more than 32 MB |
 
@@ -31,10 +36,12 @@ It reads what a server says with code in C, so it is treated as if somebody will
 
 | Requirement | Code | Taken | Refused |
 |---|---|---|---|
-| Linux: the list of the system, the name or address, the dates, a key of 2048 bits, and only a certificate for servers | `program` `system_trusts` | `linux` nothing about the certificate | `linux` one for clients is not for a server. `gate` `an_unknown_certificate_is_shown_before_anything_is_sent` |
+| Linux: the list of the system, the name or address, the dates, a key of 2048 bits, and only a certificate for servers | `program` `system_trusts` | `linux` nothing about a certificate that is right | `linux` about one for another address, by an authority with a short key, only for clients, that has run out. `gate` `an_unknown_certificate_is_shown_before_anything_is_sent` |
 | macOS: the system judges, with the authorities of the user and of a company | `program` `system_trusts` | By hand against public servers: **no test that runs by itself** | `macos` it asks |
 | One that nobody vouches for is shown with its SHA-256, and nothing is sent before a yes | `program` `check_certificate` | `gate` `an_unknown_certificate_is_shown_before_anything_is_sent` | the same |
-| Another one than before is a question again, and says so | `driver.rs` `ask_about` | - | `gate` `a_changed_certificate_is_asked_about_and_gets_no_password` |
+| Another one than before that the system does not vouch for is a question again, and says so | `driver.rs` `ask_about` | - | `gate` `a_changed_certificate_is_asked_about_and_gets_no_password` |
+| One that the system vouches for is taken without a question, also in place of one that the user trusted | `program` `check_certificate` | `linux` nothing about a certificate that is right | - |
+| TLS 1.2 or newer | the library, and OpenSSL without what is older | `gate` `an_older_server_works_too` | TLS 1.1: **no test** |
 | One that the user trusts and that has run out is still taken, with a line in the log | `program` `check_certificate` | **no test** | - |
 | Whether it was revoked | Linux: not asked. macOS: up to the system | - | **no test** |
 | A redirect to another host or port is not followed | `program` `look_up` | - | `gate` `sent_to_another_host_or_port_it_does_not_go` |
@@ -44,12 +51,16 @@ It reads what a server says with code in C, so it is treated as if somebody will
 | Requirement | Code | Taken | Refused |
 |---|---|---|---|
 | Each is sent once. A line that breaks after that ends it | `program` `fill_form`, `driver.rs` `explain` | - | `gate` `a_password_is_not_sent_again_when_the_line_breaks` |
-| A refused password is forgotten and asked for, not sent again, also after a change of network and a new start of the service | `driver.rs` `explain`, `tunnelrow` `drivers.rs` `heard` | - | `gate` `a_wrong_password_is_sent_once_and_then_asked_for`, `linux` a kept password that is refused |
+| A kept password is written down as sent before it goes out. Killed before the answer, the service asks | `driver.rs` `word`, `tunnelrow` `drivers.rs` `sending` | `words` `it_gets_the_password_once_and_only_after_that_is_written_down` | `linux` killed before the answer, `words` `a_password_that_may_be_wrong_is_asked_for` |
+| Only a password that is wrong or has expired is no longer kept | `driver.rs` `explain` | - | `gate` `only_a_wrong_password_is_forgotten` |
+| A refused password is asked for with the reason, not sent again, also after a change of network and a new start of the service | `driver.rs` `explain`, `tunnelrow` `drivers.rs` `heard` | - | `gate` `a_wrong_password_is_sent_once_and_then_asked_for`, `linux` a kept password that is refused |
 | A refused code ends it | `program` `fill_form` | `gate` `a_code_is_the_second_step` | `gate` `a_wrong_code_ends_it` |
 | A session that ran out is not started again without the user | `driver.rs` `explain` | - | `gate` `a_session_that_ran_out_is_not_started_again` |
+| The service makes the address for the browser from the profile, and only with `--browser` | `driver.rs` `sign_in_at`, `turns.rs` | `gate` `the_browser_signs_in` | `words` `it_sends_nobody_to_a_place_of_its_own` |
+| Switching off signs out | `process.rs` `drop`, `program` `sign_out` | `gate` `switching_off_signs_out` | Behind another VPN: `linux` switching off does not show its server either |
 | The browser comes back with one request of one form, while the question stands | `program` `ticket_in` | `gate` `the_browser_signs_in` | the same, eleven other requests |
 | A check of the device is named, not answered | `program` `progress` | - | `gate` `a_check_of_the_device_is_named_and_not_answered` |
-| No secret, name or address inside in the log | `program` `note` | - | every test of `gate`, `linux`, `macos` |
+| No secret, name or address inside in the log, also when the server repeats one | `program` `note` | - | `gate` `what_a_server_repeats_of_a_secret_is_not_in_the_log`, the end of every other test |
 
 ## What a server hands out
 
@@ -60,14 +71,13 @@ It reads what a server says with code in C, so it is treated as if somebody will
 | Not more than 4096 networks and as many exceptions | `program` `say_offer`, `words.rs` | `gate` `more_networks_than_fit_are_left_out` | the same |
 | Redirects in circles, and an answer without an end | `program` `enough` | `gate` `a_server_without_an_end_gets_no_password_and_is_left`: it goes on when the server behaves | the same |
 | An exception takes away what this VPN carries, never what another one does | `tunnelrow-core` `plan.rs` | - | `linux` what the server leaves out stays with the other VPN |
-| A name without a dot, such as `com`, is not taken. `co.uk` is: see below | `words.rs` `named` | - | `words.rs` `a_top_level_domain_is_not_taken`, `gate` |
-| Within a session the networks stay as they were, whatever the server says when it is back | `program` `connected_again` | `gate` `a_cut_line_comes_back_without_a_password` | - |
+| A new sign-in with fewer networks or domains, also those with a server of their own: what was held stays held until a yes | `tunnelrow` `agree.rs` `keep` | `agree.rs` `what_was_held_stays_held`, `domains_with_a_server_of_their_own_stay_too` | the same |
+| Next to a VPN for everything, networks that the server names stay with that one until a yes | `agree.rs` `claims` | `linux` with one question | `linux` and what the server of the company wants of it, too. `agree.rs` `a_server_takes_nothing_from_a_vpn_for_everything_by_itself` |
+| The same for domains, also those with a server of their own. An ending that belongs to everybody, such as `com`: never | `agree.rs` `wishes` | `macos` nothing of it goes to the server of the company without a yes | `agree.rs` `domains_with_a_server_of_their_own_need_a_yes_too` |
+| Within a session the networks stay as they were, whatever the server says when it is back | `program` `connected_again` | `gate` `within_a_session_the_networks_stay` | the same |
 | Nothing leaves in the open while the line is down, the service is dead or it starts again | `tunnelrow-core` `plan.rs`, the firewall | `linux`, `macos` it comes back | `linux`, `macos` nothing for the company was on the wire |
 
 ## Not there yet
 
-- **A new sign-in with fewer networks.** What the server does not name any more then goes directly, without a question.
-- **Domains next to a VPN that carries everything.** The server gets the questions for the domains that it names, without a yes of the user, and also those for an ending such as `co.uk`.
-- **A network that the server names.** As with every kind, the longest network wins. A server that names an address takes its traffic from a VPN that carries everything. `tunnelrow which` shows it, and a rule of the user counts more.
 - **Before the first connection** it is not known what belongs in the VPN, so nothing is held.
-- **A service that is killed** between a kept password and the answer to it sends that password once more when it starts again.
+- **Not tried:** a real FortiGate, and whether a program that was taken over could send something out through the service of macOS that judges certificates.
