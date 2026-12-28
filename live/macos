@@ -229,7 +229,7 @@ tr on open
 is "goes out at its server" 203.0.115.1 "$(get 198.51.100.1)"
 is "names are looked up inside" 203.0.115.1 "$(get web.example.com)"
 is "a large file comes through" 5000000 "$(size 198.51.100.1/size/5000000)"
-is "what the server says is read by a user of its own" yes "$(ps -axo uid=,command= | awk '/[s]ervice speak/ && $1 >= 1952000000 { print "yes" }')"
+is "what the server says is read by a user of its own" yes "$(ps -axo uid=,command= | awk '/service [s]peak/ && $1 >= 1952000000 { print "yes" }')"
 order "off 203.0.115.1"
 watch_wire
 sleep 12
