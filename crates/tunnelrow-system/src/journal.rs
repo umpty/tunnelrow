@@ -229,7 +229,13 @@ mod tests {
             journal.update(|changes| changes.firewall = true);
             assert!(Journal::open(places.clone()).changes.firewall);
             journal.clear().unwrap();
-            assert!(!Journal::open(places).changes.firewall);
+            // The first place is still no place for a file, so only the second one is asked.
+            let [_, second] = places;
+            assert!(
+                !Journal::open([place.path().join("none"), second])
+                    .changes
+                    .firewall
+            );
         }
     }
 
