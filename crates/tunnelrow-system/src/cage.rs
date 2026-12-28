@@ -1,3 +1,7 @@
+#![expect(
+    unsafe_code,
+    reason = "the groups of a process can only be changed through system calls"
+)]
 //! A process that reads what strangers say: it owns nothing, sees no network, starts nothing and has little memory.
 //!
 //! [`confine`] is called by the process itself, as root and before anything else. After it there is no way back. Each
@@ -13,7 +17,7 @@ use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 use std::process::{Child, Command};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 /// The first of the users for this. Nobody hands out numbers here: not people, containers or systemd.
@@ -66,7 +70,8 @@ impl Drop for User {
 /// A process in its cage. Letting go of it ends it, with everything that it started.
 #[derive(Debug)]
 pub struct Caged {
-    child: Option<Child>,
+    /// `None` once it is over. Only while this is locked its number surely belongs to it.
+    child: Arc<Mutex<Option<Child>>>,
     user: Option<User>,
     /// Starts this program as another user, to end what that user still runs.
     program: std::path::PathBuf,
@@ -76,25 +81,79 @@ impl Caged {
     /// Starts a process. `command` has to be this program with the words that lead to [`confine`] for this user.
     pub fn start(command: &mut Command, user: User) -> io::Result<Self> {
         let program = command.get_program().into();
-        let child = spawn(command)?;
+        let child = Arc::new(Mutex::new(Some(spawn(command)?)));
+        #[cfg(target_os = "macos")]
+        watch(Arc::clone(&child));
         Ok(Self {
-            child: Some(child),
+            child,
             user: Some(user),
             program,
         })
     }
 
     /// True once it is gone by itself.
-    pub fn is_gone(&mut self) -> bool {
-        self.child
+    pub fn is_gone(&self) -> bool {
+        let mut child = self.child.lock().unwrap_or_else(PoisonError::into_inner);
+        let gone = child
             .as_mut()
-            .is_none_or(|child| child.try_wait().is_ok_and(|done| done.is_some()))
+            .is_none_or(|child| child.try_wait().is_ok_and(|done| done.is_some()));
+        if gone {
+            *child = None;
+        }
+        gone
     }
+}
+
+/// More than any reader needs. On Linux the system itself keeps to such a limit.
+#[cfg(target_os = "macos")]
+const MOST_MEMORY: u64 = 512 << 20;
+
+/// Bytes that a process really has. `None` when it is gone.
+#[cfg(target_os = "macos")]
+fn memory(process: libc::pid_t) -> Option<u64> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v2>::zeroed();
+    // SAFETY: for this flavor the system writes one rusage_info_v2, which `usage` has room for. All its fields are
+    // numbers, for which zero is a value.
+    unsafe {
+        let place = usage.as_mut_ptr().cast();
+        (libc::proc_pid_rusage(process, libc::RUSAGE_INFO_V2, place) == 0)
+            .then(|| usage.assume_init().ri_phys_footprint)
+    }
+}
+
+/// Ends a process that takes too much. macOS has limits for memory and does not keep to them.
+#[cfg(target_os = "macos")]
+fn watch(child: Arc<Mutex<Option<Child>>>) {
+    let look = move || {
+        let mut child = child.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(running) = child.as_mut() else {
+            return false;
+        };
+        let Some(memory) = libc::pid_t::try_from(running.id()).ok().and_then(memory) else {
+            return false;
+        };
+        if memory > MOST_MEMORY {
+            let _ = running.kill();
+        }
+        memory <= MOST_MEMORY
+    };
+    let _ = std::thread::Builder::new()
+        .name("watch".to_owned())
+        .spawn(move || {
+            while look() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
 }
 
 impl Drop for Caged {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
+        let child = self
+            .child
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(mut child) = child {
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -156,14 +215,21 @@ fn become_user(user: u32) -> io::Result<()> {
     if !is_ours(user) || !geteuid().is_root() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    #[cfg(target_os = "linux")]
-    nix::unistd::setgroups(&[])?;
+    // Otherwise it keeps those of root.
+    let group: libc::gid_t = user;
+    // SAFETY: the pointer is to one number, as the count says, and lives until the call ends.
+    if unsafe { libc::setgroups(1, &raw const group) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
     setgid(Gid::from_raw(user))?;
     setuid(Uid::from_raw(user))?;
     let is = geteuid().as_raw() == user && nix::unistd::getuid().as_raw() == user;
+    // SAFETY: with a count of zero nothing is written, and the number of groups comes back.
+    let groups = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    let left = format!("the rights of root stay: user {is}, {groups} groups");
     // It has to be impossible to go back, also when the system took the number but not the rights.
-    if !is || setuid(Uid::from_raw(0)).is_ok() {
-        return Err(io::ErrorKind::PermissionDenied.into());
+    if !is || groups > 1 || setuid(Uid::from_raw(0)).is_ok() {
+        return Err(io::Error::other(left));
     }
     Ok(())
 }
@@ -186,22 +252,28 @@ pub fn confine(user: u32, needs: Needs) -> io::Result<()> {
     if !is_ours(user) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let (memory, file, files) = match needs {
-        Needs::Nothing => (256 << 20, 0, 16),
-        Needs::Files => (512 << 20, 1 << 20, 32),
+    let (file, files) = match needs {
+        Needs::Nothing => (0, 16),
+        Needs::Files => (1 << 20, 32),
     };
     #[cfg(target_os = "linux")]
-    let threads = if needs == Needs::Nothing { 8 } else { 16 };
+    let (memory, threads) = match needs {
+        Needs::Nothing => (256 << 20, 8),
+        Needs::Files => (512 << 20, 16),
+    };
     for (what, most) in [
         (Resource::RLIMIT_CORE, 0),
         (Resource::RLIMIT_FSIZE, file),
         (Resource::RLIMIT_NOFILE, files),
+        // macOS knows this one and does not keep to it.
+        #[cfg(target_os = "linux")]
         (Resource::RLIMIT_DATA, memory),
+        #[cfg(target_os = "linux")]
+        (Resource::RLIMIT_NPROC, threads),
     ] {
-        setrlimit(what, most, most)?;
+        setrlimit(what, most, most)
+            .map_err(|error| io::Error::other(format!("{what:?}: {error}")))?;
     }
-    #[cfg(target_os = "linux")]
-    setrlimit(Resource::RLIMIT_NPROC, threads, threads)?;
     #[cfg(target_os = "linux")]
     linux::leave(user, needs)?;
     become_user(user)?;
@@ -214,7 +286,12 @@ pub fn confine(user: u32, needs: Needs) -> io::Result<()> {
 #[cfg(target_os = "macos")]
 pub fn sandboxed(program: &Path, needs: Needs) -> io::Result<Command> {
     let tool = find("sandbox-exec").ok_or(io::ErrorKind::NotFound)?;
-    let program = program.canonicalize()?;
+    let program = program.canonicalize().map_err(|error| {
+        io::Error::other(format!(
+            "{} is not for every user: {error}",
+            program.display()
+        ))
+    })?;
     let mut profile = String::from(PROFILE);
     if needs == Needs::Files {
         profile.push_str(FILES);

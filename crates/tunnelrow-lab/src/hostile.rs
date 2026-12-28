@@ -90,7 +90,7 @@ fn about(agreed: Option<u64>, overhead: u16, step: u16) -> Reply {
 /// A large one that differs from the one before.
 fn offer(turn: u32) -> Offer {
     let networks = (0..4000_u32).map(|at| {
-        let address = std::net::Ipv4Addr::from(0x0a42_0000 + (at * 16) + (turn % 2) * 8);
+        let address = std::net::Ipv4Addr::from(0x0a43_0000 + (at * 16) + (turn % 2) * 8);
         ipnet(address)
     });
     Offer {

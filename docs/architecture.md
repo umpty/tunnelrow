@@ -31,7 +31,7 @@ It connects to nothing else.
 | `ui` | What the window shows. It reaches one command of the app and nothing else | Nothing |
 | `crates/tunnelrow-lab` | A small internet for the tests. Never in a package | The core |
 
-`tunnelrow-system` holds the only code of the program that is not safe Rust, in `device.rs`. The lab has some of its own in `card.rs`.
+`tunnelrow-system` holds the only code of the program that is not safe Rust, in `device.rs` and `cage.rs`. The lab has some of its own in `card.rs`.
 
 ## Concurrency
 

@@ -6,6 +6,9 @@ set -uo pipefail
 program=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 work=$(mktemp -d)
 failed=0
+# Where every user can read it, as the installed one.
+install -m 755 "$program" /usr/local/tunnelrow-hostile
+program=/usr/local/tunnelrow-hostile
 case $(uname) in Linux) run=/run/tunnelrow state=/var/lib/tunnelrow ;; *) run=/var/run/tunnelrow state="/Library/Application Support/tunnelrow" ;; esac
 is() {
   if [ "$2" = "$3" ]; then echo "ok    $1"; else echo "WRONG $1: expected \"$2\", got \"$3\""; failed=1; fi
@@ -16,7 +19,7 @@ finish() {
   kill "$service" 2> /dev/null
   wait "$service" 2> /dev/null
   "$program" service repair > /dev/null 2>&1
-  rm -rf "$work" "$state"
+  rm -rf "$work" "$state" "$program"
 }
 trap finish EXIT
 start() {
@@ -85,7 +88,7 @@ for what in numbers offers news packets garbage deaf memory; do
   python3 -c 'import socket
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 for _ in range(60000):
-    try: s.sendto(b"x" * 1300, ("10.66.0.1", 9))
+    try: s.sendto(b"x" * 1300, ("10.67.0.1", 9))
     except OSError: pass'
   is "$what: the service still runs" yes "$(kill -0 "$service" && echo yes)"
   is "$what: it answers" yes "$(quick status)"
@@ -153,12 +156,13 @@ fi
 kill -9 "$service"
 wait "$service" 2> /dev/null
 sleep 1
-is "they end with the service" "" "$(readers)"
+# On macOS one that does not listen stays until the next service comes.
+[ "$(uname)" != Linux ] || is "they end with the service" "" "$(readers)"
 # One that stayed, as after a crash of the service.
 python3 -c 'import os, time
 if os.fork() == 0:
     os.setsid(); os.setgid(1952000003); os.setuid(1952000003); time.sleep(600)'
-is "one is left behind" 1 "$(readers | wc -l | awk '{ print $1 }')"
+is "one is left behind" yes "$([ -n "$(readers)" ] && echo yes)"
 start
 sleep 1
 tr off --all

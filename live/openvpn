@@ -94,7 +94,7 @@ file() {
 }
 block() { printf '<%s>\n%s\n</%s>' "$1" "$(cat "$2")" "$1"; }
 
-home "$program" service run --owner 0 2> service.log &
+ip netns exec tr-home "$program" service run --owner 0 2> service.log &
 service=$!
 for _ in {1..50}; do ! tr status > /dev/null 2>&1 || break; sleep 0.1; done
 try() {
@@ -113,8 +113,8 @@ is "goes directly at first" 192.0.2.2 "$(get 198.51.100.7)"
 try 1 || true
 reaches "everything goes through it" 1
 is "a large file comes through" 20000000 "$(home curl --silent --max-time 30 --output /dev/null --write-out '%{size_download}' http://198.51.100.7/20000000)"
-is "what the server says is read without rights" 1 "$(pgrep -c -u nobody -f 'service speak')"
-reader=$(pgrep -u nobody -f 'service speak')
+reader=$(pgrep -f 'service speak')
+is "what the server says is read by a user of its own" yes "$([ "$(stat -c %u "/proc/$reader")" -ge 1952000000 ] || [ "$(awk '/^Uid/ { print $2 }' "/proc/$reader/status")" -ge 1952000000 ] && echo yes)"
 is "that process has no new rights and no memory for others" "1 0" "$(awk '/^NoNewPrivs/ { print $2 }' "/proc/$reader/status") $(stat -c %u "/proc/$reader/mem")"
 is "the script did not run and is named" 1 "$(grep -c 'a script, never run: up' import1.log)"
 is "its DNS server is known" 10.8.1.1 "$(tr --json status | jq -r '.lines[0].dns[0]')"
@@ -184,6 +184,18 @@ file 6 client "$(block tls-crypt shared.key)" 'proto tcp'
 try 6 || true
 reaches "it connects" 6
 is "a large file comes through" 20000000 "$(home curl --silent --max-time 30 --output /dev/null --write-out '%{size_download}' http://198.51.100.7/20000000)"
+stalled=$(pgrep -f 'dev tun6 ')
+kill -STOP "$stalled"
+before=$(awk '/^VmRSS/ { print $2 }' "/proc/$service/status")
+home python3 -c 'import socket, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+end = time.time() + 6
+while time.time() < end:
+    try: s.sendto(b"x" * 1200, ("198.51.100.7", 9))
+    except OSError: pass'
+after=$(awk '/^VmRSS/ { print $2 }' "/proc/$service/status")
+is "a server that takes nothing any more costs little memory" yes "$([ $((after - before)) -lt 40000 ] && echo yes || echo "$before to $after kB")"
+kill -CONT "$stalled"
 far pkill -9 -f "dev tun6 "
 is "nothing leaks when the server is gone" nothing "$(get 198.51.100.7 2)"
 sleep 1
