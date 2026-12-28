@@ -119,6 +119,7 @@ tr import "$work"/*.conf > /dev/null 2>&1
 tr on one
 is "goes out at the server" 203.0.113.1 "$(get 198.51.100.1)"
 watch_wire
+is "nothing is wrong" null "$(tr --json status | python3 -c 'import json, sys; print(json.dumps(json.load(sys.stdin)["problem"]))')"
 is "names are looked up inside" 203.0.113.1 "$(get web.example.com)"
 is "IPv6 does not go around a VPN without it" nothing "$(get '[2001:db8:f::1]')"
 bound() { python3 -c "import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(1); s.setsockopt(0, 25, socket.if_nametoindex('feth0')); s.sendto(b'x', ('$1', $2)); print(s.recv(99).decode())" 2> /dev/null || echo nothing; }
