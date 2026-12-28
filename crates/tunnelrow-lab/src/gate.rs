@@ -391,6 +391,11 @@ struct Talk {
     tunnel: bool,
 }
 
+fn was_aborted(stream: &TcpStream) -> bool {
+    let looked = stream.peek(&mut [0]);
+    looked.is_err_and(|error| error.kind() == io::ErrorKind::ConnectionReset)
+}
+
 fn talk(
     mut stream: TcpStream,
     settings: Arc<ServerConfig>,
@@ -424,10 +429,7 @@ fn talk(
     while open.load(Ordering::Relaxed) && lock().cut == started {
         stalled |= lock().manner.stalled;
         if stalled {
-            if stream
-                .peek(&mut [0])
-                .is_err_and(|error| error.kind() == io::ErrorKind::ConnectionReset)
-            {
+            if was_aborted(&stream) {
                 return;
             }
             thread::sleep(TURN);
