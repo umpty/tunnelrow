@@ -209,9 +209,9 @@ same "the network is as before"
 
 echo "== one through another"
 tr chain add both one two
-watch_wire
 tr on both
 is "goes out at the last" 203.0.114.1 "$(get 198.51.100.1)"
+watch_wire
 is "a large file comes through" 20000000 "$(size 198.51.100.1/size/20000000)"
 is "the wire shows only the first server" 0 "$(leaked '> 203.0.113.1 17')"
 order "off 203.0.113.1"
@@ -219,6 +219,108 @@ watch_wire
 is "it stops when the first is gone" nothing "$(get 198.51.100.1 2)"
 is "nothing leaked" 0 "$(leaked '> 203.0.113.1 17')"
 order "on 203.0.113.1"
+tr off --all
+
+echo "== the service stops and starts as for an update"
+# Sends all the time, as programs do that were there before the VPN: over the table, and past it at the network card.
+send_all_the_time() {
+  # As root, because macOS asks its user before other programs reach the local network.
+  sudo python3 - << 'END' &
+import socket, time
+def make(family, option=None):
+    s = socket.socket(family, socket.SOCK_DGRAM)
+    s.setblocking(False)
+    if option: s.setsockopt(*option, socket.if_nametoindex("feth0"))
+    return s
+four, six = socket.AF_INET, socket.AF_INET6
+senders = [(make(four), ("198.51.100.1", 9)), (make(four, (0, 25)), ("198.51.100.1", 9)), (make(four, (0, 25)), ("10.77.0.53", 53)), (make(six), ("2001:db8:f::1", 9)), (make(six, (41, 125)), ("2001:db8:f::1", 9))]
+while True:
+    for s, to in senders:
+        try: s.sendto(b"x" * 20, to)
+        except OSError: pass
+    time.sleep(0.01)
+END
+  sender=$!
+}
+watch_wire
+send_all_the_time
+sleep 4
+is "the watcher sees all of it" 3 "$(leaked '> (17|1[.]|9[.]|2606)')"
+tr on one
+is "goes out at the server" 203.0.113.1 "$(get 198.51.100.1)"
+watch_wire
+sudo "$program" service install
+wait_for 203.0.113.1
+is "it is on again" 203.0.113.1 "$(get 198.51.100.1)"
+is "nothing leaked" 0 "$(leaked '> 203.0.113.1 17')"
+
+echo "== another program throws the firewall away"
+sudo pfctl -F all 2> /dev/null
+sleep 7
+is "the guard is back" yes "$([ "$(sudo pfctl -a com.apple/tunnelrow -s rules 2> /dev/null | wc -l)" -gt 3 ] && echo yes)"
+is "and it is said" true "$(tr --json status | python3 -c 'import json, sys; print(str(json.load(sys.stdin)["disturbed"]).lower())')"
+sudo pfctl -d 2> /dev/null
+sleep 7
+watch_wire
+crash
+sleep 1
+is "nothing leaked when the service dies then" 0 "$(leaked '> 203.0.113.1 17')"
+
+echo "== the file with the VPNs is damaged"
+state="/Library/Application Support/tunnelrow"
+sudo cp "$state/state.json" "$work/state.json"
+sudo sh -c 'head -c 100 "$1" > "$2"' - "$work/state.json" "$state/state.json"
+watch_wire
+sudo mv "$installed.away" "$installed"
+sudo launchctl kickstart system/io.github.umpty.tunnelrow
+sleep 3
+is "nothing leaked" 0 "$(leaked '> 203.0.113.1 17')"
+is "it says why" 1 "$(tr status 2>&1 | grep -c 'Everything stays stopped until that is repaired')"
+sudo cp "$work/state.json" "$state/state.json"
+sudo launchctl kickstart -k system/io.github.umpty.tunnelrow
+wait_for 203.0.113.1
+is "all is well when it is repaired" 203.0.113.1 "$(get 198.51.100.1)"
+tr off --all
+
+echo "== everything in parts"
+{ grep -v AllowedIPs "$work/one.conf"; echo 'AllowedIPs = 0.0.0.0/1, 128.0.0.0/1'; } > "$work/halves.conf"
+tr import "$work/halves.conf" > /dev/null 2>&1
+tr on halves
+watch_wire
+is "names are looked up inside" 203.0.113.1 "$(get web.example.com)"
+sleep 1
+is "nothing leaked" 0 "$(leaked '> 203.0.113.1 17')"
+tr off --all
+sudo pkill -f "python3 -"
+
+echo "== rules of the owner"
+sudo pfctl -s rules > "$work/rules" 2> /dev/null
+sudo pfctl -s nat > "$work/nat" 2> /dev/null
+echo 'nat on feth0 from 172.30.0.0/16 to any -> (feth0)' | sudo pfctl -f - 2> /dev/null
+is "a VPN is refused when it cannot be guarded" 1 "$(tr on one 2>&1 | grep -c 'so nothing can be stopped')"
+is "and the rule is still there" 1 "$(sudo pfctl -s nat 2> /dev/null | grep -c 172.30)"
+awk '/^anchor/ { print "pass out quick all" } { print }' /etc/pf.conf | sudo pfctl -f - 2> /dev/null
+is "so it is with a rule that lets everything pass" 1 "$(tr on one 2>&1 | grep -c 'lets traffic pass before')"
+sudo pfctl -f /etc/pf.conf 2> /dev/null
+sudo pfctl -F all 2> /dev/null
+tr on one
+is "an empty packet filter is filled" 203.0.113.1 "$(get 198.51.100.1)"
+tr off --all
+is "and empty again after that" "" "$(sudo pfctl -s rules 2> /dev/null; sudo pfctl -s nat 2> /dev/null)"
+sudo pfctl -f /etc/pf.conf 2> /dev/null
+
+echo "== a hostile network with the addresses of a company"
+{ grep -v AllowedIPs "$work/one.conf"; echo 'AllowedIPs = 10.9.0.0/16'; } > "$work/work.conf"
+tr import "$work/work.conf" > /dev/null 2>&1
+tr guard work always
+sudo ifconfig feth0 alias 10.9.0.5/24
+sleep 2
+watch_wire
+sudo curl --silent --max-time 1 http://10.9.0.7/ > /dev/null
+is "nothing leaked" 0 "$(leaked '> 17\.')"
+is "it says what happens" 1 "$(tr which 10.9.0.7 | grep -c 'it is blocked')"
+sudo ifconfig feth0 -alias 10.9.0.5
+tr guard work while-on
 tr off --all
 
 echo "== servers by name"
@@ -250,6 +352,12 @@ touch "$work/done"
 is "it is on again" 203.0.114.1 "$(get 198.51.100.1)"
 is "nothing leaked meanwhile" 0 "$(leaked '> 203.0.113.1 17')"
 is "nobody was answered directly" 0 "$(grep -c 10.77.0 "$work/seen" || true)"
+tr off --all
+tr on one two
+is "both are on" 203.0.113.1 "$(get 198.51.100.1)"
+sudo "$program" service uninstall
+is "uninstalling with VPNs on gives the network back" 10.77.0.9 "$(get 198.51.100.1)"
+sudo "$program" service install
 tr off --all
 is "no interface is left" "" "$(ifconfig | grep -F 198.18.53. || true)"
 tr on one two

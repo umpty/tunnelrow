@@ -27,6 +27,7 @@ import {
 const line = (name: string, more: Partial<Line> = {}): Line => ({
   name,
   open: false,
+  unasked: false,
   hops: [],
   servers: [],
   condition: 'off',
@@ -111,6 +112,8 @@ describe('notes', () => {
     network: 'en0',
     guarded: false,
     dns_outside: false,
+    disturbed: false,
+    closed: false,
     problem: null,
   };
   const say = (news: News) => notes(news).map((note) => note.text);
@@ -215,4 +218,24 @@ test('a speed is only said when it was measured', () => {
   expect(speed(1000, 5000, 2)).toBe('2.0 kB/s');
   expect(speed(1000, 5000, 0)).toBe('');
   expect(speed(5000, 0, 1)).toBe('');
+});
+
+test('says what holds the traffic, and what to do about it', () => {
+  const status = {
+    version: '1.0.0',
+    lines: [line('work', { unasked: true })],
+    network: 'en0',
+    guarded: true,
+    dns_outside: false,
+    disturbed: true,
+    closed: true,
+    problem: 'state.json is damaged',
+  };
+  const list = notes({ version: '1.0.0', status, trouble: null });
+  expect(list.map(({ text }) => text)).toEqual([
+    'state.json is damaged',
+    'Another program took the guard away. It is back',
+    'The DNS servers of work are not asked',
+  ]);
+  expect(list[0]?.action).toBe('empty');
 });

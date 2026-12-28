@@ -147,7 +147,7 @@ function why({ reason, network }: Answer): string {
 export type Note = {
   readonly text: string;
   readonly isTrouble: boolean;
-  readonly action?: 'install' | 'update';
+  readonly action?: 'install' | 'update' | 'empty';
 };
 
 /** What has to be known at once, above everything else. */
@@ -165,10 +165,20 @@ export function notes(news: News): readonly Note[] {
     });
   }
   if (status.problem !== null) {
-    list.push({ text: status.problem, isTrouble: true });
+    list.push({
+      text: status.problem,
+      isTrouble: true,
+      ...(status.closed ? { action: 'empty' as const } : {}),
+    });
   }
   if (status.network === null) {
     list.push({ text: 'No network', isTrouble: false });
+  }
+  if (status.disturbed) {
+    list.push({ text: 'Another program took the guard away. It is back', isTrouble: true });
+  }
+  for (const line of status.lines.filter((other) => other.unasked)) {
+    list.push({ text: `The DNS servers of ${line.name} are not asked`, isTrouble: false });
   }
   if (status.dns_outside) {
     list.push({ text: 'DNS goes directly: the VPN names no server', isTrouble: false });

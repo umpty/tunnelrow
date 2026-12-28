@@ -53,13 +53,30 @@ async function bring(work: () => Promise<readonly Outcome[]>): Promise<void> {
   });
 }
 
+const actions = {
+  install: 'Install service',
+  update: 'Update service',
+  empty: 'Begin empty',
+} as const;
+
+/** The old files are kept, but nothing in the window can bring them back. */
+async function empties(): Promise<void> {
+  const sure = await ask({
+    title: 'Begin without VPNs?',
+    body: [el('p', {}, 'Traffic goes directly after this')],
+    action: 'Begin empty',
+    kind: 'danger',
+    accept: () => true,
+  });
+  if (sure) {
+    await desk.act(core.allOff);
+  }
+}
+
 function note({ text: what, isTrouble, action }: Note): HTMLElement {
   const install =
     action &&
-    button(
-      action === 'install' ? 'Install service' : 'Update service',
-      () => void desk.act(core.install),
-    );
+    button(actions[action], () => void (action === 'empty' ? empties() : desk.act(core.install)));
   if (install) {
     install.dataset['name'] = 'install';
   }

@@ -42,6 +42,7 @@ fn act(name: &str, input: &Value) -> anyhow::Result<Value> {
         "off" => done(&Request::Off {
             names: serde_json::from_value(field("names"))?,
         }),
+        "all-off" => done(&Request::AllOff {}),
         "remove" => done(&Request::Remove {
             name: text("name").parse()?,
         }),

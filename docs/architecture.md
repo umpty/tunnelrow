@@ -85,9 +85,11 @@ A private network that the machine is in does not win from the same network of a
 | Asset | Entry point | Trust boundary | Threat | Defence |
 |---|---|---|---|---|
 | The machine | A file of a VPN service | Stranger to user | Scripts, hidden text, huge or broken values | Nothing is run. Limits on size and number. Types that refuse what cannot be right, checked again in the service |
-| The machine | The socket of the service | User to root | Orders from another user, floods | The owner only, asked of the system. 16 connections, 8 MB per line, a time limit. Typed requests, no command, no path |
+| The machine | The socket of the service | User to root | Orders from another user, floods | The owner only, asked of the system. 16 connections, and 8 more for root, 8 MB per line, a time limit. Typed requests, no command, no path |
 | Traffic | The network | Outside to inside | A hostile access point names local networks, routes or DNS servers | The firewall follows our table and not the routes. Public networks are never local |
-| Traffic | A drop or a crash | Inside to outside | Packets leave in the open | The firewall, see above |
+| Traffic | A drop, a crash, a stop or an update | Inside to outside | Packets leave in the open | The firewall, see above. Whatever is not known counts as "stopped" |
+| Traffic | Another program, or a rule of the owner | Beside the service | The firewall is flushed or passed by | It is looked at every few seconds and put back. A VPN is refused when a rule before ours lets traffic pass |
+| Traffic | A server that sends on to other servers | Server to machine | Holes in the firewall for any address | Two public addresses besides those of the profile, never for the DNS, and only for the user that speaks the protocol |
 | The machine | A VPN server | Server to machine | Connections to services here, answers that nobody asked for, broken packets | Only answers to known flows, of the VPN that was asked. Every length is checked. Limits on flows and pieces |
 | Keys | Files, logs, messages | Root to user | Reading them | One file for root. The types hide themselves. Values of keys are never in a message |
 | The program | Its own file | User to root | Replacing what root runs | `service install` copies it to a place that only root can write |
@@ -96,7 +98,8 @@ Out of scope: somebody who is root already, a VPN service that looks at its own 
 
 Limits that are known:
 
-- When the machine starts there is no guard until the service runs. On Linux the service is ordered before the network. macOS knows no such order.
+- When the machine starts there is no guard until the service runs. On Linux the system waits for the service before the network comes up. macOS knows no such order.
+- Between the moment that another program flushes the firewall and the next look at it, up to four seconds, only routes hold the traffic. A program that is bound to a network card gets past those.
 - Programs that answer connections from the internet, such as an SSH server, answer through the VPN when everything goes through one.
 - Another VPN program next to a VPN for everything has its own server blocked by the guard.
 

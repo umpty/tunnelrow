@@ -205,3 +205,14 @@ for (const width of [320, 390, 1024, 1440]) {
     });
   }
 }
+
+test('begins empty only when somebody is sure', async ({ page }) => {
+  await open(page, 'closed');
+  await expect(page.getByText('state.json is damaged')).toBeVisible();
+  await page.getByRole('button', { name: 'Begin empty' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Begin without VPNs?' });
+  await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
+  await dialog.getByRole('button', { name: 'Begin empty' }).click();
+  await expect(page.getByText('state.json is damaged')).toBeHidden();
+  expect(await asked(page)).toEqual([['all-off', {}]]);
+});

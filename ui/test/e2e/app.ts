@@ -17,7 +17,7 @@ function door({ kind, question }: { kind: string; question: unknown }): void {
     ...more,
   });
   const lines =
-    kind === 'empty'
+    kind === 'empty' || kind === 'closed'
       ? []
       : [
           vpn('work', {
@@ -45,6 +45,7 @@ function door({ kind, question }: { kind: string; question: unknown }): void {
         ];
   const state = {
     missing: kind === 'missing',
+    isEmpty: false,
     settings: { rules: [], otherwise: { target: null, guard: null }, chains: [], guards: {} },
   };
   const asked: unknown[] = [];
@@ -76,13 +77,17 @@ function door({ kind, question }: { kind: string; question: unknown }): void {
                 network: 'en0',
                 guarded: true,
                 dns_outside: false,
-                problem: null,
+                closed: kind === 'closed' && !state.isEmpty,
+                problem: kind === 'closed' && !state.isEmpty ? 'state.json is damaged' : null,
               },
         };
       case 'settings':
         return { settings: state.settings, version: 1 };
       case 'arrange':
         state.settings = settings;
+        return null;
+      case 'all-off':
+        state.isEmpty = true;
         return null;
       case 'install':
         state.missing = false;

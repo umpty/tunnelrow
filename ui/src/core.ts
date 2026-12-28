@@ -60,6 +60,7 @@ const line = z.object({
   received: z.number(),
   sent: z.number(),
   open: z.boolean().default(false),
+  unasked: z.boolean().default(false),
   asked: asked.optional(),
   problem: z.string().optional(),
 });
@@ -71,6 +72,8 @@ const status = z.object({
   network: z.string().nullable(),
   guarded: z.boolean(),
   dns_outside: z.boolean(),
+  disturbed: z.boolean().default(false),
+  closed: z.boolean().default(false),
   problem: z.string().nullable(),
 });
 export type Status = z.infer<typeof status>;
@@ -156,6 +159,7 @@ export const core = {
     call(nothing, 'answer', input),
   /** Opens the address of a question in the browser. The program looks it up itself. */
   browse: (name: string, number: number) => call(nothing, 'browse', { name, number }),
+  allOff: () => call(nothing, 'all-off'),
   remove: (name: string) => call(nothing, 'remove', { name }),
   which: (address: string) => call(answer, 'which', { address }),
   exit: (name: string) => call(z.object({ address: z.string() }), 'exit', { name }),
