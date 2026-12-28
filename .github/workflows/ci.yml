@@ -60,7 +60,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends wireguard-tools nftables tcpdump jq mtr-tiny
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends wireguard-tools nftables tcpdump jq mtr-tiny openvpn
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -72,6 +72,8 @@ jobs:
           sudo systemctl stop systemd-resolved
           sudo rm -r /run/systemd/resolve
       - run: sudo live/linux target/release/tunnelrow
+      - run: sudo live/openvpn target/release/tunnelrow
+      - run: sudo live/openvpn-checks target/release/tunnelrow
       - run: seq 0 3 | xargs --max-procs 4 --replace sudo live/torn target/release/tunnelrow {} 4
       - run: cargo build --locked --package tunnelrow --features made-up
       - run: sudo live/kinds target/debug/tunnelrow

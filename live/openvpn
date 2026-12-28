@@ -60,7 +60,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.crt -days 30 -s
 issue() {
   openssl req -newkey "$2" ${4:+-pkeyopt "$4"} -nodes -keyout "$1.key" -out "$1.csr" -subj "/C=NL/O=Test/CN=$1" 2> /dev/null
   openssl x509 -req -in "$1.csr" -CA ca.crt -CAkey ca.key -CAcreateserial -days 30 -out "$1.crt" \
-    -extfile <(printf 'extendedKeyUsage=%s\nbasicConstraints=CA:FALSE\n' "$3") 2> /dev/null
+    -extfile <(printf 'keyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=%s\nbasicConstraints=CA:FALSE\n' "$3") 2> /dev/null
 }
 issue server.example rsa:2048 serverAuth
 issue client rsa:2048 clientAuth
@@ -287,7 +287,8 @@ servers[5]=$!
 sleep 1
 file 5 client
 try 5 || true
-is "a certificate for clients is no server" ended "$(tr --json status | jq -r '.lines[] | select(.name == "vpn5").condition')"
+is "a certificate for clients is no server" "the certificate is not one for servers" "$(tr --json status | jq -r '.lines[] | select(.name == "vpn5").problem')"
+is "and it is not on" 0 "$(tr --json status | jq -r '.lines[] | select(.name == "vpn5").condition' | grep -c '^on$' || true)"
 grep -h "vpn5" on5.log || true
 is "no password is in the log" 0 "$(grep -c -e secret -e 123456 service.log || true)"
 exit "$failed"
