@@ -383,6 +383,43 @@ is "nothing leaked" 0 "$(leaked '> 203.0.113.1 17')"
 tr off --all
 sudo pkill -f "python3 -"
 
+echo "== many networks"
+for third in 0 1; do
+  nets=$(python3 -c 'import sys
+print(", ".join(f"{11 + at // 65536}.{at // 256 % 256}.{at % 256}.0/24" for at in range(int(sys.argv[1]), 8192, 2)))' "$third")
+  { grep -v AllowedIPs "$work/one.conf"; echo "AllowedIPs = $nets"; } > "$work/lots$third.conf"
+  tr import "$work/lots$third.conf" > /dev/null 2>&1
+done
+tr on lots0
+is "4096 networks are carried" 1 "$(tr which 11.0.8.1 | grep -c 'goes through lots0')"
+is "their routes are there" 4096 "$(netstat -rnf inet | grep -c '^1[12][./].*utun')"
+# Asks all the time while one list makes way for another, which is the most work that there is.
+slow() { python3 - "$work/slow" << 'END'
+import os, socket, sys, time
+worst = 0
+while not os.path.exists(sys.argv[1]):
+    began = time.time()
+    s = socket.socket(socket.AF_UNIX)
+    s.connect("/var/run/tunnelrow/control")
+    s.sendall(b'{"status":{}}\n')
+    s.makefile().readline()
+    worst = max(worst, time.time() - began)
+    time.sleep(0.02)
+print("quick" if worst < 5 else f"{worst:.1f} s")
+END
+}
+slow > "$work/worst" &
+asking=$!
+tr on lots1
+tr off lots0
+is "one list takes the place of another" 1 "$(tr which 11.0.9.1 | grep -c 'goes through lots1')"
+is "only its routes are left" 4096 "$(netstat -rnf inet | grep -c '^1[12][./].*utun')"
+tr off --all
+touch "$work/slow"
+wait "$asking"
+is "the service answers meanwhile" quick "$(cat "$work/worst")"
+is "no route is left" 0 "$(netstat -rnf inet | grep -c 'utun' || true)"
+
 echo "== rules of the owner"
 sudo pfctl -s rules > "$work/rules" 2> /dev/null
 sudo pfctl -s nat > "$work/nat" 2> /dev/null
