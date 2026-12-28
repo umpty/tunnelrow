@@ -4,7 +4,12 @@
 
 Runs several VPNs at the same time, each for its own part of the traffic, also one through another.
 
-**Not ready for use.** It is not released, and the protection against leaks still has [known gaps](https://github.com/umpty/tunnelrow/issues). See the [roadmap](docs/roadmap.md). Today it runs WireGuard and OpenVPN files and L2TP over IPsec on Linux and macOS, from a window, a menu in the bar and the command line.
+**Not ready for use.** It is not released. See the [roadmap](docs/roadmap.md). Today it runs WireGuard and OpenVPN files and L2TP over IPsec on Linux and macOS, from a window, a menu in the bar and the command line.
+
+Two gaps in the protection against leaks are known, both only for a moment:
+
+- When a Mac starts, macOS does not promise that tunnelrow comes before the network. A program that sends at once can be faster.
+- When Linux shuts down and `nftables.service` is on, that service takes all rules away. A program that still runs can send a few packets.
 
 ## Install and update
 

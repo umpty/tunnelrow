@@ -424,7 +424,9 @@ impl System {
         }
         let is_new = anchored()?.trim().is_empty();
         let rules = firewall::pf(arrangement, &self.interface, link);
-        run("pfctl", &["-a", ANCHOR, "-f", "-"], Some(&rules))?;
+        // Without this it looks for better orders, which takes seconds for thousands of rules. Nothing works meanwhile.
+        let load = ["-o", "none", "-a", ANCHOR, "-f", "-"];
+        run("pfctl", &load, Some(&rules))?;
         self.guard = Some(anchored()?);
         if is_new {
             // Connections that another rule let through would go on without asking these.
