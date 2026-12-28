@@ -23,7 +23,7 @@ function secret(): HTMLInputElement {
 /** What the user answers. `undefined` leaves the question standing. */
 function dialog(name: string, question: Question): Promise<Reply | undefined> {
   if ('text' in question) {
-    const { purpose, user, why } = question.text;
+    const { purpose, user, reason } = question.text;
     const input = purpose === 'user' ? text() : secret();
     input.required = true;
     const keep = el('input', { with: { type: 'checkbox' } });
@@ -31,7 +31,7 @@ function dialog(name: string, question: Question): Promise<Reply | undefined> {
       title: `Sign in to ${name}`,
       action: 'Sign in',
       body: [
-        why === null ? undefined : el('p', { class: 'told' }, why),
+        reason === undefined ? undefined : el('p', { class: 'told' }, reason),
         user === null ? undefined : el('p', {}, user),
         field(purposes[purpose], input),
         el('label', { class: 'check' }, keep, 'Keep it on this computer'),

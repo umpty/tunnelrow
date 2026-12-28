@@ -111,9 +111,13 @@ fn change(name: &Name, question: &Question) -> String {
 pub(crate) fn answer(asked: Asked, keep: bool) -> anyhow::Result<()> {
     let name = &asked.name;
     let answer = match &asked.question {
-        Question::Text { purpose, user, why } => {
-            if let Some(why) = why {
-                ask(&format!("{name}: {}.\n", shown(why)))?;
+        Question::Text {
+            purpose,
+            user,
+            reason,
+        } => {
+            if let Some(reason) = reason {
+                ask(&format!("{name}: {}\n", shown(reason)))?;
             }
             let what = match purpose {
                 Purpose::User => "user name",

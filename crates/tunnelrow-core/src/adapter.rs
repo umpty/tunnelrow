@@ -61,6 +61,14 @@ pub trait Adapter: Send {
     fn overhead(&self) -> u16;
     /// The largest packet that fits is a multiple of this.
     fn step(&self) -> u16;
+    /// True when it is connected with ciphers that can be broken.
+    fn weak(&self) -> bool {
+        false
+    }
+    /// True when it is connected, and the server did not prove that it knows the password.
+    fn unproven(&self) -> bool {
+        false
+    }
     fn health(&self, now: Instant) -> Health;
     /// The servers it sends datagrams to. Empty for a kind with a driver.
     fn servers(&self) -> Vec<SocketAddr>;
@@ -76,6 +84,12 @@ pub trait Adapter: Send {
     fn allows(&self, _: SocketAddr) -> bool {
         true
     }
-    /// Says goodbye, for a server that would keep the session otherwise. Nothing is called after this.
+    /// Says goodbye, for a server that would keep the session otherwise. Only [`Adapter::leave`] is
+    /// called after this.
     fn close(&mut self, _: Instant, _: &mut Vec<Action>) {}
+    /// Goes on with the goodbye after [`Adapter::close`], for a server that has to answer before the rest. True when
+    /// nothing is left to say. Only called in a process of its own.
+    fn leave(&mut self, _: Instant, _: &mut Vec<Action>) -> bool {
+        true
+    }
 }

@@ -116,10 +116,7 @@ pub(super) fn keep(before: &Offer, now: &Offer, waiting: &[Domain]) -> (Offer, O
         .filter(|around| private(around) && before.addresses.iter().any(|own| around.contains(own)))
         .collect();
     networks.retain(|network| !between.iter().any(|around| around.contains(network)));
-    let names = now.dns.is_empty() && !before.dns.is_empty();
-    if names {
-        kept.dns.clone_from(&before.dns);
-    }
+    let names = kept.hold_dns(before);
     let is_gone = |domain: &&Domain| {
         !now.domains.iter().any(|around| lies_in(domain, around))
             && !waiting.contains(domain)

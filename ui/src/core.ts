@@ -21,7 +21,7 @@ const question = z.union([
     text: z.object({
       purpose: z.enum(['user', 'password', 'shared-secret', 'passphrase']),
       user: z.string().nullable(),
-      why: z.string().nullable(),
+      reason: z.string().optional(),
     }),
   }),
   z.object({ code: z.object({ text: z.string() }) }),

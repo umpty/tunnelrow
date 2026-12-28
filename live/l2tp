@@ -1,0 +1,442 @@
+#!/usr/bin/env bash
+# Runs our L2TP over IPsec as root in namespaces of its own, against strongSwan or Libreswan with xl2tpd, or
+# strongSwan with accel-ppp, and watches the wire. Only for a container or a worker: it needs root, and makes namespaces called tl-*.
+set -uo pipefail
+
+probe=${1:?usage: live/l2tp <probe> <strongswan|libreswan|accel> [<tunnelrow>]}
+program=${3:-}
+kind=${2:-strongswan}
+accel=no
+if [ "$kind" = accel ]; then kind=strongswan accel=yes; fi
+work=$(mktemp -d)
+failed=0
+server=203.0.113.1
+SECRET=$(od -An -N8 -tx8 /dev/urandom | tr -d " ") PASSWORD=$(od -An -N8 -tx8 /dev/urandom | tr -d " ")
+export SECRET PASSWORD
+
+on() { local at=$1; shift; ip netns exec "tl-$at" "$@"; }
+try() { on home timeout 90 "$probe" "$server" "$@" 2>&1; }
+
+has() {
+  if [[ "$3" == *"$2"* ]]; then
+    echo "ok    $1"
+  else
+    echo "WRONG $1: expected \"$2\", got: $3"
+    [ -z "${GITHUB_ACTIONS:-}" ] || echo "::error title=$1::expected $2, got ${3//$'\n'/, }"
+    failed=1
+  fi
+}
+
+# Whether at least so many pings were sent, and all but the first and the last came back.
+answered() {
+  awk -v least="$1" '/^pings/ { yes = $2 >= least && $2 - $4 <= 3 } { all = all $0 " " } END { print yes ? "yes" : all }'
+}
+
+stop() {
+  for name in home nat1 net nat2 server; do
+    ip netns pids "tl-$name" 2> /dev/null | xargs --no-run-if-empty kill -9 || true
+  done
+}
+
+finish() {
+  [ "$failed" = 0 ] || tail -n 200 "$work"/*.log
+  stop
+  for name in home nat1 net nat2 server; do ip netns del "tl-$name" 2> /dev/null || true; done
+  rm -rf "$work" /etc/strongswan.d/tl.conf /etc/swanctl/conf.d/tl.conf
+}
+trap finish EXIT
+
+wire() {
+  ip link add "tl$1$3" netns "tl-$1" type veth peer name "tl$3$1" netns "tl-$3"
+  ip -n "tl-$1" address add "$2" dev "tl$1$3"
+  ip -n "tl-$3" address add "$4" dev "tl$3$1"
+  ip -n "tl-$1" link set "tl$1$3" up
+  ip -n "tl-$3" link set "tl$3$1" up
+}
+
+for name in home nat1 net nat2 server; do
+  ip netns add "tl-$name"
+  ip -n "tl-$name" link set lo up
+  on "$name" sysctl -qw net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0 net.ipv6.conf.all.disable_ipv6=1 net.ipv6.conf.default.disable_ipv6=1
+done
+wire home 192.168.1.2/24 nat1 192.168.1.1/24
+wire nat1 192.0.2.2/24 net 192.0.2.1/24
+wire net 203.0.113.254/24 nat2 203.0.113.1/24
+wire nat2 10.9.9.1/24 server 10.9.9.2/24
+ip -n tl-home route add default via 192.168.1.1
+ip -n tl-nat1 route add default via 192.0.2.1
+ip -n tl-nat2 route add default via 203.0.113.254
+ip -n tl-server route add default via 10.9.9.1
+on nat1 iptables -t nat -A POSTROUTING -o tlnat1net -j MASQUERADE --random
+on nat2 iptables -t nat -A PREROUTING -i tlnat2net -p udp -m multiport --dports 500,4500 -j DNAT --to 10.9.9.2
+
+strongswan() {
+  cat > /etc/swanctl/conf.d/tl.conf <<END
+connections {
+  l2tp {
+    version = 1
+    proposals = $1
+    encap = yes
+    dpd_delay = 0
+    rekey_time = ${3:-4h}
+    local { auth = psk
+      id = 10.9.9.2 }
+    remote { auth = psk
+      id = %any }
+    children { l2tp {
+      mode = transport
+      esp_proposals = $2
+      local_ts = dynamic[udp/1701]
+      remote_ts = dynamic[udp]
+      rekey_time = ${4:-1h}
+    } }
+  }
+}
+secrets { ike-any { secret = "$SECRET" } }
+END
+  echo "charon { filelog { tl { path = $work/charon.log" $'\n' "default = 1" $'\n' "flush_line = yes } } }" > /etc/strongswan.d/tl.conf
+  on server /usr/lib/ipsec/charon > "$work/charon.out.log" 2>&1 &
+  for _ in {1..50}; do ! on server swanctl --load-all > "$work/load.log" 2>&1 || return 0; sleep 0.1; done
+  echo "WRONG strongSwan does not start"
+  failed=1
+}
+
+libreswan() {
+  local ike=$1 esp=$2
+  cat > /etc/ipsec.conf <<END
+config setup
+  logfile=$work/pluto.log
+  uniqueids=no
+  ikev1-policy=accept
+conn l2tp
+  authby=secret
+  auto=add
+  keyexchange=ikev1
+  pfs=no
+  type=transport
+  ike=$ike
+  esp=$esp
+  left=10.9.9.2
+  leftprotoport=17/1701
+  right=%any
+  rightprotoport=17/%any
+  rightsubnet=vhost:%priv,%no
+  encapsulation=yes
+  dpddelay=0
+  ikelifetime=${3:-4h}
+  salifetime=${4:-1h}
+END
+  printf '%%any %%any : PSK "%s"\n' "$SECRET" > /etc/ipsec.secrets
+  rm -f /run/pluto/pluto.*
+  on server ipsec initnss > /dev/null 2>&1 || true
+  on server ipsec pluto --config /etc/ipsec.conf --nofork > "$work/pluto.out.log" 2>&1 &
+  for _ in {1..50}; do ! on server ipsec add l2tp > "$work/load.log" 2>&1 || return 0; sleep 0.1; done
+  echo "WRONG Libreswan does not start"
+  failed=1
+}
+
+xl2tpd() {
+  cat > "$work/xl2tpd.conf" <<END
+[global]
+port = 1701
+[lns default]
+ip range = 10.20.12.10-10.20.12.20
+local ip = 10.255.255.0
+require authentication = yes
+name = l2tpd
+pppoptfile = $work/options
+length bit = yes
+END
+  printf '%s\n' "$@" auth ${names-ms-dns\ 10.20.12.53} mtu\ 1400 mru\ 1400 noccp debug nodefaultroute \
+    "logfile $work/pppd.log" lcp-echo-interval\ 5 lcp-echo-failure\ 4 > "$work/options"
+  printf 'eva * "%s" *\n"OFFICE\\\\eva" * "%s" *\n' "$PASSWORD" "$PASSWORD" > /etc/ppp/chap-secrets
+  cp /etc/ppp/chap-secrets /etc/ppp/pap-secrets
+  mkdir -p /run/xl2tpd
+  on server /usr/sbin/xl2tpd -D -c "$work/xl2tpd.conf" -p "$work/xl2tpd.pid" > "$work/xl2tpd.log" 2>&1 &
+  sleep 0.5
+}
+
+# accel <replace|deny>: what it does with a second session of a user
+accel() {
+  cat > "$work/accel.conf" <<END
+[modules]
+log_file
+l2tp
+auth_mschap_v2
+chap-secrets
+ippool
+[common]
+single-session=$1
+[ppp]
+verbose=1
+mtu=1400
+mru=1400
+ipv4=require
+ipv6=deny
+lcp-echo-interval=20
+lcp-echo-failure=3
+[l2tp]
+verbose=1
+[dns]
+dns1=10.20.12.53
+[client-ip-range]
+disable
+[ip-pool]
+gw-ip-address=10.255.255.0
+10.20.12.10-20
+[chap-secrets]
+gw-ip-address=10.255.255.0
+chap-secrets=/etc/ppp/chap-secrets
+[log]
+log-file=$work/accel.log
+level=4
+END
+  printf 'eva * "%s" *\n' "$PASSWORD" > /etc/ppp/chap-secrets
+  on server accel-pppd -c "$work/accel.conf" > "$work/accel.out.log" 2>&1 &
+  sleep 1
+}
+
+begin() {
+  ip netns pids tl-server | xargs --no-run-if-empty kill -9 2> /dev/null
+  sleep 0.3
+  rm -f /run/charon.pid /var/run/charon.vici
+  "$kind" "$1" "$2" "${@:4}"
+  if [[ "$3" == accel* ]]; then
+    accel "${3#accel }"
+    return
+  fi
+  # shellcheck disable=SC2086
+  xl2tpd $3
+}
+
+watch_wire() {
+  ip netns exec tl-net tcpdump --immediate-mode -Ulnqi tlnetnat1 "ip src 192.0.2.2 and not (icmp[0] == 3)" > "$work/wire" 2> "$work/tcpdump" &
+  watcher=$!
+  until grep -q listening "$work/tcpdump"; do sleep 0.05; done
+}
+others() {
+  sleep 0.3
+  kill "$watcher"
+  wait "$watcher" 2> /dev/null
+  { grep -aEv "^\$| > $server.4?500: " "$work/wire" || true; } | tee /dev/stderr | wc -l
+}
+
+if [ "$kind" = strongswan ]; then
+  new=aes256-sha256-modp2048 newesp=aes256-sha256
+  old=3des-sha1-modp1024 oldesp=3des-sha1
+  middle=aes256-sha1-modp2048 middleesp=aes128-sha1
+else
+  new=aes256-sha2_256-modp2048 newesp=aes256-sha2_256
+  old=3des-sha1-modp1536 oldesp=3des-sha1
+  middle=aes256-sha1-modp2048 middleesp=aes128-sha1
+fi
+v2="refuse-pap refuse-chap refuse-mschap require-mschap-v2"
+up='Up(Given { address: 10.20.12.1'
+
+if [ "$accel" = yes ]; then
+  soon() { awk -v most="$1" '/^Up/ { yes = $NF == "s" && $(NF - 1) <= most } { all = all $0 " " } END { print yes ? "yes" : all }'; }
+  echo "== off and on again"
+  begin "$new" "$newesp" "accel replace"
+  has "it connects" "$up" "$(try eva seconds=5)"
+  has "again after a goodbye, within 5 seconds" yes "$(try eva seconds=12 | soon 5)"
+  has "it connects, and goes without a word" "$up" "$(try eva seconds=5 rude)"
+  has "again after that, within 25 seconds" yes "$(try eva seconds=40 | soon 25)"
+  echo "== one session for each user"
+  begin "$new" "$newesp" "accel deny"
+  has "it connects" "$up" "$(try eva seconds=5)"
+  has "again after a goodbye, within 5 seconds" yes "$(try eva seconds=12 | soon 5)"
+  has "it connects, and goes without a word" "$up" "$(try eva seconds=5 rude)"
+  has "the server refuses a second session, once" "Refused(Password)" "$(try eva seconds=40)"
+  exit "$failed"
+fi
+
+echo "== new ciphers"
+begin "$new" "$newesp" "$v2"
+watch_wire
+got=$(try eva ping=10.255.255.0 seconds=12)
+has "connects with MS-CHAPv2" "$up" "$got"
+has "the DNS server came along" "dns: [10.20.12.53]" "$got"
+has "the server proved the password too" "mutual: true" "$got"
+has "it is not called weak" "weak=false" "$got"
+has "pings of every size come back" yes "$(answered 20 <<< "$got")"
+has "only IPsec was on the wire" 0 "$(others)"
+has "no packet was in pieces" 0 "$(grep -c frag "$work/wire")"
+has "a name with a domain" "$up" "$(try 'OFFICE\eva' seconds=6)"
+
+if [ -n "$program" ]; then
+  echo "== the service"
+  mkdir -p /etc/netns/tl-home
+  echo "nameserver 192.168.1.1" > /etc/netns/tl-home/resolv.conf
+  tr() { on home "$program" "$@"; }
+  reach() { on home ping -c 3 -i 0.2 -W 1 "$@" > /dev/null 2>&1 && echo yes || echo no; }
+  run() {
+    ip netns exec tl-home "$program" service run --owner 0 >> "$work/service.log" 2>&1 &
+    service=$!
+    for _ in {1..100}; do ! tr status > /dev/null 2>&1 || break; sleep 0.05; done
+  }
+  run
+  before=$(on home ip route; on home nft list ruleset; on home cat /etc/resolv.conf)
+  tr add l2tp office --server "$server" --user eva --network 10.255.255.0/24
+  tr on --no-wait office
+  sleep 1
+  echo "$SECRET" | tr answer office --keep 2> /dev/null
+  watch_wire
+  echo "$PASSWORD" | tr answer office --keep
+  has "the service connects" yes "$(reach 10.255.255.0)"
+  has "large packets go through it" yes "$(reach -s 1360 -M do 10.255.255.0)"
+  reader=$(pgrep -f 'service [s]peak')
+  has "one process speaks with the server" 1 "$(wc -w <<< "$reader")"
+  has "it has a user of its own" 19520000 "$(ps -o uid= -p "$reader")"
+  has "a filter for calls and no rights" "2 0000000000000000" "$(awk '/^(CapEff|Seccomp):/ { a[$1] = $2 } END { print a["Seccomp:"], a["CapEff:"] }' "/proc/$reader/status")"
+  has "no more threads than it may have" yes "$(awk '/^Threads/ { print $2 <= 8 ? "yes" : $2 }' "/proc/$reader/status")"
+  has "it needs less than a tenth of its memory" yes "$(awk '/^VmData/ { print $2 < 26000 ? "yes" : $2 }' "/proc/$reader/status")"
+  has "no socket besides the one to the service" 1 "$(find "/proc/$reader/fd" -lname 'socket:*' -printf '%l\n' | sort -u | wc -l)"
+  has "it is on" '"condition":"on"' "$(tr --json status | command tr -d ' \n')"
+  has "it says how the server calls itself" "its server calls itself 10.9.9.2" "$(tr status)"
+  tr off office
+  tr on office
+  has "off and on again" yes "$(reach 10.255.255.0)"
+  ip netns pids tl-server | xargs --no-run-if-empty kill -9 2> /dev/null
+  has "nothing comes back without the server" no "$(reach 10.255.255.0)"
+  sleep 1
+  has "only IPsec was on the wire" 0 "$(others)"
+  watch_wire
+  on home ping -c 3 -W 1 203.0.113.254 > /dev/null
+  has "the watcher would have seen something else" yes "$([ "$(others 2> /dev/null)" -gt 0 ] && echo yes)"
+  kill -9 "$service"
+  wait "$service" 2> /dev/null
+  names="" begin "$new" "$newesp" "$v2"
+  run
+  for _ in {1..40}; do [ "$(reach 10.255.255.0)" != yes ] || break; done
+  has "it is back after a crash of the service" yes "$(reach 10.255.255.0)"
+  held=$(tr --json status | command tr -d ' \n')
+  has "a server that names no DNS server any more changes nothing" '"dns":["10.20.12.53"]' "$held"
+  has "and the user is asked" '"names":true' "$held"
+
+  echo "== the service, and a server that proves nothing any more"
+  number=2
+  moves() {
+    ip -n tl-home address del "192.168.1.$number/24" dev tlhomenat1
+    number=$1
+    ip -n tl-home address add "192.168.1.$number/24" dev tlhomenat1
+    ip -n tl-home route replace default via 192.168.1.1
+    sleep 12
+  }
+  crashes() {
+    kill -9 "$service"
+    wait "$service" 2> /dev/null
+    run
+    sleep 12
+  }
+  says() { for _ in {1..60}; do [[ "$(tr status)" != *"$1"* ]] || break; sleep 1; done; }
+  counted() { grep -c "$1" "$work/pppd.log" || true; }
+  rm -f "$work/pppd.log"
+  begin "$new" "$newesp" "refuse-chap refuse-mschap refuse-mschap-v2 require-pap"
+  says "does not do that any more"
+  has "it is refused, with the reason" "does not do that any more" "$(tr status)"
+  moves 3
+  crashes
+  moves 4
+  has "it does not get the password in another network or after a crash" 0 "$(counted 'rcvd \[PAP AuthReq')"
+  has "and the reason stays" "does not do that any more" "$(tr status)"
+
+  echo "== the service, and a password that is refused"
+  rm -f "$work/pppd.log"
+  PASSWORD=another begin "$new" "$newesp" "$v2"
+  says "refuses the password"
+  has "the question has a reason" "refuses the password that worked before" "$(tr status)"
+  has "it was sent once" 1 "$(counted 'sent \[CHAP Failure')"
+  moves 3
+  crashes
+  moves 2
+  has "and not again in another network or after a crash" 1 "$(counted 'sent \[CHAP Failure')"
+  has "the reason stays" "refuses the password that worked before" "$(tr status)"
+  echo another | tr answer office
+  has "it goes on with the right one" yes "$(reach 10.255.255.0)"
+  crashes
+  has "one that was not kept does not bring the wrong one back" 1 "$(counted 'sent \[CHAP Failure')"
+  has "it is asked again" "answer with: tunnelrow answer office" "$(tr status)"
+
+  echo "== the service, and what its message says"
+  begin "$new" "$newesp" "refuse-chap refuse-mschap refuse-mschap-v2 require-pap"
+  tr off office
+  tr add l2tp office --server "$server" --user eva --network 10.255.255.0/24 --replace
+  tr on --no-wait office
+  sleep 1
+  echo "$SECRET" | tr answer office --keep 2> /dev/null
+  echo "$PASSWORD" | tr answer office --keep 2> /dev/null
+  says "--plain-password"
+  has "it names the way" "switch it off and add it again with --replace --plain-password" "$(tr status)"
+  tr off office
+  tr add l2tp office --server "$server" --user eva --network 10.255.255.0/24 --replace --plain-password
+  tr on --no-wait office
+  sleep 1
+  echo "$SECRET" | tr answer office --keep 2> /dev/null
+  echo "$PASSWORD" | tr answer office --keep 2> /dev/null
+  has "and that works" yes "$(reach 10.255.255.0)"
+  has "with a warning" "did not prove that it knows the password" "$(tr status)"
+  tr off --all
+  sleep 2
+  has "the network is as before" "$before" "$(on home ip route; on home nft list ruleset; on home cat /etc/resolv.conf)"
+  has "no secret is in the log" 0 "$(grep -c -e "$SECRET" -e "$PASSWORD" "$work/service.log")"
+  kill "$service"
+  wait "$service" 2> /dev/null
+  rm -rf /etc/netns/tl-home /run/tunnelrow /var/lib/tunnelrow
+  begin "$new" "$newesp" "$v2"
+fi
+
+echo "== what the server refuses"
+has "a wrong password" "Refused(Password)" "$(PASSWORD=wrong try eva seconds=30)"
+has "an unknown user" "Refused(Password)" "$(try nobody seconds=30)"
+has "a wrong secret" "Refused(Ipsec(Secret))" "$(SECRET=wrong try eva seconds=60)"
+
+echo "== the server goes away"
+try eva ping=10.255.255.0 seconds=85 > "$work/away" &
+away=$!
+sleep 6
+ip netns pids tl-server | xargs --no-run-if-empty kill -9 2> /dev/null
+on server ip xfrm state flush
+on server ip xfrm policy flush
+sleep 35
+begin "$new" "$newesp" "$v2"
+wait "$away"
+got=$(cat "$work/away")
+has "it says so" "Lost(" "$got"
+has "it comes back by itself" "Lost(" "$(grep -B1 'Up(' <<< "$got" | tail -n 2 | head -n 1)"
+[ "$failed" = 0 ] || cat "$work/away"
+
+echo "== new keys"
+got=$(try eva ping=10.255.255.0 fast=400 seconds=75)
+has "we make new ones without losing a packet" yes "$(answered 300 <<< "$got")"
+has "the connection stays" 1 "$(grep -c 'Up(' <<< "$got")"
+begin "$new" "$newesp" "$v2" 30s 12s
+got=$(try eva ping=10.255.255.0 seconds=40)
+has "the server makes new ones without losing a packet" yes "$(answered 150 <<< "$got")"
+has "the connection stays" 1 "$(grep -c 'Up(' <<< "$got")"
+
+echo "== another way to prove the password"
+try eva seconds=70 > "$work/less" &
+less=$!
+sleep 6
+begin "$middle" "$middleesp" "refuse-chap refuse-mschap refuse-mschap-v2 require-pap"
+wait "$less"
+has "a server that proved it cannot ask for the password itself" "Lost(Unproven)" "$(cat "$work/less")"
+has "and it does not get it" 1 "$(grep -c 'Up(' "$work/less")"
+has "PAP is refused" "Connecting(Some(Plain))" "$(try eva seconds=6)"
+has "PAP, when that is allowed" "$up" "$(try eva plain seconds=6)"
+begin "$middle" "$middleesp" "refuse-pap refuse-mschap refuse-mschap-v2 require-chap"
+has "CHAP is refused" "Connecting(Some(Plain))" "$(try eva seconds=6)"
+has "CHAP, when that is allowed" "$up" "$(try eva plain seconds=6)"
+
+echo "== a server with old ciphers only"
+begin "$old" "$oldesp" "$v2"
+has "it is refused" "Connecting(Some(Ipsec(Ciphers)))" "$(try eva seconds=10)"
+got=$(try eva weak ping=10.255.255.0 seconds=8)
+has "it connects when that is allowed" "$up" "$got"
+has "it is called weak" "weak=true" "$got"
+echo "== a server that prefers old ciphers, and knows new ones"
+begin "$old,$middle" "$oldesp,$middleesp" "$v2"
+got=$(try eva weak ping=10.255.255.0 seconds=8)
+has "it connects" "$up" "$got"
+has "with new ones" "weak=false" "$got"
+exit "$failed"

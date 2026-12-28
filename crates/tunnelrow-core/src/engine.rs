@@ -137,6 +137,13 @@ enum Verdict {
 }
 
 impl Engine {
+    /// The largest packet that a VPN runs over: that of the VPN before it, or else that of the network.
+    pub fn outer(&self, via: Option<Id>, network: u16) -> u16 {
+        // The server at the other end most likely has the usual size, and would cut larger answers in pieces.
+        via.and_then(|via| self.mtu(via))
+            .map_or(network, |mtu| mtu.min(USUAL_INNER))
+    }
+
     /// The largest packet that fits into a VPN.
     fn room(
         &self,
@@ -149,8 +156,7 @@ impl Engine {
         let servers = adapter.servers();
         if let Some(via) = via {
             let carrier = self.tunnels.get(&via).ok_or(BadTunnel::NoCarrier)?;
-            // The server at the other end most likely has the usual size, and would cut larger answers in pieces.
-            mtu = carrier.mtu.min(USUAL_INNER);
+            mtu = self.outer(Some(via), outer);
             if servers
                 .iter()
                 .any(|server| carrier.offer.address(server.is_ipv6()).is_none())
@@ -276,6 +282,16 @@ impl Engine {
         self.tunnels
             .get(&id)
             .map(|tunnel| tunnel.adapter.health(now))
+    }
+
+    pub fn weak(&self, id: Id) -> bool {
+        let tunnel = self.tunnels.get(&id);
+        tunnel.is_some_and(|tunnel| tunnel.adapter.weak())
+    }
+
+    pub fn unproven(&self, id: Id) -> bool {
+        let tunnel = self.tunnels.get(&id);
+        tunnel.is_some_and(|tunnel| tunnel.adapter.unproven())
     }
 
     pub fn traffic(&self, id: Id) -> Option<Traffic> {

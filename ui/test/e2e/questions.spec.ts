@@ -2,7 +2,7 @@ import { accessible, asked, expect, open, test } from './app.ts';
 
 test('asks for a password once and keeps it only when told to', async ({ page }) => {
   await open(page, 'full', {
-    text: { purpose: 'password', user: 'eva', why: 'the server did not take the password' },
+    text: { purpose: 'password', user: 'eva', reason: 'the server did not take the password' },
   });
   const dialog = page.getByRole('dialog', { name: 'Sign in to office' });
   await expect(dialog).toContainText('eva');

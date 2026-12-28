@@ -1,6 +1,7 @@
 //! What is known about a VPN, apart from its keys.
 
 use crate::kind::{Fingerprint, Protocol, Purpose};
+use crate::l2tp::L2tp;
 use crate::text::Name;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
@@ -190,6 +191,7 @@ pub enum Kind {
     WireGuard(WireGuard),
     #[serde(rename = "openvpn")]
     OpenVpn(Box<OpenVpn>),
+    L2tp(L2tp),
     /// Only for tests: it connects to nothing, asks for a password, and answers by itself.
     #[cfg(feature = "made-up")]
     MadeUp(MadeUp),
@@ -357,16 +359,16 @@ impl Kind {
         match self {
             Self::WireGuard(_) => "wireguard",
             Self::OpenVpn(_) => "openvpn",
+            Self::L2tp(_) => "l2tp",
             #[cfg(feature = "made-up")]
             Self::MadeUp(_) => "made-up",
         }
     }
 
     pub fn wireguard(&self) -> Option<&WireGuard> {
-        if let Self::WireGuard(wireguard) = self {
-            Some(wireguard)
-        } else {
-            None
+        match self {
+            Self::WireGuard(wireguard) => Some(wireguard),
+            _ => None,
         }
     }
 
@@ -382,6 +384,10 @@ impl Kind {
                 let with = |remote: &Remote| (remote.endpoint.clone(), remote.protocol);
                 openvpn.remotes.iter().map(with).collect()
             }
+            Self::L2tp(l2tp) => l2tp
+                .servers()
+                .map(|server| (server, Protocol::Udp))
+                .to_vec(),
             #[cfg(feature = "made-up")]
             Self::MadeUp(_) => Vec::new(),
         }
@@ -426,11 +432,11 @@ impl Offer {
         if self.addresses.is_empty() {
             return Err(BadProfile::NoAddress);
         }
-        self.check_file()
+        self.check_promise()
     }
 
     /// The same for what a file says. The address of its own can come from the server.
-    fn check_file(&self) -> Result<(), BadProfile> {
+    fn check_promise(&self) -> Result<(), BadProfile> {
         if [self.addresses.len(), self.dns.len(), self.domains.len()]
             .iter()
             .any(|count| *count > MOST_ADDRESSES)
@@ -460,6 +466,16 @@ impl Offer {
             return Err(BadProfile::Mtu);
         }
         Ok(())
+    }
+
+    /// A server that names no DNS server any more cannot send the questions into the open: they still go to the ones
+    /// from before. True when that is so.
+    pub fn hold_dns(&mut self, before: &Self) -> bool {
+        let held = self.dns.is_empty() && !before.dns.is_empty();
+        if held {
+            self.dns.clone_from(&before.dns);
+        }
+        held
     }
 
     pub fn address(&self, six: bool) -> Option<IpAddr> {
@@ -552,6 +568,10 @@ pub enum BadProfile {
     Excluded,
     #[error("the largest packet has to be between 576 and 9000 bytes, and at least 1280 with IPv6")]
     Mtu,
+    #[error("the user name or its own name is empty, too long or has hidden characters")]
+    User,
+    #[error("it names no network that goes through it")]
+    NoNetwork,
     #[error("its keys do not belong to it")]
     Keys,
 }
@@ -580,11 +600,12 @@ impl Profile {
         if kind.knows_offer() {
             offer.check()?;
         } else {
-            offer.check_file()?;
+            offer.check_promise()?;
         }
         match &kind {
             Kind::WireGuard(wireguard) => wireguard.check()?,
             Kind::OpenVpn(openvpn) => openvpn.check()?,
+            Kind::L2tp(l2tp) => l2tp.check(&offer)?,
             #[cfg(feature = "made-up")]
             Kind::MadeUp(_) => {}
         }
@@ -606,8 +627,11 @@ impl Profile {
                 texts.contains_key(&Purpose::PrivateKey) == openvpn.certificate.is_some()
                     && texts.contains_key(&Purpose::TunnelKey) == openvpn.hidden.is_some()
             }
+            (Kind::L2tp(_), Secrets::Texts(texts)) => texts
+                .keys()
+                .all(|purpose| matches!(purpose, Purpose::SharedSecret | Purpose::Password)),
             (Kind::WireGuard(_), Secrets::Texts(_))
-            | (Kind::OpenVpn(_), Secrets::WireGuard { .. }) => false,
+            | (Kind::OpenVpn(_) | Kind::L2tp(_), Secrets::WireGuard { .. }) => false,
             #[cfg(feature = "made-up")]
             (Kind::MadeUp(_), secrets) => matches!(secrets, Secrets::Texts(_)),
         };

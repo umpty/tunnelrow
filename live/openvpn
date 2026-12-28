@@ -165,13 +165,13 @@ file 4 client auth-user-pass 'static-challenge "Code of your phone" 1' 'tls-vers
 try 4 || true
 asked() { tr --json status | jq -c '.lines[] | select(.name == "vpn4").asked.question'; }
 answer() { printf '%s\n' "$1" | tr answer vpn4 > /dev/null 2>&1 || true; }
-is "asks for the name" '{"text":{"purpose":"user","user":null,"why":null}}' "$(asked)"
+is "asks for the name" '{"text":{"purpose":"user","user":null}}' "$(asked)"
 answer eva
-is "asks for the password" '{"text":{"purpose":"password","user":"eva","why":null}}' "$(asked)"
+is "asks for the password" '{"text":{"purpose":"password","user":"eva"}}' "$(asked)"
 answer wrong
 is "asks for the code" '{"code":{"text":"Code of your phone"}}' "$(asked)"
 answer 123456
-is "a wrong password is asked again" '{"text":{"purpose":"password","user":"eva","why":"the server did not take the password"}}' "$(asked)"
+is "a wrong password is asked again" '{"text":{"purpose":"password","user":"eva","reason":"the server did not take the password"}}' "$(asked)"
 is "it went to the server once" 1 "$(grep -c 'verification failed for peer\|Auth Username/Password verification failed' server4.log)"
 answer secret
 answer 123456
@@ -249,9 +249,9 @@ tr import apart > import8.log 2>&1 || true
 asked() { tr --json status | jq -c ".lines[] | select(.name == \"$1\").asked.question"; }
 for form in old new; do
   tr on "$form-key" < /dev/null > /dev/null 2>&1 || true
-  is "asks for the passphrase of the $form form" '{"text":{"purpose":"passphrase","user":null,"why":null}}' "$(asked "$form-key")"
+  is "asks for the passphrase of the $form form" '{"text":{"purpose":"passphrase","user":null}}' "$(asked "$form-key")"
   printf 'wrong\n' | tr answer "$form-key" > /dev/null 2>&1 || true
-  is "a wrong one is asked again" '{"text":{"purpose":"passphrase","user":null,"why":"the passphrase of the private key is wrong"}}' "$(asked "$form-key")"
+  is "a wrong one is asked again" '{"text":{"purpose":"passphrase","user":null,"reason":"the passphrase of the private key is wrong"}}' "$(asked "$form-key")"
   printf 'open\n' | tr answer "$form-key" > /dev/null 2>&1 || true
   reaches "the right one connects" 8
   tr off --all

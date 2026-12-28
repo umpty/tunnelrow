@@ -26,7 +26,7 @@ use tunnelrow_core::apart::Order;
 use tunnelrow_core::control::{Answer, Condition, Line, Reply, Request, Status};
 use tunnelrow_core::dns;
 use tunnelrow_core::engine::{DNS4, DNS6, Engine, Id, Output, Resolver};
-use tunnelrow_core::kind::{Protocol, Purpose, Question, Running, Server};
+use tunnelrow_core::kind::{News, Protocol, Purpose, Question, Running, Server};
 use tunnelrow_core::plan::{Active, Table, Way, plan};
 use tunnelrow_core::profile::{Endpoint, Kind, Offer, SecretText, Secrets};
 use tunnelrow_core::settings::{Guard, Target};
@@ -60,6 +60,8 @@ struct Node {
     alive: Arc<AtomicBool>,
     state: Option<State>,
     problem: Option<String>,
+    /// How its server called itself.
+    proved: Option<String>,
     looked: Option<Instant>,
     since: Option<Instant>,
     /// Questions inside the VPN before it: the ticket, and which server they are about.
@@ -95,6 +97,45 @@ struct Node {
 
 impl Node {
     /// Stops the driver and forgets everything that belonged to its start.
+    fn new(via: Option<Name>, ended: Option<String>) -> Self {
+        Self {
+            via,
+            id: None,
+            servers: Vec::new(),
+            sockets: Vec::new(),
+            alive: Arc::new(AtomicBool::new(true)),
+            state: None,
+            ended: ended.is_some(),
+            problem: ended,
+            proved: None,
+            looked: None,
+            since: None,
+            tickets: BTreeMap::new(),
+            running: None,
+            apart: None,
+            stream: None,
+            asking: false,
+            turn: 0,
+            opened: BTreeSet::new(),
+            waiting: None,
+            calm: Instant::now(),
+            asked: None,
+            raw: None,
+            opens: agree::Opens::default(),
+            change: None,
+            declined: None,
+            given: BTreeMap::new(),
+            session: BTreeMap::new(),
+        }
+    }
+
+    /// Forgets an offer that waits when something is said after it that makes it old.
+    fn overtake(&mut self, news: &News) {
+        if matches!(news, News::Refused(_) | News::Doubted(_) | News::Ask(_)) {
+            self.waiting = None;
+        }
+    }
+
     fn let_go(&mut self) {
         self.alive.store(false, Ordering::Relaxed);
         self.running = None;
@@ -104,6 +145,7 @@ impl Node {
         self.opened.clear();
         self.waiting = None;
         self.asked = None;
+        self.proved = None;
         self.given.clear();
     }
 }
@@ -122,6 +164,10 @@ pub(crate) struct Service {
     store: Store,
     engine: Engine,
     nodes: BTreeMap<Name, Node>,
+    /// Those that are off already and still say goodbye.
+    leaving: Vec<apart::Leaving>,
+    /// The service ends, and changes nothing any more except at its very end.
+    stopping: bool,
     device: Option<Device>,
     reader: Option<JoinHandle<()>>,
     system: Option<System>,
@@ -170,6 +216,8 @@ impl Service {
             store,
             engine: Engine::default(),
             nodes: BTreeMap::new(),
+            leaving: Vec::new(),
+            stopping: false,
             device: None,
             reader: None,
             system: None,
@@ -391,6 +439,10 @@ impl Service {
             Request::On { names } => {
                 for name in &names {
                     for hop in self.store.hops(name).unwrap_or_default() {
+                        // Whoever switches it on wants the texts to be used that are kept.
+                        if self.nodes.get(&hop).is_none_or(|node| node.ended) {
+                            self.learn(&hop, |known| known.refused.clear());
+                        }
                         if let Err(reason) = self.revive(&hop) {
                             return Reply::Refused { reason };
                         }
@@ -452,6 +504,10 @@ impl Service {
         match event {
             Event::Near(packet) => self.engine.near(packet, now, &mut output),
             Event::Far(far) => {
+                if let Some(leaving) = self.leaving.iter().find(|one| one.id == far.tunnel) {
+                    let (from, data) = (far.from, far.data);
+                    return leaving.apart.order(Order::Far { from, data });
+                }
                 let node = self.nodes.iter();
                 let mut node = node.filter(|(_, node)| node.id == Some(far.tunnel));
                 let name = node.next().map(|(name, _)| name.clone());
@@ -520,11 +576,26 @@ impl Service {
         }
     }
 
+    /// Gives those that say goodbye the time for it, when nothing else is left to do.
+    fn farewell(&mut self, events: &Receiver<Event>) {
+        self.stopping = true;
+        while !self.leaving.is_empty() {
+            if let Ok(event @ (Event::Far(_) | Event::Did { .. })) = events.recv_timeout(TICK) {
+                self.take(event, &mut false);
+            }
+            self.gone(apart::Leaving::is_late);
+        }
+    }
+
     fn work(&mut self, events: &Receiver<Event>) {
         let mut stop = false;
         let mut ticked = Instant::now();
         while !stop {
-            let wait = if self.nodes.is_empty() && self.failed.is_none() && !self.guarded {
+            let idle = self.nodes.is_empty()
+                && self.leaving.is_empty()
+                && self.failed.is_none()
+                && !self.guarded;
+            let wait = if idle {
                 Duration::from_secs(3600)
             } else {
                 TICK
@@ -536,6 +607,7 @@ impl Service {
             }
             if ticked.elapsed() >= wait {
                 ticked = Instant::now();
+                self.gone(apart::Leaving::is_late);
                 self.tick();
             }
         }
@@ -634,6 +706,7 @@ pub(crate) fn run(owner: u32) -> anyhow::Result<()> {
         service.close(&name);
     }
     service.nodes.clear();
+    service.farewell(&events);
     // The machine shuts down, or a new version takes over. Nothing of a VPN that is on may leave in between.
     let guard = if service.store.why_closed().is_some() {
         service.held
@@ -644,4 +717,27 @@ pub(crate) fn run(owner: u32) -> anyhow::Result<()> {
     let _ = std::fs::remove_file(places::socket());
     threads::log("stopped");
     left.map_err(|problem| anyhow::Error::new(io::Error::other(problem)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_overtakes_an_offer_that_waits() {
+        let question = Question::Code {
+            text: String::new(),
+        };
+        for (news, stays) in [
+            (News::Refused(Purpose::Password), false),
+            (News::Doubted(Purpose::Password), false),
+            (News::Ask(question), false),
+            (News::Mutual, true),
+        ] {
+            let mut node = Node::new(None, None);
+            node.waiting = Some(Offer::default());
+            node.overtake(&news);
+            assert_eq!(node.waiting.is_some(), stays, "{news:?}");
+        }
+    }
 }

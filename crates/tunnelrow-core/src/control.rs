@@ -97,6 +97,15 @@ pub struct Hop {
     pub condition: Condition,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Warning {
+    /// It uses ciphers that can be broken.
+    Weak,
+    /// Its server did not prove that it knows the password.
+    Unproven,
+}
+
 /// One VPN or one chain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Line {
@@ -128,6 +137,12 @@ pub struct Line {
     /// What it, or a VPN of the chain, wants to know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked: Option<Asked>,
+    /// How its server called itself when it proved who it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proved: Option<String>,
+    /// What is not as safe as it could be while it is connected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<Warning>,
     /// It names DNS servers, and questions go elsewhere.
     #[serde(default)]
     pub unasked: bool,

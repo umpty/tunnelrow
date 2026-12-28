@@ -1,12 +1,12 @@
 //! The VPNs whose protocol runs outside the router: which driver each has, and what passes between them.
 
-use super::apart::{Apart as Process, Beginning, Stream};
+use super::apart::{Apart as Process, Beginning, Leaving, Stream};
 use super::{
     Arc, AtomicBool, Event, Id, Instant, IpAddr, Kind, Name, Ordering, Out as Way, Secrets,
     Service, SocketAddr, State, SyncSender, WireGuard, socket, threads, wireguard_index,
 };
 use ipnet::IpNet;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::{TcpStream, UdpSocket};
 use std::sync::mpsc::{RecvTimeoutError, TrySendError, sync_channel};
@@ -14,7 +14,7 @@ use std::time::Duration;
 use tunnelrow_core::adapter::{Action, Adapter};
 use tunnelrow_core::apart::{About, Apart, Order, Reply};
 use tunnelrow_core::kind::{
-    Answer, Driver, News, Outside, Protocol, Question, Remote, Server, Start, Teller,
+    Answer, Driver, Known, News, Outside, Protocol, Question, Remote, Server, Start, Teller,
 };
 use tunnelrow_core::plan::private;
 use tunnelrow_core::profile::{Offer, Profile};
@@ -24,7 +24,6 @@ const FULL: Duration = Duration::from_millis(1);
 const PATIENCE: Duration = Duration::from_millis(100);
 /// Servers besides those of the profile, for one that sends on to another.
 const MOST_OTHERS: usize = 2;
-
 /// Who speaks the protocol of a VPN.
 pub(super) enum Speaker {
     /// The router itself. For protocols that are only datagrams to servers, which also run through another VPN.
@@ -167,6 +166,9 @@ impl Service {
                 ))))
             }
             (Kind::OpenVpn(_), Some(secrets @ Secrets::Texts(_))) => Ok(Speaker::Apart { secrets }),
+            (Kind::L2tp(_), secrets) => Ok(Speaker::Apart {
+                secrets: secrets.unwrap_or_else(|| Secrets::Texts(BTreeMap::new())),
+            }),
             (Kind::WireGuard(_) | Kind::OpenVpn(_), _) => {
                 Err("its keys are gone. Import it again".to_owned())
             }
@@ -205,7 +207,36 @@ impl Service {
         Some(socket.local_addr().ok()?.ip())
     }
 
+    /// What a VPN says that is switched off already. True when it was one of these.
+    fn leaving(&mut self, turn: u64, reply: &Reply) -> bool {
+        let Some(at) = self.leaving.iter().position(|one| one.turn == turn) else {
+            return false;
+        };
+        match reply {
+            Reply::Send { to, data } => self.leaving[at].send(*to, data),
+            Reply::Bye | Reply::Tell(News::Ended { .. }) => self.gone(|one| one.turn == turn),
+            _ => {}
+        }
+        true
+    }
+
+    /// Lets go of those that said goodbye, and closes the firewall for their servers.
+    pub(super) fn gone(&mut self, gone: impl Fn(&Leaving) -> bool) {
+        let before = self.leaving.len();
+        self.leaving.retain(|one| !gone(one));
+        let holds = !self.nodes.is_empty() || self.guarded;
+        if self.leaving.len() < before && holds && !self.stopping {
+            self.report(Self::arrange);
+        }
+    }
+
     pub(super) fn close(&mut self, name: &Name) {
+        if let Some(leaving) = self.nodes.get_mut(name).and_then(Leaving::new) {
+            let id = leaving.id;
+            self.leaving.push(leaving);
+            self.engine.close(id, Instant::now(), &mut Vec::new());
+            return;
+        }
         let (mut output, now) = (Vec::new(), Instant::now());
         let Some((node, id)) = self.nodes.get(name).and_then(|node| Some((node, node.id?))) else {
             return;
@@ -274,6 +305,9 @@ impl Service {
 
     /// Takes what the process of an adapter says.
     pub(super) fn did(&mut self, turn: u64, reply: Reply) {
+        if self.leaving(turn, &reply) {
+            return;
+        }
         let now = Instant::now();
         let found = self
             .nodes
@@ -459,6 +493,9 @@ impl Service {
     }
 
     fn heard(&mut self, name: &Name, news: News) {
+        if let Some(node) = self.nodes.get_mut(name) {
+            node.overtake(&news);
+        }
         match news.checked() {
             News::Packet(packet) => {
                 let mut output = Vec::new();
@@ -486,12 +523,20 @@ impl Service {
                     self.turn += 1;
                     let number = self.turn;
                     if let Some(node) = self.nodes.get_mut(name) {
+                        if let Question::Text { reason, .. } = &question {
+                            node.problem.clone_from(reason);
+                        }
                         node.asked = Some((number, question));
                     }
                     self.state(name, State::Asks);
                 }
                 Err(problem) => self.end(name, problem),
             },
+            News::Server { name: server } => {
+                if let Some(node) = self.nodes.get_mut(name) {
+                    node.proved = Some(server);
+                }
+            }
             News::Refused(purpose) => {
                 if let Some(node) = self.nodes.get_mut(name) {
                     node.given.remove(&purpose);
@@ -500,8 +545,23 @@ impl Service {
                 if let Err(error) = self.store.keep(name, purpose, None) {
                     self.log(&error.to_string());
                 }
+                self.learn(name, |known| {
+                    known.refused.insert(purpose);
+                });
             }
+            News::Doubted(purpose) => {
+                self.learn(name, |known| {
+                    known.refused.insert(purpose);
+                });
+            }
+            News::Mutual => self.learn(name, |known| known.mutual = true),
             News::Ended { reason } => self.end(name, &reason),
+        }
+    }
+
+    pub(super) fn learn(&mut self, name: &Name, act: impl Fn(&mut Known)) {
+        if let Err(error) = self.store.learn(name, act) {
+            self.log(&error.to_string());
         }
     }
 
@@ -557,13 +617,10 @@ impl Service {
         node.raw = Some(raw);
         node.opens = opens;
         let (id, given) = (node.id, std::mem::take(&mut node.given));
-        let mut kept = Ok(());
-        for (purpose, (text, keep)) in given {
-            node.session.insert(purpose, text.clone());
-            if keep && kept.is_ok() {
-                kept = self.store.keep(name, purpose, Some(text));
-            }
+        for (purpose, (text, _)) in &given {
+            node.session.insert(*purpose, text.clone());
         }
+        let kept = self.store.worked(name, given);
         if let Some(id) = id {
             self.engine
                 .offer(id, offer.clone(), self.link.mtu)

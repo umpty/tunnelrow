@@ -200,16 +200,30 @@ impl Session {
             .as_ref()
             .is_some_and(|key| trust::is_locked(key.text()));
         if locked && self.passphrase.is_none() {
-            let (purpose, user, why) = (Purpose::Passphrase, None, self.why.clone());
-            return Some((Asked::Text(purpose), Question::Text { purpose, user, why }));
+            let (purpose, user, reason) = (Purpose::Passphrase, None, self.why.clone());
+            return Some((
+                Asked::Text(purpose),
+                Question::Text {
+                    purpose,
+                    user,
+                    reason,
+                },
+            ));
         }
         if !self.profile.signs_in || self.token.is_some() {
             return None;
         }
         let ask = |purpose| {
             let user = self.user.clone().filter(|_| purpose != Purpose::User);
-            let why = self.why.clone();
-            Some((Asked::Text(purpose), Question::Text { purpose, user, why }))
+            let reason = self.why.clone();
+            Some((
+                Asked::Text(purpose),
+                Question::Text {
+                    purpose,
+                    user,
+                    reason,
+                },
+            ))
         };
         if self.user.is_none() {
             return ask(Purpose::User);

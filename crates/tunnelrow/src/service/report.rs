@@ -4,7 +4,7 @@ use super::{
     Answer, Condition, Instant, IpAddr, Line, Name, Reply, Service, State, Status, Way, platform,
 };
 use crate::store::StoreError;
-use tunnelrow_core::control::{Asked, Hop};
+use tunnelrow_core::control::{Asked, Hop, Warning};
 use tunnelrow_core::plan::Reason;
 
 /// More networks than this are only counted.
@@ -109,6 +109,7 @@ impl Service {
         });
         let offer = self.last(name).map(|(_, offer)| offer);
         let networks = offer.map_or(&[][..], |offer| &offer.networks);
+        let is_on = condition == Condition::On;
         Line {
             name: name.clone(),
             group: profile.and_then(|profile| profile.group.clone()),
@@ -142,13 +143,15 @@ impl Service {
             received: traffic.map_or(0, |traffic| traffic.received),
             sent: traffic.map_or(0, |traffic| traffic.sent),
             asked: way.iter().filter(|_| on).find_map(|hop| self.asked_by(hop)),
+            proved: last.and_then(|node| node.proved.clone()),
+            warnings: self.warnings(way.iter().filter(|_| on)),
             unasked: on && self.unasked.contains(name),
             problem: way
                 .iter()
                 .filter(|_| on)
                 .find_map(|hop| {
                     let node = self.nodes.get(hop)?;
-                    let why = node.asked.as_ref().and_then(|(_, asked)| asked.why());
+                    let why = node.asked.as_ref().and_then(|(_, asked)| asked.reason());
                     why.or(node.problem.as_deref()).map(str::to_owned)
                 })
                 .or_else(|| self.refused_names(way.last()?).filter(|_| on))
@@ -160,7 +163,7 @@ impl Service {
                     Some(format!("{router} is the router of this network and stays out of this VPN, because this system checks senders strictly (rp_filter)"))
                 })
                 .or_else(|| {
-                    let offer = offer.filter(|_| on)?;
+                    let offer = offer.filter(|_| is_on)?;
                     let carried = |server: &&IpAddr| offer.networks.iter().any(|network| network.contains(*server));
                     let server = offer.dns.iter().find(|server| !carried(server))?;
                     Some(format!("its DNS server {server} is not in a network that it carries, so names are not found"))
@@ -187,6 +190,17 @@ impl Service {
                 let stale = self.system.is_none() && platform::is_asked();
                 stale.then(|| asked.to_owned())
             })
+    }
+
+    /// What is weak about these VPNs.
+    fn warnings<'a>(&self, hops: impl Iterator<Item = &'a Name>) -> Vec<Warning> {
+        let ids: Vec<_> = hops.filter_map(|hop| self.nodes.get(hop)?.id).collect();
+        let weak = ids.iter().any(|id| self.engine.weak(*id));
+        let unproven = ids.iter().any(|id| self.engine.unproven(*id));
+        let all = [(weak, Warning::Weak), (unproven, Warning::Unproven)];
+        all.into_iter()
+            .filter_map(|(is_so, warning)| is_so.then_some(warning))
+            .collect()
     }
 
     pub(super) fn status(&self) -> Status {
