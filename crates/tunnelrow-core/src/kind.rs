@@ -268,7 +268,7 @@ pub trait Outside: Send + Sync {
     fn udp(&self, server: SocketAddr) -> std::io::Result<UdpSocket>;
     fn tcp(&self, server: SocketAddr, patience: Duration) -> std::io::Result<TcpStream>;
     /// A socket that goes the same way as `tcp` and is not connected yet, for a last word after this let go. The server
-    /// has to be one that was opened before.
+    /// has to be one that was opened before. There is none for a VPN that is hidden.
     #[cfg(unix)]
     fn later(&self, server: SocketAddr) -> std::io::Result<std::os::fd::OwnedFd>;
     /// Writes down that this text goes out now, and comes back once that is done. After a new start the text is not used
@@ -288,6 +288,9 @@ pub struct Start {
     pub servers: Vec<SocketAddr>,
     /// The largest packet of the network that this machine is in.
     pub mtu: u16,
+    /// It runs through another VPN, so nobody outside may see its servers. When it is dropped, that other one can be gone
+    /// a moment later, and then no connection may be left that the system still sends something for.
+    pub hidden: bool,
     pub outside: Arc<dyn Outside>,
     pub news: Teller,
 }

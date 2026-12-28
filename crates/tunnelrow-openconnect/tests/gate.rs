@@ -55,6 +55,7 @@ mod gate {
         texts: BTreeMap<Purpose, SecretText>,
         trusted: Vec<Fingerprint>,
         log: Arc<Mutex<String>>,
+        hidden: bool,
     }
 
     struct Session {
@@ -84,6 +85,7 @@ mod gate {
                 client,
                 texts: BTreeMap::new(),
                 log: Arc::default(),
+                hidden: false,
             }
         }
 
@@ -114,6 +116,7 @@ mod gate {
             let running = driver
                 .start(Start {
                     known: Known::default(),
+                    hidden: self.hidden,
                     profile,
                     secrets: Some(Secrets::Texts(self.texts.clone())),
                     servers: vec![self.gate.address],
@@ -880,5 +883,27 @@ mod gate {
         setup.gate.cut();
         assert_eq!(session.offer(), before);
         session.works();
+    }
+
+    #[test]
+    #[ignore = "needs the program, see make fortigate"]
+    fn behind_another_vpn_nothing_is_left_of_the_connection() {
+        let mut setup = with(|_| ());
+        setup.hidden = true;
+        let mut session = setup.start();
+        session.offer();
+        session.works();
+        let before = setup.gate.state().connections;
+        assert_eq!(setup.gate.state().open, 1);
+        // It answers nothing any more, so a connection that is only closed would wait for it.
+        setup.gate.state().manner.stalled = true;
+        thread::sleep(Duration::from_millis(100));
+        // As soon as this is back, the other VPN may go.
+        drop(session);
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(setup.gate.state().open, 0);
+        thread::sleep(Duration::from_secs(3));
+        let state = setup.gate.state();
+        assert_eq!((state.connections, state.goodbyes), (before, 0));
     }
 }

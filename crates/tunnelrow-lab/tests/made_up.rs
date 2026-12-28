@@ -47,6 +47,7 @@ mod made_up {
         let (sender, news) = channel();
         let start = Start {
             known: Known::default(),
+            hidden: false,
             profile,
             secrets: None,
             servers: Vec::new(),

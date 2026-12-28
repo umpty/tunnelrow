@@ -17,6 +17,7 @@ use tunnelrow_core::kind::{
 };
 use tunnelrow_core::profile::{Endpoint, FortiGate, Kind, MOST_ADDRESSES, SecretText, Secrets};
 use tunnelrow_core::text::shown;
+use tunnelrow_system::socket;
 
 const FIRST_PAUSE: Duration = Duration::from_secs(2);
 const LONGEST_PAUSE: Duration = Duration::from_secs(60);
@@ -64,6 +65,9 @@ fn bounded(log: Log) -> Log {
     })
 }
 
+/// The connection that is open now, and whether there may be another one.
+type Shared = Arc<Mutex<(Option<TcpStream>, bool)>>;
+
 /// Speaks the SSL VPN of a `FortiGate` with the program at this place.
 pub struct OpenConnect {
     program: PathBuf,
@@ -89,6 +93,8 @@ enum Event {
 
 struct Connection {
     events: Sender<Event>,
+    /// The connection to a server that nobody outside may see.
+    hidden: Option<Shared>,
     packets: Arc<Mutex<Option<Arc<UnixDatagram>>>>,
 }
 
@@ -111,6 +117,13 @@ impl Running for Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        if let Some(hidden) = &self.hidden {
+            let mut hidden = hidden.lock().unwrap_or_else(PoisonError::into_inner);
+            hidden.1 = true;
+            if let Some(stream) = hidden.0.take() {
+                let _ = socket::abort(&stream);
+            }
+        }
         let _ = self.events.send(Event::Stop);
     }
 }
@@ -129,6 +142,7 @@ impl Driver for OpenConnect {
         let server = *start.servers.first().ok_or("its server is not known")?;
         let (events, heard) = channel();
         let packets = Arc::new(Mutex::new(None));
+        let hidden: Option<Shared> = start.hidden.then(Arc::default);
         let work = Work {
             program: self.program.clone(),
             log: bounded(Arc::clone(&self.log)),
@@ -139,6 +153,7 @@ impl Driver for OpenConnect {
             segment: start
                 .mtu
                 .saturating_sub(if server.is_ipv6() { 72 } else { 52 }),
+            hidden: hidden.clone(),
             outside: start.outside,
             news: start.news,
             events: events.clone(),
@@ -150,7 +165,11 @@ impl Driver for OpenConnect {
             .name("fortigate".to_owned())
             .spawn(move || work.run(&heard))
             .map_err(|error| error.to_string())?;
-        Ok(Box::new(Connection { events, packets }))
+        Ok(Box::new(Connection {
+            events,
+            hidden,
+            packets,
+        }))
     }
 }
 
@@ -163,6 +182,7 @@ struct Work {
     server: SocketAddr,
     /// The bytes that one packet to the server holds, without the headers of IP and TCP.
     segment: u16,
+    hidden: Option<Shared>,
     outside: Arc<dyn Outside>,
     news: Teller,
     events: Sender<Event>,
@@ -427,6 +447,16 @@ impl Work {
         Self::rest_for(run, CALM);
         match self.outside.tcp(self.server, REACH) {
             Ok(stream) => {
+                if let Some(hidden) = &self.hidden {
+                    let mut hidden = hidden.lock().unwrap_or_else(PoisonError::into_inner);
+                    let copy = stream.try_clone().ok().filter(|_| !hidden.1);
+                    if copy.is_none() {
+                        // It was switched off meanwhile.
+                        let _ = socket::abort(&stream);
+                        return Some(End::Over);
+                    }
+                    hidden.0 = copy;
+                }
                 let _ = process.hand("connection", Some(&stream));
                 run.given = Some((stream, Instant::now()));
                 None
@@ -644,7 +674,9 @@ impl Work {
             }
             "signed-in" => {
                 (self.log)("signed in");
-                if let Ok(socket) = self.outside.later(self.server) {
+                if self.hidden.is_none()
+                    && let Ok(socket) = self.outside.later(self.server)
+                {
                     process.sign_out_with(socket, self.server);
                 }
             }

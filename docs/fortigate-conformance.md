@@ -57,7 +57,8 @@ It reads what a server says with code in C, so it is treated as if somebody will
 | A refused code ends it | `program` `fill_form` | `gate` `a_code_is_the_second_step` | `gate` `a_wrong_code_ends_it` |
 | A session that ran out is not started again without the user | `driver.rs` `explain` | - | `gate` `a_session_that_ran_out_is_not_started_again` |
 | The service makes the address for the browser from the profile, and only with `--browser` | `driver.rs` `sign_in_at`, `turns.rs` | `gate` `the_browser_signs_in` | `words` `it_sends_nobody_to_a_place_of_its_own` |
-| Switching off signs out | `process.rs` `drop`, `program` `sign_out` | `gate` `switching_off_signs_out` | Behind another VPN: `linux` switching off does not show its server either |
+| Behind another VPN the connection is ended before that one can go, and nothing is sent after it | `driver.rs` `Connection`, `tunnelrow-system` `socket.rs` `abort` | - | `gate` `behind_another_vpn_nothing_is_left_of_the_connection`, `linux` and `macos` switching off does not show its server either |
+| Switching off signs out | `process.rs` `drop`, `program` `sign_out` | `gate` `switching_off_signs_out` | Behind another VPN it does not: see above |
 | The browser comes back with one request of one form, while the question stands | `program` `ticket_in` | `gate` `the_browser_signs_in` | the same, eleven other requests |
 | A check of the device is named, not answered | `program` `progress` | - | `gate` `a_check_of_the_device_is_named_and_not_answered` |
 | No secret, name or address inside in the log, also when the server repeats one | `program` `note` | - | `gate` `what_a_server_repeats_of_a_secret_is_not_in_the_log`, the end of every other test |

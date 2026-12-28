@@ -147,6 +147,8 @@ pub struct State {
     /// How many connections came.
     pub connections: usize,
     pub requests: usize,
+    /// How many connections are open now.
+    pub open: usize,
     made: usize,
     second_step: bool,
     cut: usize,
@@ -257,6 +259,7 @@ impl Gate {
                 address: Ipv4Addr::new(10, 9, 0, 2),
                 connections: 0,
                 requests: 0,
+                open: 0,
                 made: 0,
                 second_step: false,
                 cut: 0,
@@ -274,7 +277,12 @@ impl Gate {
                 };
                 let settings = Arc::clone(&current.lock().unwrap_or_else(PoisonError::into_inner));
                 let (open, state) = (Arc::clone(&open), Arc::clone(&state));
-                thread::spawn(move || talk(stream, settings, &state, &open));
+                thread::spawn(move || {
+                    let lock = || state.lock().unwrap_or_else(PoisonError::into_inner);
+                    lock().open += 1;
+                    talk(stream, settings, &state, &open);
+                    lock().open -= 1;
+                });
             }
         });
         Ok((gate, client))
@@ -416,6 +424,12 @@ fn talk(
     while open.load(Ordering::Relaxed) && lock().cut == started {
         stalled |= lock().manner.stalled;
         if stalled {
+            if stream
+                .peek(&mut [0])
+                .is_err_and(|error| error.kind() == io::ErrorKind::ConnectionReset)
+            {
+                return;
+            }
             thread::sleep(TURN);
             continue;
         }

@@ -120,7 +120,7 @@ impl Outside for Hands {
         let address = server;
         let way = self.way(Some(Server { address, protocol }))?;
         if way.inside {
-            return socket::prepare_inward(server, &way.interface);
+            return Err(io::ErrorKind::Unsupported.into());
         }
         socket::prepare(server, &way.interface)
     }
@@ -440,6 +440,7 @@ impl Service {
             known: self.store.known(name),
             servers,
             mtu,
+            hidden: via.is_some(),
             outside: Arc::new(hands(node)),
             news: Teller::new(move |news| teller.send(Event::News { turn, news })),
         };

@@ -137,7 +137,7 @@ printf '[Interface]\nPrivateKey = %s\nAddress = 10.2.0.2/32\nDNS = 10.2.0.1\n[Pe
   "$("$internet" key private 101)" "$("$internet" key public 1)" > "$work/one.conf"
 tr import "$work/one.conf" > /dev/null
 tr on one
-is "nothing of it goes to the server of the company without a yes" "one corp.example one.example two.example" "$(tr --json which 10.9.0.7 | python3 -c 'import json, sys; print(json.load(sys.stdin)["way"]["through"])') $(line asked.question.change.domains | command tr -d "[]',")"
+is "nothing of it goes to the server of the company without a yes" "one one.example two.example corp.example" "$(tr --json which 10.9.0.7 | python3 -c 'import json, sys; print(json.load(sys.stdin)["way"]["through"])') $(line asked.question.change.domains | command tr -d "[]',")"
 answer y
 sleep 1
 clear_wire

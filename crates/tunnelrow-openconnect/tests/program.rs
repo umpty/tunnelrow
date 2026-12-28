@@ -118,6 +118,7 @@ mod program {
                         password,
                     )]))),
                     known: self.known.clone(),
+                    hidden: false,
                     servers: vec!["203.0.113.1:10443".parse().unwrap()],
                     mtu: 1500,
                     outside: Arc::new(Watch {
