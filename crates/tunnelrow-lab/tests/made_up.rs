@@ -7,10 +7,10 @@ mod made_up {
     use std::sync::Arc;
     use std::sync::mpsc::{Receiver, channel};
     use std::time::{Duration, Instant};
-    use tunnelrow_core::adapter::State;
+    use tunnelrow_core::adapter::{Action, Adapter, Health, State};
     use tunnelrow_core::engine::{Engine, NEAR4, Output};
     use tunnelrow_core::kind::{
-        Answer, Driver, News, Outside, Purpose, Remote, Running, Server, Start, Teller,
+        Answer, Driver, News, Outside, Purpose, Question, Remote, Running, Start, Teller,
     };
     use tunnelrow_core::packet;
     use tunnelrow_core::plan::{Active, plan};
@@ -28,7 +28,11 @@ mod made_up {
             Err(Error::from(ErrorKind::Unsupported))
         }
         #[cfg(unix)]
-        fn adopt(&self, _: std::os::fd::BorrowedFd<'_>, _: Server) -> Result<()> {
+        fn adopt(
+            &self,
+            _: std::os::fd::BorrowedFd<'_>,
+            _: tunnelrow_core::kind::Server,
+        ) -> Result<()> {
             Err(Error::from(ErrorKind::Unsupported))
         }
         fn look_up(&self, _: &Domain) -> Result<Vec<IpAddr>> {
@@ -134,6 +138,83 @@ mod made_up {
             running.renew();
             assert_eq!(next(&news), News::Connecting);
         }
+    }
+
+    /// An adapter that asks for a code, and takes what it gets as its address.
+    struct Asking(State);
+
+    impl Adapter for Asking {
+        fn outbound(&mut self, _: &[u8], _: IpAddr, _: Instant, _: &mut Vec<Action>) -> bool {
+            true
+        }
+        fn inbound(&mut self, _: &[u8], _: SocketAddr, _: Instant, _: &mut Vec<Action>) {}
+        fn tick(&mut self, _: Instant, actions: &mut Vec<Action>) {
+            if self.0 == State::Connecting {
+                self.0 = State::Asks;
+                let text = "code".to_owned();
+                actions.push(Action::Tell(News::Ask(Question::Code { text })));
+            }
+        }
+        fn renew(&mut self) {}
+        fn overhead(&self) -> u16 {
+            40
+        }
+        fn step(&self) -> u16 {
+            16
+        }
+        fn health(&self, _: Instant) -> Health {
+            Health {
+                state: self.0,
+                agreed: None,
+            }
+        }
+        fn servers(&self) -> Vec<SocketAddr> {
+            vec!["192.0.2.1:500".parse().unwrap()]
+        }
+        fn answer(&mut self, answer: Answer, _: Instant, actions: &mut Vec<Action>) {
+            let Answer::Text { text, .. } = answer else {
+                return;
+            };
+            self.0 = State::Up;
+            actions.push(Action::Tell(News::Offer(offer(
+                text.text().parse().unwrap(),
+            ))));
+        }
+        fn close(&mut self, _: Instant, actions: &mut Vec<Action>) {
+            let to = self.servers()[0];
+            let data = b"bye".to_vec();
+            actions.extend([Action::Send { to, data }, Action::Receive(vec![1])]);
+        }
+    }
+
+    #[test]
+    fn an_adapter_asks_learns_and_says_goodbye() {
+        let (mut engine, now, mut output) = (Engine::default(), Instant::now(), Vec::new());
+        let adapter = Box::new(Asking(State::Connecting));
+        let id = engine.add(adapter, Offer::default(), None, 1500).unwrap();
+        engine.tick(now, &mut output);
+        assert!(matches!(
+            output.pop(),
+            Some(Output::Tell {
+                news: News::Ask(_),
+                ..
+            })
+        ));
+        assert_eq!(engine.health(id, now).unwrap().state, State::Asks);
+        engine.answer(id, text("9"), now, &mut output);
+        let Some(Output::Tell {
+            news: News::Offer(offered),
+            ..
+        }) = output.pop()
+        else {
+            panic!("an offer")
+        };
+        engine.offer(id, offered, 1500).unwrap();
+        // 1400 is asked for, and there is room for more than that.
+        assert_eq!(engine.mtu(id), Some(1400));
+        engine.close(id, now, &mut output);
+        assert!(matches!(&output[..], [Output::Far { data, .. }] if data == b"bye"));
+        assert_eq!(engine.health(id, now).unwrap().state, State::Ended);
     }
 
     #[test]

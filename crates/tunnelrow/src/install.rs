@@ -36,7 +36,7 @@ fn description(owner: u32) -> String {
 #[cfg(not(target_os = "macos"))]
 fn description(owner: u32) -> String {
     format!(
-        "[Unit]\nDescription=tunnelrow\nWants=network-pre.target\nBefore=network-pre.target\nStartLimitIntervalSec=0\n\n[Service]\nExecStart={} service run --owner {owner}\nRestart=always\nRestartSec=1\nCapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER\nNoNewPrivileges=yes\nProtectSystem=no\nProtectHome=yes\nPrivateTmp=yes\nRestrictSUIDSGID=yes\nMemoryDenyWriteExecute=yes\nLockPersonality=yes\nUMask=0077\n\n[Install]\nWantedBy=multi-user.target\n",
+        "[Unit]\nDescription=tunnelrow\nDefaultDependencies=no\nRequiresMountsFor=/var/lib/tunnelrow /usr/local/libexec\nAfter=systemd-modules-load.service systemd-sysctl.service\nWants=network-pre.target\nBefore=network-pre.target shutdown.target\nConflicts=shutdown.target\nStartLimitIntervalSec=0\n\n[Service]\nType=notify\nNotifyAccess=main\nTimeoutStartSec=30\nExecStart={} service run --owner {owner}\nRestart=always\nRestartSec=1\nCapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_CHOWN CAP_DAC_OVERRIDE CAP_FOWNER CAP_SETUID CAP_SETGID CAP_KILL\nNoNewPrivileges=yes\nProtectSystem=no\nProtectHome=yes\nRestrictSUIDSGID=yes\nMemoryDenyWriteExecute=yes\nLockPersonality=yes\nUMask=0077\n\n[Install]\nWantedBy=multi-user.target\n",
         places::PROGRAM
     )
 }

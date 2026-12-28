@@ -74,6 +74,38 @@ is "the copy belongs to root" "root root 755" "$(stat -c '%U %G %a' /usr/local/l
 is "a name of the company" 10.9.0.7 "$(address db.corp.example)"
 is "is reached through the VPN" 10.2.0.2 "$(curl --silent --max-time 5 http://10.9.0.53/)"
 is "other names go on" yes "$([ -n "$(address one.one.one.one)" ] && echo yes)"
+is "systemd waits until the guard is there" "notify" "$(systemctl show --property Type --value tunnelrow)"
+is "nothing is ordered in a circle" 0 "$(systemd-analyze verify default.target 2>&1 | grep -c -i "ordering cycle" || true)"
+"$program" guard work always
+# Sends all the time, past the table at the network card. The server sees everything that this machine lets out.
+python3 - << 'END' &
+import socket, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, 25, b"tr-near")
+while True:
+    try: s.sendto(b"x", ("10.9.0.7", 9))
+    except OSError: pass
+    time.sleep(0.01)
+END
+sender=$!
+ip route add 10.9.0.0/16 via 203.0.113.1 dev tr-near metric 9999
+ip netns exec tr-server tcpdump --immediate-mode -lnqi eth0 "dst net 10.9.0.0/16" > "$work/wire" 2> /dev/null &
+watcher=$!
+sleep 1
+systemctl restart tunnelrow
+sleep 1
+"$program" service install --owner 0
+sleep 1
+is "a restart and an update let nothing out" 0 "$(wc -l < "$work/wire")"
+systemctl stop tunnelrow
+sleep 1
+is "nor does stopping it" 0 "$(wc -l < "$work/wire")"
+systemctl start tunnelrow
+kill "$sender" "$watcher"
+ip route delete 10.9.0.0/16 via 203.0.113.1 dev tr-near metric 9999
+"$program" guard work while-on
+for _ in {1..100}; do [ "$(address db.corp.example)" != 10.9.0.7 ] || break; sleep 0.2; done
+is "the VPN is on after all that" 10.9.0.7 "$(address db.corp.example)"
 crashed=$(systemctl show --property MainPID --value tunnelrow)
 kill -9 "$crashed"
 while [ -d "/proc/$crashed" ]; do sleep 0.05; done

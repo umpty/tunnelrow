@@ -2,9 +2,11 @@
 
 use super::apart::{Apart as Process, Beginning, Stream};
 use super::{
-    Arc, AtomicBool, Event, Id, Instant, IpAddr, Kind, Name, Ordering, Out as Way, Secrets,
-    Service, SocketAddr, State, SyncSender, WireGuard, socket, threads, wireguard_index,
+    Arc, AtomicBool, BTreeMap, Event, Id, Instant, IpAddr, Kind, Name, Ordering, Out as Way,
+    Secrets, Service, SocketAddr, State, SyncSender, WireGuard, socket, threads, wireguard_index,
 };
+use ipnet::IpNet;
+use std::collections::BTreeSet;
 use std::io;
 use std::net::{TcpStream, UdpSocket};
 use std::os::fd::BorrowedFd;
@@ -15,13 +17,14 @@ use tunnelrow_core::apart::{Apart, Order, Reply};
 use tunnelrow_core::kind::{
     Answer, Driver, News, Outside, Protocol, Question, Remote, Server, Start, Teller,
 };
+use tunnelrow_core::plan::private;
 use tunnelrow_core::profile::{Offer, Profile};
 use tunnelrow_core::text::Domain;
 
 const FULL: Duration = Duration::from_millis(1);
 const PATIENCE: Duration = Duration::from_millis(100);
-/// More servers than this in one connection are no VPN any more, but a hostile server.
-const MOST_SERVERS: usize = 32;
+/// Servers besides those of the profile, for one that sends on to another.
+const MOST_OTHERS: usize = 2;
 
 /// Who speaks the protocol of a VPN.
 pub(super) enum Speaker {
@@ -112,6 +115,27 @@ impl Outside for Hands {
         let way = self.way(None, false)?;
         threads::ask_outside(name, &way).map_err(io::Error::other)
     }
+}
+
+/// Whether a driver may have a way out to this server. Each is a hole in the guard, and the address can come from a
+/// server that means harm.
+fn may_open(known: &[Option<SocketAddr>], opened: &BTreeMap<Server, bool>, server: Server) -> bool {
+    let ip = server.address.ip();
+    let of_profile = |ip: IpAddr| known.iter().flatten().any(|known| known.ip() == ip);
+    if of_profile(ip) || opened.keys().any(|open| open.address.ip() == ip) {
+        return opened.len() < known.len() + 2 * MOST_OTHERS + 4;
+    }
+    let others: BTreeSet<IpAddr> = opened
+        .keys()
+        .map(|open| open.address.ip())
+        .filter(|ip| !of_profile(*ip))
+        .collect();
+    let is_public = !ip.is_loopback()
+        && !ip.is_multicast()
+        && !ip.is_unspecified()
+        && !private(&IpNet::from(ip));
+    // Nobody asks the DNS of somebody else in the open.
+    is_public && !matches!(server.address.port(), 53 | 853) && others.len() < MOST_OTHERS
 }
 
 impl Service {
@@ -334,10 +358,7 @@ impl Service {
             return;
         };
         if let (Some(server), Some(node)) = (server, self.nodes.get_mut(&name)) {
-            let usable = !server.address.ip().is_loopback()
-                && !server.address.ip().is_multicast()
-                && !server.address.ip().is_unspecified();
-            if !usable || node.opened.len() >= MOST_SERVERS && !node.opened.contains_key(&server) {
+            if !may_open(&node.servers, &node.opened, server) {
                 // Without an answer the driver hears that it may not.
                 return;
             }
@@ -561,5 +582,44 @@ impl Service {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_driver_gets_few_holes_and_none_for_the_dns_or_a_private_network() {
+        let server = |text: &str| Server {
+            address: text.parse().unwrap(),
+            protocol: Protocol::Tcp,
+        };
+        let known = [Some("10.0.0.1:443".parse().unwrap())];
+        let mut opened = BTreeMap::new();
+        assert!(may_open(&known, &opened, server("10.0.0.1:443")));
+        for bad in [
+            "10.0.0.2:443",
+            "127.0.0.1:443",
+            "192.168.1.1:443",
+            "8.8.8.8:53",
+            "224.0.0.1:443",
+            "0.0.0.0:443",
+        ] {
+            assert!(!may_open(&known, &opened, server(bad)), "{bad}");
+        }
+        for good in ["203.0.113.1:443", "203.0.113.2:443"] {
+            assert!(may_open(&known, &opened, server(good)));
+            opened.insert(server(good), true);
+        }
+        assert!(!may_open(&known, &opened, server("203.0.113.3:443")));
+        assert!(may_open(&known, &opened, server("203.0.113.2:8443")));
+        for port in 1..100 {
+            let server = server(&format!("203.0.113.1:{port}"));
+            if may_open(&known, &opened, server) {
+                opened.insert(server, false);
+            }
+        }
+        assert!(opened.len() < 10);
     }
 }

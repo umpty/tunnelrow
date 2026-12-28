@@ -16,6 +16,12 @@ pub struct Changes {
     pub routes: Vec<Vec<String>>,
     #[serde(default)]
     pub firewall: bool,
+    /// The rules for routing that are ours, each with its family first.
+    #[serde(default)]
+    pub rules: Vec<Vec<String>>,
+    /// The usual rules of the packet filter as they looked after we loaded them into an empty one.
+    #[serde(default)]
+    pub loaded: Option<String>,
     /// What the packet filter gave for switching it on.
     #[serde(default)]
     pub token: Option<String>,

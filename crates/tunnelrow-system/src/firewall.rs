@@ -49,10 +49,11 @@ pub fn pf(arrangement: &Arrangement, interface: &str, link: &Link) -> String {
     for server in &arrangement.servers {
         let (address, port) = (server.address.ip(), server.address.port());
         let family = if address.is_ipv6() { "inet6" } else { "inet" };
+        // A program that speaks a protocol for us runs as this user, and nobody else may use the hole.
         let user = if arrangement.adopted.contains(server) {
-            ""
+            "nobody"
         } else {
-            " user root"
+            "root"
         };
         let protocol = match server.protocol {
             Protocol::Udp => "udp",
@@ -65,7 +66,7 @@ pub fn pf(arrangement: &Arrangement, interface: &str, link: &Link) -> String {
             }
         };
         add(format_args!(
-            "pass out quick {family} proto {protocol} from any to {address} port {port}{user} no state"
+            "pass out quick {family} proto {protocol} from any to {address} port {port} user {user} no state"
         ));
     }
     add(format_args!(
@@ -244,7 +245,7 @@ mod tests {
         let text = pf(&arrangement, "utun9", &Link::default());
         for line in [
             "proto tcp from any to 203.0.113.1 port 443 user root no state",
-            "proto tcp from any to 203.0.113.2 port 443 no state",
+            "proto tcp from any to 203.0.113.2 port 443 user nobody no state",
             "proto esp from any to 203.0.113.3 no state",
         ] {
             assert!(
@@ -266,6 +267,17 @@ mod tests {
         assert!(needed(&arrangement(Guard::WhileOn)));
         assert!(!needed(&arrangement(Guard::Never)));
         assert!(!needed(&Arrangement::default()));
+    }
+
+    #[test]
+    fn what_is_sent_on_is_held_like_what_is_made_here() {
+        let text = nft(&arrangement(Guard::WhileOn), "tunnelrow0");
+        for hook in ["output", "forward"] {
+            let chain = format!(
+                "chain {hook} {{ type filter hook {hook} priority 0; policy accept; jump guard; }}"
+            );
+            assert!(text.contains(&chain));
+        }
     }
 
     #[test]
