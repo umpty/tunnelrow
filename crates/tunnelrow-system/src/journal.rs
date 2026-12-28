@@ -219,6 +219,21 @@ mod tests {
     }
 
     #[test]
+    fn it_is_empty_or_gone_when_nothing_is_changed_any_more() {
+        let place = tempfile::tempdir().unwrap();
+        let file = place.path().join("file");
+        fs::write(&file, "").unwrap();
+        for first in [file.join("a"), place.path().join("lost/a")] {
+            let places = [first, place.path().join("b")];
+            let mut journal = Journal::open(places.clone());
+            journal.update(|changes| changes.firewall = true);
+            assert!(Journal::open(places.clone()).changes.firewall);
+            journal.clear().unwrap();
+            assert!(!Journal::open(places).changes.firewall);
+        }
+    }
+
+    #[test]
     fn a_disk_that_takes_nothing_does_not_stop_the_rest() {
         let place = tempfile::tempdir().unwrap();
         let file = place.path().join("file");

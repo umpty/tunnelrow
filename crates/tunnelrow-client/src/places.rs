@@ -45,3 +45,16 @@ pub fn journal() -> [PathBuf; 2] {
 pub fn held() -> PathBuf {
     run().join("held")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_goes_away_with_a_restart_is_not_next_to_what_stays() {
+        let [stays, goes] = journal();
+        assert!(stays.starts_with(state()) && goes.starts_with(run()));
+        assert!(socket().starts_with(run()) && held().starts_with(run()));
+        assert!(!run().starts_with(state()) && !state().starts_with(run()));
+    }
+}

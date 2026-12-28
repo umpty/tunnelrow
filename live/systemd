@@ -67,10 +67,10 @@ FILE
 
 until ip -6 address show dev tr-near | grep -q fe80 && ! ip -6 address show dev tr-near | grep -q tentative; do sleep 0.1; done
 network > "$work/before"
-# Room for one program and a half, so that an update finds the disk full.
+# A disk of its own for the program, so that it can be full later.
 mkdir -p /usr/local/libexec
 size=$(stat -c %s "$program")
-mount -t tmpfs -o "mode=755,size=$((size * 3 / 2))" none /usr/local/libexec
+mount -t tmpfs -o "mode=755,size=$((size * 9))" none /usr/local/libexec
 "$program" service install --owner 0
 is "systemd runs it" active "$(systemctl is-active tunnelrow)"
 is "the copy belongs to root" "root root 755" "$(stat -c '%U %G %a' /usr/local/libexec/tunnelrow)"
@@ -103,6 +103,7 @@ sleep 1
 "$program" service install --owner 0
 sleep 1
 running=$(systemctl show --property MainPID --value tunnelrow)
+mount -o "remount,size=$((size * 3 / 2))" /usr/local/libexec
 is "an update without room says so" 1 "$("$program" service install --owner 0 2>&1 | grep -c "No space left on device")"
 is "and the service was never stopped" "active $running" "$(systemctl is-active tunnelrow) $(systemctl show --property MainPID --value tunnelrow)"
 mount -o "remount,size=$((size * 9))" /usr/local/libexec
