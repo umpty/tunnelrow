@@ -244,6 +244,7 @@ END
 }
 watch_wire
 send_all_the_time
+sleep 4
 is "the watcher sees all of it" 3 "$(leaked '> (17|1[.]|9[.]|2606)')"
 tr on one
 is "goes out at the server" 203.0.113.1 "$(get 198.51.100.1)"
