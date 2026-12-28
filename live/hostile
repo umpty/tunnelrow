@@ -102,6 +102,10 @@ done
 sleep 1
 is "nothing of them is left" "" "$(readers)"
 
+echo "== a program of others"
+is "it runs as the user that it was given" 1952000010 "$("$program" service enter --user 1952000010 "$(command -v id)" 2>&1 | sed 's/^uid=\([0-9]*\).*/\1/')"
+is "it is never another user of the machine" 1 "$("$program" service enter --user 0 "$(command -v id)" 2>&1 | grep -c tunnelrow:)"
+
 echo "== one process and another"
 tr on h-deaf h-news --no-wait > /dev/null 2>&1
 sleep 1

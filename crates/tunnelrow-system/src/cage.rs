@@ -282,6 +282,37 @@ pub fn confine(user: u32, needs: Needs) -> io::Result<()> {
     Ok(())
 }
 
+/// The command that starts a program of others in the cage as this user, with its rights to files of the system. It
+/// starts this program first, which goes in the cage with [`enter`] and becomes the other one.
+pub fn command(program: &Path, user: &User) -> io::Result<Command> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .args(["service", "enter", "--user", &user.number().to_string()])
+        .arg(program)
+        .env_clear()
+        .current_dir("/");
+    Ok(command)
+}
+
+/// Goes in the cage and becomes this program. Only comes back when that fails.
+pub fn enter(user: u32, program: &Path) -> io::Error {
+    use std::os::unix::process::CommandExt;
+    if let Err(error) = confine(user, Needs::Files) {
+        return error;
+    }
+    #[cfg(target_os = "macos")]
+    let command = sandboxed(program, Needs::Files);
+    #[cfg(not(target_os = "macos"))]
+    let command = Ok::<_, io::Error>(Command::new(program));
+    match command {
+        Ok(mut command) => {
+            let error = command.env_clear().exec();
+            io::Error::other(format!("{}: {error}", program.display()))
+        }
+        Err(error) => error,
+    }
+}
+
 /// The words that put a program in the sandbox of macOS. It runs with the rights that this process has by then.
 #[cfg(target_os = "macos")]
 pub fn sandboxed(program: &Path, needs: Needs) -> io::Result<Command> {
@@ -339,13 +370,17 @@ mod linux {
     pub(super) fn leave(user: u32, needs: Needs) -> io::Result<()> {
         let shared = CloneFlags::CLONE_NEWNET | CloneFlags::CLONE_NEWIPC | CloneFlags::CLONE_NEWUTS;
         let _ = unshare(shared);
+        let named = |what: &str, error: nix::Error| io::Error::other(format!("{what}: {error}"));
         if needs == Needs::Files {
             let none = None::<&str>;
-            unshare(CloneFlags::CLONE_NEWNS)?;
-            mount(none, "/", none, MsFlags::MS_REC | MsFlags::MS_PRIVATE, none)?;
+            unshare(CloneFlags::CLONE_NEWNS)
+                .map_err(|error| named("a view of its own on files", error))?;
+            mount(none, "/", none, MsFlags::MS_REC | MsFlags::MS_PRIVATE, none)
+                .map_err(|error| named("a view of its own on files", error))?;
             let options = format!("size=1m,mode=700,uid={user},gid={user}");
             let flags = MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC;
-            mount(none, "/tmp", Some("tmpfs"), flags, Some(options.as_str()))?;
+            mount(none, "/tmp", Some("tmpfs"), flags, Some(options.as_str()))
+                .map_err(|error| named("a /tmp of its own", error))?;
         }
         Ok(())
     }

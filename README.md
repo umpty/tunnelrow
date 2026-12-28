@@ -54,7 +54,7 @@ What belongs in the VPN is often only known once it is connected. Before the ver
 
 A setting that this program does not know is named and left out. When it matters for safety, the file is refused: `tap`, a static key, compression that is not known, or a check of the server that cannot be done. Ciphers are AES in GCM or CBC and ChaCha20. TLS is 1.2 or newer, and certificates need RSA with 2048 bits or a curve, and SHA-256.
 
-What an OpenVPN server says is read by a process without rights, as the user `nobody`.
+What an OpenVPN server says is read by a process of its own for each VPN. It runs as a user that owns nothing, without a network, files or the right to start anything, so a mistake in it does not reach your other VPNs or your machine.
 
 ### Rules
 

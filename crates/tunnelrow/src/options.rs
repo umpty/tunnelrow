@@ -149,7 +149,7 @@ pub(crate) enum ChainOrder {
     Remove { name: Name },
 }
 
-#[derive(Debug, Clone, Copy, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub(crate) enum ServiceOrder {
     /// Install and start the service, or replace it by this version
     Install {
@@ -170,6 +170,13 @@ pub(crate) enum ServiceOrder {
     Speak {
         #[arg(long)]
         user: u32,
+    },
+    /// Becomes a program of others that speaks with a server, without rights. The service does this
+    #[command(hide = true)]
+    Enter {
+        #[arg(long)]
+        user: u32,
+        program: std::path::PathBuf,
     },
     /// Ends what is left of such a process. The service does this
     #[command(hide = true)]

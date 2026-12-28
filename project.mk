@@ -1,4 +1,4 @@
-UNCOVERED := crates.tunnelrow-lab.src.|crates.tunnelrow-app.src.|crates.tunnelrow-system.src.(device|linux|macos|socket)\.rs|crates.tunnelrow-client.src.(bring|service)\.rs|crates.tunnelrow.src.(answer|install|main|print|threads|service.*)\.rs
+UNCOVERED := crates.tunnelrow-lab.src.|crates.tunnelrow-app.src.|crates.tunnelrow-system.src.(cage|device|linux|macos|socket)\.rs|crates.tunnelrow-client.src.(bring|service)\.rs|crates.tunnelrow.src.(answer|install|main|print|threads|service.*)\.rs
 
 .PHONY: check-interface bundle bundle-linux bundle-macos
 

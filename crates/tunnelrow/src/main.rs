@@ -284,6 +284,9 @@ fn service(order: ServiceOrder) -> anyhow::Result<()> {
         ServiceOrder::Uninstall { forget } => install::uninstall(forget),
         ServiceOrder::Repair => install::repair(),
         ServiceOrder::Speak { user } => service::speak(user),
+        ServiceOrder::Enter { user, program } => {
+            Err(tunnelrow_system::cage::enter(user, &program).into())
+        }
         ServiceOrder::End { user } => Ok(tunnelrow_system::cage::end_all(user)?),
         ServiceOrder::Open => install::open(),
         ServiceOrder::Run { owner } => {
