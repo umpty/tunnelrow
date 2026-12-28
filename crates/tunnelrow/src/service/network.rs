@@ -284,17 +284,22 @@ impl Service {
         }
         self.applied = None;
         let again = self.arrange();
-        let Holds::Less(what) = holds else {
-            self.report(|_| again);
-            return;
+        let what = match holds {
+            Holds::Open => "the firewall",
+            Holds::Unled => "the rules for routing, and the traffic was stopped",
+            Holds::All | Holds::Again => {
+                self.report(|_| again);
+                return;
+            }
         };
         match again {
             Ok(()) => {
-                self.disturbed = true;
+                // Only this one could let something out.
+                self.disturbed |= holds == Holds::Open;
                 self.log(&format!("another program changed {what}. It is put back"));
             }
             Err(problem) => self.log(&format!(
-                "another program changed {what}, and it could not be put back: {problem}"
+                "another program changed {what}. It could not be put back: {problem}"
             )),
         }
     }

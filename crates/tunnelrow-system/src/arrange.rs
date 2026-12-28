@@ -37,8 +37,10 @@ pub enum Holds {
     /// Nothing was taken away, but it has to be made again: the network named its own DNS servers, as every network does
     /// when it comes, or the owner changed what was in the way.
     Again,
-    /// Another program took something away that stops or leads traffic.
-    Less(&'static str),
+    /// Another program took the rules away that lead traffic into a VPN. It is stopped meanwhile.
+    Unled,
+    /// Another program took the guard away, or made a way around it.
+    Open,
 }
 
 #[derive(Debug, thiserror::Error)]

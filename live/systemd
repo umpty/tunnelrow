@@ -123,6 +123,12 @@ sleep 1
 is "nor does stopping it" 0 "$(wc -l < "$work/wire")"
 systemctl start tunnelrow
 kill "$sender" "$watcher"
+wait_for_rule() { for _ in {1..50}; do ! ip rule | grep -q 'lookup 5290' || return 0; sleep 0.1; done; }
+wait_for_rule
+systemctl restart systemd-networkd
+sleep 2
+is "the network manager leaves the rules alone" 1 "$(ip rule | grep -c 'lookup 5290')"
+is "and nobody is told of a disturbance" 0 "$(journalctl --unit tunnelrow --since -30s | grep -c 'another program' || true)"
 ip route delete 10.9.0.0/16 via 203.0.113.1 dev tr-near metric 9999
 "$program" guard work while-on
 for _ in {1..100}; do [ "$(address db.corp.example)" != 10.9.0.7 ] || break; sleep 0.2; done

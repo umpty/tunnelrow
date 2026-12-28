@@ -564,14 +564,14 @@ impl System {
             return Holds::All;
         };
         if !is_enabled() || !anchored().is_ok_and(|now| now == *guard) {
-            return Holds::Less("the packet filter");
+            return Holds::Open;
         }
         match main_rules().map(|main| reached(&main)) {
             Ok(Ok(Reached::Yes)) if self.passed.is_none() => Holds::All,
             // The owner took the rule away that let traffic pass.
             Ok(Ok(Reached::Yes)) => Holds::Again,
             Ok(Err(why)) if self.passed == Some(why.clone()) => Holds::All,
-            _ => Holds::Less("the packet filter"),
+            _ => Holds::Open,
         }
     }
 

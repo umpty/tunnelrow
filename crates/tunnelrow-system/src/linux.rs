@@ -25,6 +25,9 @@ const HEAD: &str = "# made by tunnelrow, which puts the earlier text back\n";
 /// Before each line of the earlier text, which our own carries with it. So it is never lost before ours is.
 const KEPT: &str = "#| ";
 const FAMILIES: [&str; 2] = ["-4", "-6"];
+/// Said about our rules and routes when they are made. systemd-networkd takes away all others that it does not know,
+/// whenever it starts.
+const KEEP: &str = "kernel";
 
 pub struct System {
     interface: String,
@@ -359,7 +362,7 @@ impl System {
         let wanted = routes(arrangement, &self.interface, six);
         let mut batch = String::new();
         for route in wanted.iter().filter(|route| !self.routes.contains(*route)) {
-            let _ = writeln!(batch, "route replace {route} table {OURS}");
+            let _ = writeln!(batch, "route replace {route} table {OURS} proto {KEEP}");
         }
         for route in self.routes.iter().filter(|route| !wanted.contains(*route)) {
             // One that changed between "throw" and ours was replaced already.
@@ -394,7 +397,9 @@ impl System {
         for rule in wanted.difference(&self.rules).cloned().collect::<Vec<_>>() {
             // One that is there already would be a second one.
             let _ = act("delete", &rule);
-            act("add", &rule)?;
+            let mut kept = rule.clone();
+            kept.extend(["protocol", KEEP].map(str::to_owned));
+            act("add", &kept)?;
             self.rules.insert(rule);
         }
         for rule in self.rules.difference(wanted).cloned().collect::<Vec<_>>() {
@@ -485,7 +490,7 @@ impl System {
     /// Whether all of it is still there. The next arrangement puts back what is not.
     pub fn holds(&mut self) -> Holds {
         if self.guard.is_some() && self.guard != listed().ok() {
-            return Holds::Less("the firewall");
+            return Holds::Open;
         }
         let leads = FAMILIES
             .iter()
@@ -499,7 +504,7 @@ impl System {
             });
         if !leads {
             self.rules.clear();
-            return Holds::Less("the rules for routing");
+            return Holds::Unled;
         }
         let heard = self
             .dns
