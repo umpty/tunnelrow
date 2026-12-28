@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "window",
+  "description": "The one command of the program, and files that are dropped",
+  "windows": ["*"],
+  "permissions": ["allow-call"]
+}

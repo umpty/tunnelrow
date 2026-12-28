@@ -32,7 +32,7 @@ pub(crate) enum GuardChoice {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
-    /// Add VPNs from .conf files, a folder or zip of them, or - for standard input
+    /// Add VPNs from .conf and .ovpn files, a folder or zip of them, or - for standard input
     Import {
         #[arg(required = true)]
         files: Vec<String>,

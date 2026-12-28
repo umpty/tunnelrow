@@ -46,11 +46,13 @@ impl Driver for MadeUp {
 
 /// True when the password is right. It never tries one twice.
 fn sign_in(mut answer: Option<Answer>, user: &str, heard: &Receiver<Order>, news: &Teller) -> bool {
+    let mut why = None;
     loop {
         match answer.take() {
             Some(Answer::Text { text, .. }) if text.text() == PASSWORD => return true,
             Some(Answer::Text { .. }) => {
                 news.tell(News::Refused(Purpose::Password));
+                why = Some("the server did not take the password".to_owned());
             }
             Some(_) => {
                 news.tell(News::Ended {
@@ -63,7 +65,7 @@ fn sign_in(mut answer: Option<Answer>, user: &str, heard: &Receiver<Order>, news
         news.tell(News::Ask(Question::Text {
             purpose: Purpose::Password,
             user: Some(user.to_owned()),
-            reason: None,
+            reason: why.take(),
         }));
         answer = loop {
             match heard.recv() {

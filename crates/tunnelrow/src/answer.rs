@@ -1,12 +1,13 @@
 //! Asking the user what a VPN wants to know.
 
 use crate::print::ask;
+use std::fmt::Write as _;
 use std::io::{self, BufRead, IsTerminal};
 use tunnelrow_client::service as client;
 use tunnelrow_core::control::{Asked, Request};
 use tunnelrow_core::kind::{Answer, Purpose, Question};
 use tunnelrow_core::profile::SecretText;
-use tunnelrow_core::text::shown;
+use tunnelrow_core::text::{Name, shown};
 use zeroize::Zeroizing;
 
 const LONGEST: u64 = 4096;
@@ -53,6 +54,57 @@ fn text(prompt: &str, shown: bool) -> anyhow::Result<Option<SecretText>> {
     ask(prompt)?;
     let mut text = if shown { line() } else { hidden() }?;
     Ok((!text.is_empty()).then(|| SecretText::new(std::mem::take(&mut *text))))
+}
+
+/// The beginning of a list, and how many there are.
+fn listed(all: &[impl ToString], in_all: usize) -> String {
+    let texts: Vec<String> = all.iter().take(8).map(ToString::to_string).collect();
+    let more = if in_all > texts.len() {
+        format!(" and {} more, {in_all} in all", in_all - texts.len())
+    } else {
+        String::new()
+    };
+    texts.join(", ") + &more
+}
+
+/// What a server wants to change, line by line.
+fn change(name: &Name, question: &Question) -> String {
+    let Question::Change {
+        domains,
+        networks,
+        in_all,
+        gone,
+        names,
+    } = question
+    else {
+        return String::new();
+    };
+    let mut text = format!("{name}: its server wants a change.\n");
+    if !domains.is_empty() {
+        let _ = writeln!(
+            text,
+            "  To look up all names under: {}",
+            listed(domains, domains.len())
+        );
+    }
+    if !networks.is_empty() {
+        let _ = writeln!(
+            text,
+            "  To carry these no longer, so that they go directly: {}",
+            listed(networks, *in_all)
+        );
+    }
+    if !gone.is_empty() {
+        let _ = writeln!(
+            text,
+            "  To look up names under these elsewhere: {}",
+            listed(gone, gone.len())
+        );
+    }
+    if *names {
+        text.push_str("  To look up no names any more, so that everybody on the way sees them.\n");
+    }
+    text
 }
 
 /// Puts a question to the user and gives the answer to the service. An empty line cancels.
@@ -104,6 +156,14 @@ pub(crate) fn answer(asked: Asked, keep: bool) -> anyhow::Result<()> {
             ))?;
             if yes("Is this the right fingerprint?")? {
                 Answer::Trust {}
+            } else {
+                Answer::Cancel {}
+            }
+        }
+        Question::Change { .. } => {
+            ask(&change(name, &asked.question))?;
+            if yes("Is that all right?")? {
+                Answer::Agree {}
             } else {
                 Answer::Cancel {}
             }

@@ -1,0 +1,170 @@
+*,
+::before,
+::after {
+  box-sizing: border-box;
+  margin: 0;
+}
+
+html,
+body {
+  block-size: 100%;
+  overflow: clip;
+}
+
+body {
+  font: var(--weight-body) var(--text-body) / var(--line-body) var(--font-text);
+}
+
+html {
+  background: var(--background);
+  color: var(--text);
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
+}
+
+[hidden][hidden][hidden] {
+  display: none;
+}
+
+h1,
+h2 {
+  font-size: var(--text-body);
+  font-weight: var(--weight-strong);
+  line-height: var(--line-tight);
+  overflow-wrap: anywhere;
+}
+
+code,
+pre,
+textarea {
+  font-family: var(--font-code);
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+p,
+dd {
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+ul,
+ol {
+  padding: 0;
+  list-style: none;
+}
+
+input,
+button,
+select,
+textarea {
+  color: inherit;
+  font: inherit;
+}
+
+:focus-visible {
+  outline: var(--focus-width) solid var(--focus);
+  outline-offset: var(--focus-offset);
+}
+
+.icon {
+  flex: none;
+  inline-size: var(--size-icon);
+  block-size: var(--size-icon);
+  fill: none;
+  stroke: currentcolor;
+  stroke-width: 1.25;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.gap {
+  flex: 1;
+}
+
+.muted {
+  color: var(--text-muted);
+}
+
+.trouble {
+  color: var(--danger);
+}
+
+.button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-1);
+  block-size: var(--size-control);
+  padding-inline: var(--space-3);
+  border: var(--border-thin) solid var(--border-control);
+  border-radius: var(--radius-small);
+  background: var(--surface-raised);
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.button:hover {
+  background: var(--surface);
+}
+
+.button:active {
+  background: var(--selected);
+}
+
+.button.plain {
+  border-color: transparent;
+  background: none;
+}
+
+.button.plain:hover {
+  background: var(--surface);
+}
+
+.button.bare {
+  inline-size: var(--size-control);
+  padding: 0;
+}
+
+.button.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--text-on-accent);
+}
+
+.button.primary:hover {
+  border-color: var(--accent-hover);
+  background: var(--accent-hover);
+}
+
+.button.danger {
+  border-color: var(--danger);
+  background: var(--danger-surface);
+  color: var(--danger);
+}
+
+.button:disabled {
+  opacity: 0.5;
+}
+
+input:not([type="checkbox"], [type="radio"]),
+select,
+textarea {
+  inline-size: 100%;
+  min-inline-size: 0;
+  block-size: var(--size-control);
+  padding-inline: var(--space-2);
+  border: var(--border-thin) solid var(--border-control);
+  border-radius: var(--radius-small);
+  background: var(--background);
+}
+
+input::placeholder {
+  color: var(--text-muted);
+  opacity: 1;
+}

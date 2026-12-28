@@ -6,6 +6,8 @@
 
 use crate::adapter::{Action, Adapter, Health, State};
 use crate::profile::{Offer, Profile, SecretText, Secrets};
+use crate::text::Domain;
+use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr, TcpStream, UdpSocket};
@@ -114,9 +116,29 @@ pub enum Question {
     },
     /// Signing in happens in the browser of the user. Always an address that starts with `https://`.
     Browser { address: String },
+    /// The server wants more than before. Only the service asks this, while the VPN goes on without it: whether names
+    /// under these domains may be looked up at the server, and whether these networks may go directly from now on.
+    Change {
+        domains: Vec<Domain>,
+        /// The first of them. `in_all` says how many there are.
+        networks: Vec<IpNet>,
+        in_all: usize,
+        /// Names under these are not looked up at the server any more.
+        gone: Vec<Domain>,
+        /// Whether names may be looked up in the open, because the server names nobody for that any more.
+        names: bool,
+    },
 }
 
 impl Question {
+    /// What was wrong with the last answer.
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Text { reason, .. } => reason.as_deref(),
+            _ => None,
+        }
+    }
+
     /// Cuts what a server says to a length that can be shown, and refuses an address that is not one of the web.
     pub fn checked(self) -> Result<Self, &'static str> {
         let short = |text: String| -> String { text.chars().take(LONGEST_TEXT).collect() };
@@ -142,6 +164,7 @@ impl Question {
                 issuer: short(issuer),
                 problem: short(problem),
             },
+            Self::Change { .. } => return Err("the server asks what only this machine may ask"),
             Self::Browser { address } => {
                 let plain = address.len() <= LONGEST_TEXT
                     && address.bytes().all(|byte| byte.is_ascii_graphic());
@@ -168,6 +191,8 @@ pub enum Answer {
     Trust {},
     /// The browser was opened.
     Opened {},
+    /// The change is fine.
+    Agree {},
     Cancel {},
 }
 
@@ -236,7 +261,7 @@ pub trait Outside: Send + Sync {
     fn udp(&self, server: SocketAddr) -> std::io::Result<UdpSocket>;
     fn tcp(&self, server: SocketAddr, patience: Duration) -> std::io::Result<TcpStream>;
     /// Looks up a name in the network of this machine. For a server that sends on to another one.
-    fn look_up(&self, name: &crate::text::Domain) -> std::io::Result<Vec<IpAddr>>;
+    fn look_up(&self, name: &Domain) -> std::io::Result<Vec<IpAddr>>;
 }
 
 /// Everything that a VPN starts with.

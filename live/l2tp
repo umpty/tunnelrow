@@ -347,7 +347,7 @@ if [ -n "$program" ]; then
   has "it is back after a crash of the service" yes "$(reach 10.255.255.0)"
   held=$(tr --json status | command tr -d ' \n')
   has "a server that names no DNS server any more changes nothing" '"dns":["10.20.12.53"]' "$held"
-  has "and that is said" "namesnoDNSserveranymore" "$held"
+  has "and the user is asked" '"names":true' "$held"
 
   echo "== the service, and a server that proves nothing any more"
   number=2

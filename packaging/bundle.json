@@ -1,0 +1,23 @@
+{
+  "bundle": {
+    "resources": {
+      "../../LICENSE": "LICENSE",
+      "../../NOTICES": "NOTICES",
+      "../../ui/dist/licenses.md": "licenses.md"
+    },
+    "linux": {
+      "deb": {
+        "depends": ["iproute2", "nftables", "libayatana-appindicator3-1"],
+        "recommends": ["pkexec"],
+        "files": {
+          "/usr/bin/tunnelrow": "../../target/release/tunnelrow"
+        }
+      },
+      "appimage": {
+        "files": {
+          "/usr/bin/tunnelrow": "../../target/release/tunnelrow"
+        }
+      }
+    }
+  }
+}

@@ -16,6 +16,7 @@ base64.workspace = true
 boringtun.workspace = true
 ipnet.workspace = true
 smoltcp.workspace = true
+tunnelrow-openvpn = { workspace = true, features = ["lab"] }
 tunnelrow-core = { workspace = true, features = ["made-up"] }
 tunnelrow-ipsec.workspace = true
 tunnelrow-l2tp.workspace = true

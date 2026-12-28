@@ -655,24 +655,30 @@ mod tests {
 
     #[test]
     fn many_networks_are_no_work() {
-        let networks: Vec<IpNet> = (0..60_000_u32)
-            .map(|at| IpNet::new(Ipv4Addr::from(0x0b00_0000 + at * 512).into(), 24).unwrap())
-            .collect();
-        let offered = Offer {
-            networks,
-            ..Offer::default()
-        };
         let many = name("many");
-        let on = Active {
-            name: &many,
-            offer: &offered,
-            lost: false,
-            on: true,
+        let time = |count: u32| {
+            let networks = (0..count)
+                .map(|at| IpNet::new(Ipv4Addr::from(0x0b00_0000 + at * 512).into(), 24).unwrap())
+                .collect();
+            let offered = Offer {
+                networks,
+                ..Offer::default()
+            };
+            let on = Active {
+                name: &many,
+                offer: &offered,
+                lost: false,
+                on: true,
+            };
+            let began = std::time::Instant::now();
+            let table = plan(&Settings::default(), &[on], &[]);
+            assert!(table.entries().len() > count as usize && table.most() == Some(&Way::Direct));
+            began.elapsed()
         };
-        let began = std::time::Instant::now();
-        let table = plan(&Settings::default(), &[on], &[]);
-        assert!(table.entries().len() > 60_000 && table.most() == Some(&Way::Direct));
-        assert!(began.elapsed().as_secs() < 5, "{:?}", began.elapsed());
+        // Ten times as many may take ten times as long, and not a hundred times. A busy machine is no reason to fail.
+        let best = |count| (0..3).map(|_| time(count)).min().unwrap();
+        let (few, many) = (best(4000), best(40_000));
+        assert!(many < few * 40, "{few:?} {many:?}");
     }
 
     #[test]

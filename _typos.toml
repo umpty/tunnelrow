@@ -1,2 +1,5 @@
+# DES-EDE3 is the name of a cipher.
 [default.extend-words]
+EDE = "EDE"
+Ede = "Ede"
 ede = "ede"

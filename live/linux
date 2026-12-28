@@ -90,7 +90,8 @@ leaked() {
   kill "$watcher"
   wait "$watcher" 2> /dev/null || true
   local except=${1:-nothing}
-  { grep -Ev "^\$|$except" "$work/wire" || true; } | tee /dev/stderr | wc -l
+  # Without the end of a line that was being written when the file was emptied.
+  { grep -E '^[0-9:.]+ IP6? ' "$work/wire" | grep -Ev "$except" || true; } | tee /dev/stderr | wc -l
 }
 
 wire() { ip -n tr-net link add "$1" type veth peer name eth0 netns "tr-$1"; }

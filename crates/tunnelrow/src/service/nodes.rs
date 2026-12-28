@@ -7,6 +7,7 @@ use super::{
     Service, SocketAddr, Store, dns, socket, threads,
 };
 use tunnelrow_core::adapter::Adapter;
+use tunnelrow_core::kind::Protocol;
 
 impl Service {
     /// The VPNs that have to run, each with the one before it.
@@ -122,11 +123,18 @@ impl Service {
             }
         }
         let via = node.via.clone();
-        if node.servers.iter().any(Option::is_none) {
+        let alternatives = profile.kind.has_alternatives();
+        let missing = node
+            .servers
+            .iter()
+            .filter(|server| server.is_none())
+            .count();
+        if missing > 0 && !(alternatives && missing < node.servers.len()) {
             self.look_up(name);
             return false;
         }
-        let servers: Vec<SocketAddr> = node.servers.iter().flatten().copied().collect();
+        let node_servers = node.servers.clone();
+        let servers: Vec<SocketAddr> = node_servers.iter().flatten().copied().collect();
         let outer = match &via {
             Some(via) => match self.nodes.get(via).and_then(|node| node.id) {
                 Some(id) => Some(id),
@@ -135,26 +143,31 @@ impl Service {
             None => None,
         };
         let started = match self.speaker(name, &profile.kind, &servers) {
-            Ok(Speaker::Adapter(adapter)) => self.connect(name, &servers, outer, adapter, false),
+            Ok(Speaker::Adapter(adapter)) => self.connect(name, &servers, outer, adapter),
             Ok(Speaker::Driver(driver)) => self.launch(name, driver.as_ref(), profile, servers),
-            Ok(Speaker::Apart { secrets, over_tcp }) => {
+            Ok(Speaker::Apart { secrets }) => {
                 let beside =
                     matches!(profile.kind, super::Kind::L2tp(_)) && socket::is_ipsec_taken();
                 if let Some(node) = self.nodes.get_mut(name) {
                     node.beside = beside;
                 }
+                let protocols = endpoints.iter().map(|(_, protocol)| *protocol);
+                let servers = node_servers.into_iter().zip(protocols);
+                let servers: Vec<(SocketAddr, Protocol)> = servers
+                    .filter_map(|(server, protocol)| Some((server?, protocol)))
+                    .collect();
                 let beginning = Beginning {
                     alone: !beside,
                     known: self.store.known(name),
                     outer: self.engine.outer(outer, self.link.mtu),
                     local: servers
                         .first()
-                        .and_then(|server| self.local(*server, via.as_ref())),
+                        .and_then(|(server, _)| self.local(*server, via.as_ref())),
                     profile,
                     secrets,
                     servers,
                 };
-                self.part(name, beginning, over_tcp, outer)
+                self.part(name, beginning, outer)
             }
             Err(problem) => Err(problem),
         };
@@ -180,7 +193,6 @@ impl Service {
         servers: &[SocketAddr],
         via: Option<Id>,
         adapter: Box<dyn Adapter>,
-        over_tcp: bool,
     ) -> Result<(), String> {
         let interface = match (&via, &self.link.interface) {
             (None, None) => return Err("this machine has no network".to_owned()),
@@ -199,7 +211,7 @@ impl Service {
         node.problem = None;
         node.alive = Arc::new(AtomicBool::new(true));
         node.sockets.clear();
-        if via.is_none() && !over_tcp {
+        if via.is_none() {
             for six in [false, true] {
                 let Some(server) = servers.iter().find(|server| server.is_ipv6() == six) else {
                     continue;
@@ -368,7 +380,7 @@ impl Service {
             return;
         };
         // Every port of one name is on one address, also when the name has several.
-        let mut changed = false;
+        let (mut changed, mut is_first) = (false, true);
         for (place, (endpoint, _)) in node.servers.iter_mut().zip(&endpoints) {
             if let Endpoint::Name(other, port) = endpoint
                 && other == domain
@@ -376,12 +388,16 @@ impl Service {
                 let server = Some(SocketAddr::new(address, *port));
                 if *place != server {
                     changed = true;
-                    *place = server;
+                    is_first &= place.replace(SocketAddr::new(address, *port)).is_none();
                 }
             }
         }
         if changed {
             node.problem = None;
+            if is_first && node.id.is_some() {
+                // It runs with another one of its servers already.
+                return;
+            }
             if let Some(id) = node.id.take() {
                 self.engine.remove(id);
             }

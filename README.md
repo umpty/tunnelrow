@@ -4,7 +4,7 @@
 
 Runs several VPNs at the same time, each for its own part of the traffic, also one through another.
 
-**Not ready for use.** It is not released, and the protection against leaks still has [known gaps](https://github.com/umpty/tunnelrow/issues). See the [roadmap](docs/roadmap.md). Today it runs WireGuard files and L2TP over IPsec from the command line, on Linux and macOS. A window comes next.
+**Not ready for use.** It is not released, and the protection against leaks still has [known gaps](https://github.com/umpty/tunnelrow/issues). See the [roadmap](docs/roadmap.md). Today it runs WireGuard and OpenVPN files and L2TP over IPsec on Linux and macOS, from a window, a menu in the bar and the command line.
 
 ## Install and update
 
@@ -19,7 +19,13 @@ The second line copies the program to a place that only root can write, and lets
 
 `sudo tunnelrow service uninstall` stops it, puts the network back and removes it. Your VPNs stay, unless you add `--forget`.
 
+With a window: take the `.dmg`, `.deb` or `.AppImage` of the [last release](https://github.com/umpty/tunnelrow/releases). The window installs the service when you ask for it. The package for macOS is not signed with a certificate of Apple, so macOS asks once in System Settings, Privacy & Security.
+
 ## Usage
+
+Drop or paste a file in the window. On the left are your chains, your VPNs by service, and the rules. Each VPN shows the path from this computer to the internet, what it carries, and what happens when it drops. Adding a VPN to the path makes a chain.
+
+On the command line:
 
 ```sh
 tunnelrow import ~/Downloads/nl-1.conf
@@ -28,7 +34,7 @@ tunnelrow status
 tunnelrow off nl-1
 ```
 
-`import` also takes a folder or a zip with files, and `-` for standard input. Nothing in a file is ever run: scripts such as `PostUp` are shown and left out.
+`import` takes `.conf` and `.ovpn` files, a folder or a zip with them, and `-` for standard input. Nothing in a file is ever run: scripts such as `PostUp` are shown and left out.
 
 | Command | |
 |---|---|
@@ -39,6 +45,20 @@ tunnelrow off nl-1
 | `remove <name>` | Removes a VPN and its keys |
 
 `--json` writes one document. Exit codes: 0 done, 1 not done, 2 wrong usage, 3 switched on and not connected yet.
+
+### OpenVPN
+
+A file for OpenVPN works with servers of 2.4 and newer, over UDP and TCP. Keys and certificates can be in the file, or next to it in files with an ending such as `.crt`, `.key` or `.pem`. Name, password, a code and the passphrase of a key are asked when they are needed, and kept only when you say so.
+
+What the file itself puts in the VPN, such as `redirect-gateway`, is held from the first moment. Often only the server says it. Then nothing can be held back before the very first connection, and `status` says so.
+
+What was held stays held. When a server comes back and carries less, or no longer names a DNS server or a domain, tunnelrow goes on as before and asks you first. It also asks before a server may look up names of its own next to another VPN that carries everything. All names under an ending that belongs to everybody, such as `com` or `co.uk`, are never given to it.
+
+A file can name several servers, also in `<connection>` blocks and with UDP and TCP mixed. When one of them cannot be trusted or does not answer, the next one gets its turn.
+
+A setting that this program does not know is named and left out. When it matters for safety, the file is refused: `tap`, a static key, compression that is not known, or a check of the server that cannot be done. Ciphers are AES in GCM or CBC and ChaCha20. TLS is 1.2 or newer, and certificates need RSA with 2048 bits or a curve, and SHA-256. [What is checked, and by which test](docs/openvpn-conformance.md) is in a table.
+
+What an OpenVPN server says is read by a process of its own for each VPN. It runs as a user that owns nothing, without a network, files or the right to start anything, so a mistake in it does not reach your other VPNs or your machine.
 
 ### L2TP over IPsec
 
@@ -115,13 +135,13 @@ On macOS the protection is part of the packet filter that is built in. If you ha
 | `always` | Stopped | Stopped |
 | `never` | Directly | As if it were not there |
 
-If the service does not come back, what belongs in a VPN stays stopped. This puts the network as it was:
+If the service does not come back, what belongs in a VPN stays stopped. The window and the menu say so and have a button that opens the internet again. On the command line:
 
 ```sh
-sudo tunnelrow service repair
+sudo tunnelrow service open
 ```
 
-It looks at the system itself, so it also works when files of tunnelrow are lost, and it fails and names what is left if anything is. The service stays stopped until the machine starts again or you run `service install`. `service open` does the same and also switches every VPN off.
+That stops the service and switches every VPN off. `service repair` only puts the network as it was and leaves the VPNs on for later: the service stays stopped until the machine starts again or you run `service install`. Both look at the system itself, so they also work when files of tunnelrow are lost, and fail and name what is left if anything is.
 
 **The name of a VPN server can be seen** by the network that you are on. When a file names its server by a name and not by an address, somebody has to say what the address is before there is a VPN. The service asks the DNS server of your network for that one name, only while that VPN connects. No other program can use that way out.
 
