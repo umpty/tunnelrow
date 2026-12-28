@@ -70,7 +70,7 @@ network > "$work/before"
 # Room for one program and a half, so that an update finds the disk full.
 mkdir -p /usr/local/libexec
 size=$(stat -c %s "$program")
-mount -t tmpfs -o "size=$((size * 3 / 2))" none /usr/local/libexec
+mount -t tmpfs -o "mode=755,size=$((size * 3 / 2))" none /usr/local/libexec
 "$program" service install --owner 0
 is "systemd runs it" active "$(systemctl is-active tunnelrow)"
 is "the copy belongs to root" "root root 755" "$(stat -c '%U %G %a' /usr/local/libexec/tunnelrow)"

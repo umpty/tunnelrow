@@ -15,6 +15,7 @@ use zeroize::Zeroizing;
 )]
 struct NotThere;
 
+#[cfg(unix)]
 #[derive(Debug, thiserror::Error)]
 #[error(
     "the service of tunnelrow does not run and holds the internet closed. Start it with: sudo tunnelrow service install, or give the network back with: sudo tunnelrow service repair"
