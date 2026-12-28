@@ -375,6 +375,19 @@ mod tests {
                 assert_eq!(unframe(framing, frame(framing, packet)).unwrap(), packet);
             }
         }
+        // "hello" five times, as LZ4 writes it.
+        let small = [
+            &[0x5c, b'h', b'e', b'l', b'l', b'o', 5, 0][..],
+            b"\x50hello",
+        ]
+        .concat();
+        let large = b"hellohellohellohellohhello";
+        assert_eq!(
+            unframe(Some(Framing::Stub2), [&[0x50, 1], &small[..]].concat()).unwrap(),
+            large
+        );
+        let swapped = [&[0x69][..], &small[1..], &small[..1]].concat();
+        assert_eq!(unframe(Some(Framing::Stub), swapped).unwrap(), large);
         for bad in [&[0x66, 1, 2][..], &[0x69, 1], &[0x70, 1], &[0xfb], &[]] {
             assert!(unframe(Some(Framing::Stub), bad.to_vec()).is_none());
         }

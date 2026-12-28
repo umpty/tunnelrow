@@ -35,7 +35,9 @@ impl Pushed {
         let words: Vec<&str> = option.split_whitespace().collect();
         let word = |at: usize| words.get(at).copied().unwrap_or_default();
         let offer = &mut self.offer;
-        if offer.networks.len() + offer.excluded.len() > MOST {
+        if offer.networks.len() + offer.excluded.len() + offer.domains.len() + offer.dns.len()
+            > MOST
+        {
             return;
         }
         // More than a day is as good as never, and larger numbers cannot be reckoned with.

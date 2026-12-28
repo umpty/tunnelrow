@@ -388,7 +388,9 @@ impl Read {
             }
             // Read as the option itself. Only that nobody knows it is no mistake then.
             "setenv" if value(0) == "opt" => {
-                if let Some((key, values)) = values.get(1..).and_then(<[String]>::split_first) {
+                let inside = values.get(1..).and_then(<[String]>::split_first);
+                // Not one inside another without an end.
+                if let Some((key, values)) = inside.filter(|(key, _)| !key.ends_with("setenv")) {
                     return self.take(key.trim_start_matches("--"), values, line, beside);
                 }
             }

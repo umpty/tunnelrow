@@ -50,9 +50,13 @@ tunnelrow off nl-1
 
 A file for OpenVPN works with servers of 2.4 and newer, over UDP and TCP. Keys and certificates can be in the file, or next to it in files with an ending such as `.crt`, `.key` or `.pem`. Name, password, a code and the passphrase of a key are asked when they are needed, and kept only when you say so.
 
-What belongs in the VPN is often only known once it is connected. Before the very first connection nothing can be held back for it, and `status` says so.
+What the file itself puts in the VPN, such as `redirect-gateway`, is held from the first moment. Often only the server says it. Then nothing can be held back before the very first connection, and `status` says so.
 
-A setting that this program does not know is named and left out. When it matters for safety, the file is refused: `tap`, a static key, compression that is not known, or a check of the server that cannot be done. Ciphers are AES in GCM or CBC and ChaCha20. TLS is 1.2 or newer, and certificates need RSA with 2048 bits or a curve, and SHA-256.
+What was held stays held. When a server comes back and carries less, or names no DNS server any more, tunnelrow goes on as before and asks you first. It also asks before a server may look up names of its own next to another VPN that carries everything. All names under an ending that belongs to everybody, such as `com` or `co.uk`, are never given to it.
+
+A file can name several servers, also in `<connection>` blocks and with UDP and TCP mixed. When one of them cannot be trusted or does not answer, the next one gets its turn.
+
+A setting that this program does not know is named and left out. When it matters for safety, the file is refused: `tap`, a static key, compression that is not known, or a check of the server that cannot be done. Ciphers are AES in GCM or CBC and ChaCha20. TLS is 1.2 or newer, and certificates need RSA with 2048 bits or a curve, and SHA-256. [What is checked, and by which test](docs/openvpn-conformance.md) is in a table.
 
 What an OpenVPN server says is read by a process of its own for each VPN. It runs as a user that owns nothing, without a network, files or the right to start anything, so a mistake in it does not reach your other VPNs or your machine.
 

@@ -65,6 +65,7 @@ for _ in {1..50}; do ! tr status > /dev/null 2>&1 || break; sleep 0.1; done
 
 exec 3>&1 > made.log 2>&1
 now=(-days 30)
+past=(20200101000000Z 20210101000000Z)
 # name, issuer or - for itself, extensions, then options
 sign() {
   local name=$1 issuer=$2 more=$3 bits=${BITS:-2048}
@@ -75,8 +76,8 @@ sign() {
   [ "$issuer" != - ] || by=(-signkey "$name.key")
   openssl x509 -req -in "$name.csr" "${by[@]}" -out "$name.crt" "$@" -extfile <(printf '%b' "$more")
 }
-# name, authority, extensions: one that counted for a year and does not any more
-past() {
+# name, authority, extensions, two dates: one that does not count today
+dated() {
   [ -e "$1.key" ] || openssl genrsa -out "$1.key" 2048
   openssl req -new -key "$1.key" -subj "${SUBJECT:-/O=Test/CN=$1}" -out "$1.csr"
   rm -rf ca
@@ -85,19 +86,20 @@ past() {
   printf '[ca]\ndefault_ca=d\n[d]\ndatabase=ca/index.txt\nnew_certs_dir=ca\nrand_serial=yes\ndefault_md=sha256\npolicy=p\n[p]\norganizationName=optional\ncommonName=optional\n' > ca/config
   local by=(-cert "$2.crt" -keyfile "$2.key")
   [ "$2" != - ] || by=(-selfsign -keyfile "$1.key")
-  openssl ca -batch -notext -config ca/config "${by[@]}" -in "$1.csr" -out "$1.crt" -startdate 20200101000000Z \
-    -enddate 20210101000000Z -extfile <(printf '%b' "$3")
+  openssl ca -batch -notext -config ca/config "${by[@]}" -in "$1.csr" -out "$1.crt" -startdate "$4" \
+    -enddate "$5" -extfile <(printf '%b' "$3")
 }
 top='basicConstraints=critical,CA:TRUE\nkeyUsage=keyCertSign,cRLSign\n'
 serves='basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n'
 sign top - "$top" "${now[@]}"
 sign other - "$top" "${now[@]}"
 cp top.key topold.key
-SUBJECT=/O=Test/CN=top past topold - "$top"
+SUBJECT=/O=Test/CN=top dated topold - "$top" "${past[@]}"
 sign between top "$top" "${now[@]}"
 sign client top 'basicConstraints=CA:FALSE\nextendedKeyUsage=clientAuth\n' "${now[@]}"
 sign good top "$serves" "${now[@]}"
-past expired top "$serves"
+dated expired top "$serves" "${past[@]}"
+dated early top "$serves" 20480101000000Z 20490101000000Z
 sign below between "$serves" "${now[@]}"
 sign usage top 'basicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n' "${now[@]}"
 sign purpose top 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\n' "${now[@]}"
@@ -106,7 +108,7 @@ SUBJECT=/O=Test/CN=good/CN=last sign names top "$serves" "${now[@]}"
 SUBJECT=/O=Test/CN=mail/emailAddress=a@example.org sign mail top "$serves" "${now[@]}"
 BITS=1024 sign short top "$serves" "${now[@]}"
 sign sha1 top "$serves" "${now[@]}" -sha1
-sign elsewhere other "$serves" "${now[@]}"
+sign md5 top "$serves" "${now[@]}" -md5
 cat below.crt between.crt > chain.crt
 cp below.key chain.key
 # authority, certificate to revoke or -, days that it counts
@@ -186,6 +188,7 @@ crl() { block crl-verify "$@"; }
 echo "== who the server is"
 both "a certificate that is right" good "$tls" on on
 both "one that has expired" expired "$tls" no no "the certificate of the server has expired"
+both "one that does not count yet" early "$tls" no no "the certificate of the server is not valid yet. Is the clock of this machine right?"
 AUTHORITY=topold both "an authority that has expired" good "$tls" no no "the certificate of who vouches for the server has expired, or does not count yet"
 AUTHORITY=other both "another authority" good "$tls" no no "the certificate of the server is not from who should vouch for it"
 both "one through an authority in between" chain "$tls" on on
@@ -197,7 +200,12 @@ both "the last of two names" names "verify-x509-name last name" on on
 both "the first of two names" names "verify-x509-name good name" no no 'the server is "last" and not "good"'
 both "the whole name with an address of mail" mail 'verify-x509-name "O=Test, CN=mail, emailAddress=a@example.org"' on on
 both "a signature with SHA-1" sha1 "$tls" no no "the certificate of the server is signed with SHA-1 or MD5, which is not safe any more"
+both "a signature with MD5" md5 "$tls" no no "the certificate of the server is signed with SHA-1 or MD5, which is not safe any more"
 both "a key of 1024 bits" short "$tls" on no "the key of the server has 1024 bits, and less than 2048 is not safe"
+
+print=$(openssl x509 -in good.crt -noout -fingerprint -sha256 | cut -d= -f2)
+both "the fingerprint of the file" good "peer-fingerprint $print" on on
+both "another fingerprint" good "peer-fingerprint ${print//[1-9]/0}" no no "the certificate of the server is not the one that the file names"
 
 echo "== lists of what was revoked"
 both "nothing revoked" good "$(crl top.none)" on on

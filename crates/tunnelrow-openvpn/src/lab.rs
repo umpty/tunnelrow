@@ -284,13 +284,15 @@ impl Server {
 
     /// Says a text to the client, such as that it has to leave.
     pub fn say(&mut self, text: &str) -> Vec<Vec<u8>> {
+        self.mumble(&format!("{text}\0"))
+    }
+
+    /// Says a text that has no end.
+    pub fn mumble(&mut self, text: &str) -> Vec<Vec<u8>> {
         let Some(client) = self.client.as_mut() else {
             return Vec::new();
         };
-        let _ = client
-            .tls
-            .writer()
-            .write_all(&[text.as_bytes(), &[0]].concat());
+        let _ = client.tls.writer().write_all(text.as_bytes());
         client.flush()
     }
 

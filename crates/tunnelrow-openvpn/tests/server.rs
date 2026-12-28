@@ -463,6 +463,27 @@ mod server {
     }
 
     #[test]
+    fn one_that_others_vouch_for_is_no_top() {
+        let papers = Papers::odd(
+            "server",
+            &Odd {
+                between: true,
+                ..Odd::default()
+            },
+        );
+        let mark = "-----BEGIN CERTIFICATE-----";
+        let (_, between) = papers.certificate.rsplit_once(mark).unwrap();
+        let import = |authorities: &str| {
+            let text = format!("client\nremote a.example\n<ca>\n{authorities}\n</ca>");
+            read("a".parse().unwrap(), None, text.as_bytes(), &|_| None)
+        };
+        let between = format!("{mark}{between}");
+        assert!(import(&format!("{between}\n{}", papers.authority)).is_ok());
+        let refused = import(&between).unwrap_err().to_string();
+        assert!(refused.contains("stands by itself"), "{refused}");
+    }
+
+    #[test]
     fn a_server_that_cannot_be_taken_makes_room_for_the_next() {
         let odd = Odd {
             no_purpose: true,
@@ -626,6 +647,37 @@ mod server {
         let (state, offer, reason) = dns("pull-filter reject \"dhcp-option DNS\"");
         assert_eq!((state, offer), (State::Connecting, None));
         assert!(reason.contains("which the file refuses"), "{reason}");
+    }
+
+    #[test]
+    fn routes_of_the_server_are_left_when_the_file_has_its_own() {
+        let push = PUSH.replace(
+            ",ifconfig",
+            ",redirect-gateway def1,dhcp-option DNS 10.8.0.1,ifconfig",
+        );
+        let mut lab = Lab::new(&push, "route-nopull\nroute 10.30.0.0 255.255.0.0");
+        lab.settle();
+        let offer = offer(&lab.told).unwrap();
+        let networks: Vec<String> = offer.networks.iter().map(ToString::to_string).collect();
+        assert_eq!(networks, ["10.8.0.0/24", "10.30.0.0/16"]);
+        assert!(offer.dns.is_empty());
+    }
+
+    #[test]
+    fn a_text_without_an_end_is_not_kept() {
+        let mut lab = Lab::new(PUSH, "");
+        lab.settle();
+        assert_eq!(lab.state(), State::Up);
+        for _ in 0..30 {
+            let datagrams = lab.server.say(&"x".repeat(5000));
+            lab.hear(datagrams);
+        }
+        assert_eq!(lab.state(), State::Up);
+        for _ in 0..30 {
+            let datagrams = lab.server.mumble(&"x".repeat(5000));
+            lab.hear(datagrams);
+        }
+        assert_ne!(lab.state(), State::Up);
     }
 
     #[test]

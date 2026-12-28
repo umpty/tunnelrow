@@ -79,6 +79,11 @@ mod hostile {
             "x509-username-field ext:subjectAltName",
             "tls-remote server",
             "ns-cert-type client",
+            "tls-cert-profile suiteb",
+            "x509-track +CN",
+            "socks-proxy h 1",
+            "pkcs11-id x",
+            "cryptoapicert THUMB:00",
             "setenv opt tls-verify x",
             "setenv opt remote-cert-tls client",
             // Keys that would be shown line by line.
@@ -98,12 +103,20 @@ mod hostile {
             "<connection>\n</connection>",
             "</connection>",
             "crl-verify /etc/list dir",
+            "<crl-verify>\n</crl-verify>",
             "pull-filter drop x",
             "verify-x509-name x other",
             "tls-version-min 1.4",
         ] {
             problem(bad);
         }
+    }
+
+    #[test]
+    fn an_option_inside_itself_has_an_end() {
+        let deep = "setenv opt ".repeat(90_000) + "tls-verify x";
+        let (_, _, left) = openvpn(&file(&deep));
+        assert_eq!(left.len(), 1);
     }
 
     #[test]

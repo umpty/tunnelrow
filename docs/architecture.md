@@ -45,6 +45,7 @@ What that process says is as hostile as the server that it listens to:
 - What waits has a limit in bytes in every direction: 1 MB from the process, 4 MB to it, 4 MB to a server over TCP. Above it packets are dropped, or the process waits.
 - What makes the service look at the whole, such as an offer, may come 32 times at once and then twice a second. Taking offers gets a tenth of the time.
 - An error of ours in what one VPN said ends that VPN, and not the service.
+- A later offer cannot take away what an earlier one held. `agree.rs` keeps it and asks the user, and it decides which names a VPN may answer next to one that carries everything.
 
 The process is in a cage from `cage.rs` before it gets a secret or a byte of the server. It says `Ready`, and then the service sends the rest.
 
