@@ -54,7 +54,7 @@ The process is in a cage from `cage.rs` before it gets a secret or a byte of the
 
 | | Linux | macOS |
 |---|---|---|
-| User | One of 64 numbers from 1952000000, for one process at a time | The same |
+| User | One of 64 numbers from 1952000000 on, for one process at a time. In each container it is another 64 | The same |
 | Network | No call that opens a socket | Sandbox |
 | Files, other programs | No call that opens or starts one | Sandbox: only libraries of the system, and only itself |
 | Memory | 256 MB by the system, and no memory that can be shared | 512 MB, looked at twenty times a second |

@@ -25,6 +25,8 @@ Everything is in `crates/tunnelrow-ipsec/src/ikev1.rs`.
 | An agreement ends when its time is over: nothing new is made or answered under it \* | `tick` | `an_agreement_ends_when_its_time_is_over` | the same |
 | Anybody can ask us to start again, so that counts once in 20 seconds \* | `invited` | `an_invitation_to_start_again_counts_once_in_a_while` | the same |
 | Every later message is encrypted | `receive` | the same | the same (Open). Without this line the check above still refuses it |
+| Nothing is said about old connections (INITIAL-CONTACT). RFC 2407, 4.6.3.3, has it for the first agreement of a machine with a server, and another program here can have one | `First::take` | `nothing_that_belongs_to_another_program_is_touched` | the same. Real servers: "it goes on while we are connected" |
+| Only our own keys and our own agreement are taken back | `Session::close` | the same | the same |
 | A message counts once, also one of ours that comes back \* | `Agreement::takes`, `number` | the same | `a_message_counts_once_and_only_from_the_server`, `a_dead_server_does_not_look_alive` |
 | The numbers that are remembered have a limit, and are never forgotten under one agreement \* | `MOST_NUMBERS`, `worn` | `numbers_of_messages_run_out_and_start_with_a_new_agreement` | the same |
 | Only an answer to an open question says that the server lives \* | `informed` | `a_server_may_ask_for_new_keys_and_whether_we_are_there` | `a_dead_server_does_not_look_alive` |
@@ -58,7 +60,7 @@ The bytes of the padding are not looked at. The check covers them.
 |---|---|---|---|
 | The server has to know IPsec in UDP \* | `First::choice` | `it_connects_and_says_what_it_was_given`, `a_server_from_before_the_rfc_works_too` | `a_server_with_one_thing_wrong_is_not_connected_to` (NoUdp) |
 | After the first messages everything goes to port 4500 | `First::take`, `shared` | the same. Every test looks at the ports | Real servers: "only IPsec was on the wire" |
-| Two clients behind one address do not meet | Depends on the server: we always say that there is a NAT | | No test |
+| Two clients behind one address do not meet: each needs a port of its own inside, because the server sends answers by address and port. We take any, and the usual one only for a server that takes no other, when no other program here speaks IPsec | `Attempt::shift`, `not_ours` | `a_server_that_takes_only_the_usual_port_gets_it_when_that_is_free` | `nothing_that_belongs_to_another_program_is_touched`. Real servers: "another program with a connection to the same server" |
 
 What the server says about NAT in its own messages is not read, because UDP is used in every case. Checksums inside are not looked at, as RFC 3948 allows, because ESP covers every byte.
 
@@ -71,6 +73,8 @@ What the server says about NAT in its own messages is not read, because UDP is u
 | Only our tunnel and our call \* | `Tunnel::read` | `tunnel`: `data_comes_in_every_shape` | the same, and `tunnel`: `a_control_message_counts_once_and_in_its_turn` |
 | Control messages count once and in their turn \* | `Tunnel::control` | `tunnel`: `a_control_message_counts_once_and_in_its_turn` | the same |
 | A tunnel that wants a password of its own is refused | `Tunnel::obey` | | `tunnel`: `a_server_may_refuse_the_tunnel_or_the_call` |
+| A goodbye goes through every layer in its order, and is said again when it got lost: PPP, the call, the tunnel, the keys | `Client::leave` | `a_goodbye_goes_through_every_layer_in_its_order` | Real servers: "the server let go of the keys at once", "and of the place within 5 seconds". pppd waits 3 seconds after its yes, as RFC 1661 says, and 6 when it gets no end of PPP |
+| A text of the server is short and gives no orders to a terminal | `clean` in `lib.rs` | `a_server_that_ends_it_is_quoted` | `a_reason_names_the_layer_and_obeys_nobody` |
 | Floods cost a fixed amount | `client.rs`, `ppp.rs` | `a_server_that_talks_without_end_gets_one_answer_each_time` | `a_server_that_starts_over_without_end_is_left_alone`, `nothing_that_the_server_says_breaks_it` |
 
 ## PPP: RFC 1332, 1334, 1661, 1877 and 1994
@@ -113,7 +117,7 @@ Everything is in `state.json`, for root only, and none of it is a secret.
 
 ## What is not tested
 
-- Two clients behind one address. Whether that works is up to the server.
+- Two clients behind one address when one is the VPN of macOS. It is tested with strongSwan and xl2tpd as the other one. A server that allows one connection for each user still ends or refuses one of the two.
 - Whether comparing takes the same time. `same` uses `subtle`.
 - A connection that lives until the numbers of ESP run out.
 - Whether the number in a question of the server only goes up. RFC 3706 advises to look at it, and here each message counts once instead.

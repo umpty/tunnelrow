@@ -48,6 +48,8 @@ pub(super) struct Beginning {
     /// The largest packet of the network that it runs over.
     pub(super) outer: u16,
     pub(super) known: Known,
+    /// No other program on this machine speaks `IPsec`.
+    pub(super) alone: bool,
 }
 
 /// How often a goodbye goes on.
@@ -439,7 +441,7 @@ fn make(beginning: &Beginning) -> Result<Box<dyn Adapter>, String> {
             let (Some((server, _)), Some(local)) = (servers.first(), beginning.local) else {
                 return Err("no way to the server".to_owned());
             };
-            Ok(Box::new(L2tp::new(
+            let device = L2tp::new(
                 l2tp.clone(),
                 profile.offer.clone(),
                 texts.clone(),
@@ -447,7 +449,12 @@ fn make(beginning: &Beginning) -> Result<Box<dyn Adapter>, String> {
                 local,
                 beginning.outer,
                 beginning.known.clone(),
-            )))
+            );
+            Ok(Box::new(if beginning.alone {
+                device
+            } else {
+                device.beside()
+            }))
         }
         _ => Err("this version cannot connect to this kind of VPN".to_owned()),
     }
@@ -641,6 +648,7 @@ mod tests {
             local: None,
             outer: 1500,
             known: Known::default(),
+            alone: true,
         };
         let (events, asked) = sync_channel(1000);
         let (ours, theirs) = UnixStream::pair().unwrap();

@@ -47,7 +47,9 @@ END
 }
 # Kilobytes.
 memory() { ps -o rss= -p "$1" | awk '{ print $1 }'; }
-readers() { ps -axo pid=,uid= | awk '$2 >= 1952000000 && $2 < 1952000064 { print $1 }'; }
+# The first of our users, which is another one in each container.
+first=$((1952000000 + $(stat -L -c %i /proc/self/ns/pid 2> /dev/null || echo 0) % 1024 * 64))
+readers() { ps -axo pid=,uid= | awk -v first="$first" '$2 >= first && $2 < first + 64 { print $1 }'; }
 quick() { python3 -c 'import subprocess, sys, time
 began = time.monotonic()
 subprocess.run(sys.argv[1:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -137,15 +139,15 @@ echo "== one process and another"
 tr on h-deaf h-news office --no-wait > /dev/null 2>&1
 sleep 1
 pids=$(readers | xargs)
-users=$(ps -axo uid= | awk '$1 >= 1952000000 && $1 < 1952000064' | sort -u | wc -l | awk '{ print $1 }')
+users=$(ps -axo uid= | awk -v first="$first" '$1 >= first && $1 < first + 64' | sort -u | wc -l | awk '{ print $1 }')
 is "each has a user of its own, L2TP too" 3 "$users"
 cat > "$work/other.py" << 'END'
 import ctypes, os, sys
-os.setgid(1952000060)
-os.setuid(1952000060)
+os.setgid(int(sys.argv[1]))
+os.setuid(int(sys.argv[1]))
 libc = ctypes.CDLL(None, use_errno=True)
 could = []
-for pid in map(int, sys.argv[1:]):
+for pid in map(int, sys.argv[2:]):
     for signal in (0, 9):
         try:
             os.kill(pid, signal)
@@ -174,7 +176,7 @@ END
 chmod 755 "$work"
 chmod 644 "$work/other.py"
 # shellcheck disable=SC2086
-is "one cannot read or stop another" "it could: " "$(python3 "$work/other.py" $pids)"
+is "one cannot read or stop another" "it could: " "$(python3 "$work/other.py" $((first + 60)) $pids)"
 # shellcheck disable=SC2086
 is "they are still there" "$pids" "$(readers | xargs)"
 if [ "$(uname)" = Linux ]; then
@@ -188,19 +190,23 @@ sleep 1
 # On macOS one that does not listen stays until the next service comes.
 [ "$(uname)" != Linux ] || is "they end with the service" "" "$(readers)"
 # One that stayed, as after a crash of the service.
-leave_one() { python3 -c 'import os, time
+leave_one() { python3 -c 'import os, sys, time
 if os.fork() == 0:
-    os.setsid(); os.setgid(1952000003); os.setuid(1952000003); time.sleep(600)'; }
-leave_one
+    os.setsid(); os.setgid(int(sys.argv[1])); os.setuid(int(sys.argv[1])); time.sleep(600)' "$1"; }
+leave_one $((first + 3))
 is "one is left behind" yes "$([ -n "$(readers)" ] && echo yes)"
+# And one of a container on this machine, which has nothing to do with this service.
+leave_one $((first + 67))
 start
 sleep 1
 tr off --all
 sleep 1
 is "the next service ends it" "" "$(readers)"
+is "but not one of a container" 1 "$(ps -axo uid= | grep -c "$((first + 67))")"
+ps -axo pid=,uid= | awk -v user="$((first + 67))" '$2 == user { print $1 }' | xargs kill -9
 kill -9 "$service"
 wait "$service" 2> /dev/null
-leave_one
+leave_one $((first + 3))
 is "one is left behind" yes "$([ -n "$(readers)" ] && echo yes)"
 "$program" service uninstall
 is "uninstall ends it" "" "$(readers)"

@@ -194,10 +194,16 @@ impl Service {
 
     /// What is weak about these VPNs.
     fn warnings<'a>(&self, hops: impl Iterator<Item = &'a Name>) -> Vec<Warning> {
-        let ids: Vec<_> = hops.filter_map(|hop| self.nodes.get(hop)?.id).collect();
-        let weak = ids.iter().any(|id| self.engine.weak(*id));
-        let unproven = ids.iter().any(|id| self.engine.unproven(*id));
-        let all = [(weak, Warning::Weak), (unproven, Warning::Unproven)];
+        let nodes: Vec<_> = hops.filter_map(|hop| self.nodes.get(hop)).collect();
+        let ids: Vec<_> = nodes.iter().filter_map(|node| node.id).collect();
+        let all = [
+            (ids.iter().any(|id| self.engine.weak(*id)), Warning::Weak),
+            (
+                ids.iter().any(|id| self.engine.unproven(*id)),
+                Warning::Unproven,
+            ),
+            (nodes.iter().any(|node| node.beside), Warning::Beside),
+        ];
         all.into_iter()
             .filter_map(|(is_so, warning)| is_so.then_some(warning))
             .collect()

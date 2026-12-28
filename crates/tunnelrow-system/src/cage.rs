@@ -23,11 +23,29 @@ use std::time::Duration;
 /// The first of the users for this. Nobody hands out numbers here: not people, containers or systemd.
 const FIRST: u32 = 1_952_000_000;
 const USERS: u32 = 64;
+/// Containers of one machine share these numbers, and with them what the system counts for each user. So every service
+/// takes its users from one of these groups.
+const GROUPS: u32 = 1024;
 
 static TAKEN: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
 
 pub fn is_ours(user: u32) -> bool {
-    (FIRST..FIRST + USERS).contains(&user)
+    (FIRST..FIRST + GROUPS * USERS).contains(&user)
+}
+
+/// The first user of a service. `space` is the number of what it sees of the processes of the machine: always the same
+/// outside of containers, and another one in each container.
+fn first(space: u64) -> u32 {
+    let group = u32::try_from(space % u64::from(GROUPS)).unwrap_or(0);
+    FIRST + group * USERS
+}
+
+fn space() -> u64 {
+    #[cfg(target_os = "linux")]
+    if let Ok(found) = std::fs::metadata("/proc/self/ns/pid") {
+        return std::os::unix::fs::MetadataExt::ino(&found);
+    }
+    0
 }
 
 /// A user for one process. It is given out again once everything that ran as this user is gone.
@@ -37,7 +55,8 @@ pub struct User(u32);
 impl User {
     pub fn take() -> io::Result<Self> {
         let mut taken = TAKEN.lock().unwrap_or_else(PoisonError::into_inner);
-        let free = (FIRST..FIRST + USERS).find(|user| !taken.contains(user));
+        let first = first(space());
+        let free = (first..first + USERS).find(|user| !taken.contains(user));
         let user = free.ok_or_else(|| io::Error::other("too many VPNs start at the same time"))?;
         taken.insert(user);
         Ok(Self(user))
@@ -205,10 +224,11 @@ fn sweep(program: &Path, user: u32) {
     let _ = ended.and_then(|mut child| child.wait());
 }
 
-/// Ends what an earlier service left behind. A process that is not hostile ends by itself when its service is gone.
+/// Ends what an earlier service left behind, and nothing of the containers on this machine. A process that is not hostile ends by itself when its service is gone.
 pub fn sweep_all(program: &Path) {
+    let first = first(space());
     let users = users_with_processes().unwrap_or_default();
-    for user in users.into_iter().filter(|user| is_ours(*user)) {
+    for user in users.range(first..first + USERS).copied() {
         sweep(program, user);
     }
 }
@@ -461,8 +481,21 @@ mod tests {
     }
 
     #[test]
+    fn services_next_to_each_other_have_other_users() {
+        // As the system numbers them one after the other.
+        let firsts: BTreeSet<u32> = (0..1024).map(|at| first(4_026_531_836 + at)).collect();
+        assert_eq!(firsts.len(), 1024);
+        assert!(
+            firsts
+                .iter()
+                .all(|first| is_ours(*first) && is_ours(first + USERS - 1))
+        );
+        assert_eq!(first(0), FIRST);
+    }
+
+    #[test]
     fn no_other_user_is_touched() {
-        for user in [0, 501, 1000, FIRST - 1, FIRST + USERS] {
+        for user in [0, 501, 1000, FIRST - 1, FIRST + GROUPS * USERS] {
             confine(user).unwrap_err();
             end_all(user).unwrap_err();
         }

@@ -1,7 +1,7 @@
 //! PPP, RFC 1661, as the side that proves its password and is given an address.
 
 use crate::password::{self, Answer};
-use crate::{Fault, Proof, Secret};
+use crate::{Fault, Proof, Secret, clean};
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 use tunnelrow_ipsec::suite::random;
@@ -99,6 +99,8 @@ pub(crate) struct Ppp {
     method: Method,
     /// The server wants the password in a way that proves nothing, and that is not allowed.
     less: bool,
+    /// The server agreed to the end.
+    gone: bool,
     most: u16,
     magic: [u8; 4],
     proof: Option<Answer>,
@@ -245,6 +247,7 @@ impl Ppp {
             address: addresses(now),
             method: Method::None,
             less: false,
+            gone: false,
             most: USUAL,
             magic,
             proof: None,
@@ -263,6 +266,10 @@ impl Ppp {
             let body = message(END, self.link.id, &[]);
             events.push(Event::Send(frame(LINK, &body)));
         }
+    }
+
+    pub(crate) fn is_gone(&self) -> bool {
+        self.gone
     }
 
     pub(crate) fn packet(&self, packet: &[u8]) -> Option<Vec<u8>> {
@@ -403,7 +410,7 @@ impl Ppp {
             }
             ACK | NAK | REJECT => {
                 if !self.link.answered(code, id, body, now, events) {
-                    events.push(Event::Down(Fault::Ended));
+                    events.push(Event::Down(Fault::Disagreed));
                 }
             }
             END => {
@@ -411,10 +418,12 @@ impl Ppp {
                 let fault = match self.stage {
                     Stage::Proof if self.said.is_some() => Fault::Password,
                     _ if self.less => self.too_little(),
-                    _ => Fault::Ended,
+                    _ => Fault::LinkEnded(clean(body)),
                 };
                 events.push(Event::Down(fault));
             }
+            // The answer to our own end.
+            ENDED => self.gone = true,
             STRANGE if body.starts_with(&ADDRESS.to_be_bytes()) => {
                 events.push(Event::Down(Fault::Address));
             }
@@ -481,7 +490,7 @@ impl Ppp {
                 } else if method {
                     Fault::Method
                 } else {
-                    Fault::Ended
+                    Fault::Disagreed
                 }));
                 return;
             }
@@ -618,7 +627,7 @@ impl Ppp {
             }
             END => {
                 events.push(Event::Send(frame(ADDRESS, &message(ENDED, id, &[]))));
-                events.push(Event::Down(Fault::Ended));
+                events.push(Event::Down(Fault::LinkEnded(clean(body))));
             }
             _ => {}
         }
@@ -922,7 +931,7 @@ mod tests {
         let mut talk = Scene::new();
         talk.agree(BOTH);
         talk.say(LINK, END, 1, &[]);
-        assert_eq!(talk.fault(), Some(&Fault::Ended));
+        assert_eq!(talk.fault(), Some(&Fault::LinkEnded(String::new())));
         let mut talk = Scene::new();
         talk.agree(BOTH);
         talk.say(CHAP, REQUEST, 1, &[&[16], &[7; 16][..]].concat());
@@ -984,8 +993,9 @@ mod tests {
         talk.say(ADDRESS, ACK, id, &zero);
         assert_eq!(talk.fault(), Some(&Fault::Address));
         for (protocol, code, body, fault) in [
-            (LINK, END, &[][..], Fault::Ended),
-            (ADDRESS, END, &[], Fault::Ended),
+            (LINK, END, &[][..], Fault::LinkEnded(String::new())),
+            (LINK, END, b"full", Fault::LinkEnded("full".to_owned())),
+            (ADDRESS, END, &[], Fault::LinkEnded(String::new())),
             (LINK, STRANGE, &[0x80, 0x21, 1], Fault::Address),
         ] {
             let mut talk = Scene::new();
