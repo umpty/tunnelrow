@@ -152,6 +152,7 @@ It works with rules, next to other VPNs and behind one, like a VPN from a file.
 - What belongs in the VPN is known once the server has said it. Before the first connection nothing is held back.
 - Whether a certificate was revoked is not asked on Linux. On macOS that is up to the system.
 - A connection that breaks before the password is tried again for some minutes. One that breaks right after it ends the VPN, because the password is not sent twice.
+- On macOS the system itself looks for cache servers of Apple under each domain of a VPN now and then, outside of it. Whoever answers questions for names there learns the domain, and no other name.
 - On Linux it needs a kernel from 5.9 on, which can say that the program is in its cage.
 - On Linux, names of single domains are only asked inside where systemd-resolved runs.
 

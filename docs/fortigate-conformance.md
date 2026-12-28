@@ -81,4 +81,5 @@ It reads what a server says with code in C, so it is treated as if somebody will
 ## Not there yet
 
 - **Before the first connection** it is not known what belongs in the VPN, so nothing is held.
+- **The domain itself on macOS.** Now and then the system asks for `_aaplcache._tcp.<domain>` past every VPN, because the domains are also used to complete short names. This is so for every kind.
 - **Not tried:** a real FortiGate, and whether a program that was taken over could send something out through the service of macOS that judges certificates.

@@ -114,7 +114,8 @@ is "everything else goes directly" 10.77.0.2 "$(get 192.0.2.7)"
 is "a name of the company is asked inside" 10.9.0.2 "$(get intranet.corp.example)"
 is "one of a domain with a server of its own too" 10.9.0.2 "$(get host.one.example)"
 is "another name outside" 10.9.0.2 "$(get web.example.com)"
-is "and those of the company nobody outside hears" 0 "$(since | grep -c -E '^asked .*(corp|one)\.example')"
+# Now and then macOS looks for cache servers of Apple under each domain, and goes past every VPN for that.
+is "and those of the company nobody outside hears" 0 "$(since | grep -v '^asked _aaplcache' | grep -c -E '^asked .*(corp|one)\.example')"
 is "a large file comes through" 20000000 "$(size 10.9.0.7/size/20000000)"
 
 echo "== the line breaks"
