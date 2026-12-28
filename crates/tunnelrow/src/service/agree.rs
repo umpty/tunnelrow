@@ -278,7 +278,7 @@ mod tests {
         let start = std::time::Instant::now();
         let (kept, lost, _) = keep(&made(&one, &[]), &made(&two, &one));
         assert_eq!((kept.networks.len(), lost.len()), (8192, 4096));
-        assert!(kept.excluded.is_empty());
+        assert_eq!(kept.excluded, []);
         assert!(start.elapsed().as_secs() < 2, "{:?}", start.elapsed());
     }
 

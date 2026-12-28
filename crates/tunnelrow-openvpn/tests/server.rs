@@ -660,7 +660,7 @@ mod server {
         let offer = offer(&lab.told).unwrap();
         let networks: Vec<String> = offer.networks.iter().map(ToString::to_string).collect();
         assert_eq!(networks, ["10.8.0.0/24", "10.30.0.0/16"]);
-        assert!(offer.dns.is_empty());
+        assert_eq!(offer.dns.len(), 0);
     }
 
     #[test]
