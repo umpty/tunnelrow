@@ -191,6 +191,9 @@ watch_wire
 tr on one
 is "goes out at the server" 203.0.113.1 "$(get 198.51.100.1)"
 is "names are looked up inside" 203.0.113.1 "$(get web.example.com)"
+# The router asks again who has our address. With a strict check of senders the answer depends on our routes.
+ip -n tr-net neigh flush dev home
+is "the router still finds this machine" 203.0.113.1 "$(get 198.51.100.1)"
 is "IPv6 does not go around a VPN without it" nothing "$(get '[2001:db8:f::1]')"
 is "the old DNS server cannot be asked around it" nothing "$(home timeout 2 python3 -c 'import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(1); s.setsockopt(1, 25, b"eth0"); s.sendto(b"x"*20, ("198.51.100.53", 53)); print(s.recv(99))' 2> /dev/null || echo nothing)"
 is "nothing else was on the wire" 0 "$(leaked '> 203.0.113.1.51820: UDP')"

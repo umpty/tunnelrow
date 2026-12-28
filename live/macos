@@ -379,12 +379,13 @@ END
 watch_wire
 sleep 1
 is "the watcher sees another program ask" yes "$([ "$(leaked 'nothing' 2> /dev/null | tail -1)" -gt 0 ] && sed -n '/^cleared$/h; /^cleared$/!H; ${x;p;}' "$work/wire" | grep -q 'from 7777' && echo yes)"
+asked() { sed -n '/^cleared$/h; /^cleared$/!H; ${x;p;}' "$work/wire" | grep 'example.com from'; }
+watch_wire
 tr on named --no-wait
 sleep 1
+is "the service asks for the name of its server" yes "$(asked | grep -v 'from 7777' | grep -q 'one.example.com' && echo yes)"
 watch_wire
 sleep 5
-asked() { sed -n '/^cleared$/h; /^cleared$/!H; ${x;p;}' "$work/wire" | grep 'example.com from'; }
-is "the service asks for the name of its server" yes "$(asked | grep -v 'from 7777' | grep -q 'one.example.com' && echo yes)"
 is "the same question of another program does not leave meanwhile, nor another name" 0 "$(asked | grep -c -e 'from 7777' -e two)"
 order "on 203.0.113.1"
 wait_for 203.0.114.1

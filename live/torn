@@ -116,6 +116,7 @@ home "$program" service repair
 
 # The kind of damage, and the file.
 harm() {
+  [ -e "$2" ] || return 0
   case $1 in
     whole) ;;
     missing) rm -rf "$2" ;;

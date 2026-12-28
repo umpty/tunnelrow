@@ -14,11 +14,12 @@ failed=0 done=0 held=0
 old=$(route -n get default | awk '$1 == "gateway:" { print $2 }')
 
 finish() {
+  # First, or it sends to the network of the virtual Mac.
+  sudo pkill -f "python3 -" || true
   sudo "$program" service uninstall --forget || true
   sudo route -qn delete default > /dev/null || true
   sudo route -qn add default "$old" > /dev/null || true
   sudo pkill -9 -f "$internet" || true
-  sudo pkill -f "python3 -" || true
   sudo ifconfig feth0 destroy || true
   sudo ifconfig feth1 destroy || true
   sudo rm -rf "$work"
