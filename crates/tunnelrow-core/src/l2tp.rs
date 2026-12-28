@@ -77,6 +77,8 @@ pub struct Device {
     leaving: bool,
     /// The texts that worked before. A server that refuses one of them may mean something else.
     proven: BTreeSet<Purpose>,
+    /// How the server called itself, as it was told.
+    named: Option<String>,
     /// The last thing told, when that was an offer.
     offered: Option<Offer>,
 }
@@ -108,6 +110,7 @@ impl Device {
             ended: false,
             leaving: false,
             offered: None,
+            named: None,
         }
     }
 
@@ -115,8 +118,13 @@ impl Device {
         self.client = None;
         self.told = None;
         self.offered = None;
-        self.asked = Some(purpose);
         self.texts.remove(&purpose);
+        self.wonder(purpose, actions);
+    }
+
+    /// Asks without giving up what is there.
+    fn wonder(&mut self, purpose: Purpose, actions: &mut Vec<Action>) {
+        self.asked = Some(purpose);
         let user = (purpose == Purpose::Password).then(|| self.settings.user.clone());
         actions.push(Action::Tell(News::Ask(Question::Text { purpose, user })));
     }
@@ -162,7 +170,12 @@ impl Device {
         if self.leaving {
             return;
         }
+        let doubts = self.client.as_ref().is_some_and(Client::doubts_secret);
         if self.told.as_ref() == Some(state) {
+            // It goes on with the secret that it has, so whoever only made the server silent for a while ends nothing.
+            if doubts && self.asked.is_none() {
+                self.wonder(Purpose::SharedSecret, actions);
+            }
             return;
         }
         let state = state.clone();
@@ -173,6 +186,12 @@ impl Device {
         match state {
             Stage::Up(given) => {
                 self.proven = [Purpose::Password, Purpose::SharedSecret].into();
+                self.asked = None;
+                if self.named.as_ref() != Some(&given.server) {
+                    self.named = Some(given.server.clone());
+                    let name = given.server;
+                    actions.push(Action::Tell(News::Server { name }));
+                }
                 let offer = Offer {
                     addresses: vec![given.address.into()],
                     dns: given.dns.into_iter().map(IpAddr::from).collect(),

@@ -165,6 +165,8 @@ pub enum News {
     Lost { reason: Option<String> },
     /// It waits for the user. One question at a time, a new one takes the place of the last.
     Ask(Question),
+    /// How the server called itself when it proved who it is.
+    Server { name: String },
     /// The server refused this text, so it is not kept any longer. The driver asks for a new one, or ends.
     Refused(Purpose),
     /// It is over, and nothing more comes from this driver. Only the user starts it again.
@@ -183,6 +185,7 @@ impl News {
             Self::Ended { reason } => Self::Ended {
                 reason: short(reason),
             },
+            Self::Server { name } => Self::Server { name: short(name) },
             other => other,
         }
     }

@@ -67,6 +67,7 @@ impl Service {
                 state: None,
                 ended: ended.is_some(),
                 problem: ended,
+                proved: None,
                 looked: None,
                 since: None,
                 tickets: BTreeMap::new(),

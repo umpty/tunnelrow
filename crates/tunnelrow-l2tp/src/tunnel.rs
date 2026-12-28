@@ -449,6 +449,28 @@ mod tests {
     }
 
     #[test]
+    fn a_control_message_counts_once_and_in_its_turn() {
+        let now = Instant::now();
+        let mut tunnel = open(now);
+        let ours = tunnel.ours.0;
+        let stop: &[(u16, &[u8])] = &[(0, &[0, 4]), (1, &[0, 1])];
+        // For another tunnel, ahead of its turn, and from before.
+        for data in [
+            say(ours ^ 1, 2, 4, stop),
+            say(ours, 3, 4, stop),
+            say(ours, 1, 4, stop),
+        ] {
+            assert_eq!(take(&mut tunnel, &data, now).1.len(), 0);
+        }
+        let mut hidden = say(ours, 2, 4, stop);
+        hidden[12] |= 0x40;
+        let mut other = Tunnel::new(now, &mut Vec::new());
+        assert_eq!(take(&mut other, &hidden, now).1.len(), 0);
+        let (_, events) = take(&mut tunnel, &say(ours, 2, 4, stop), now);
+        assert!(matches!(events[..], [Event::Down(Fault::Ended)]));
+    }
+
+    #[test]
     fn a_silent_server_is_asked_and_then_given_up() {
         let now = Instant::now();
         let mut tunnel = open(now);

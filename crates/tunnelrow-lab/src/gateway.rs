@@ -71,7 +71,42 @@ pub enum Knows {
     Both,
 }
 
+/// One thing that a server does wrong, everything else being right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wrong {
+    /// It takes a group that nobody offered.
+    Group,
+    /// It does not say that it knows `IPsec` in UDP.
+    NoUdp,
+    /// Its nonce is too long.
+    LongNonce,
+    /// Its nonce is too short, in the first agreement or in the one for ESP.
+    Nonce,
+    EspNonce,
+    /// It does not know the secret.
+    Proof,
+    /// The check of what it says is wrong.
+    Check,
+    /// It says something without encryption.
+    Open,
+    /// It answers for another port, another protocol, or does not say for what.
+    Port,
+    Protocol,
+    Nothing,
+    /// It takes tunnel mode, which nobody offered.
+    Mode,
+    /// Its number for ESP is one of those with a meaning of their own.
+    Number,
+    /// What it sends inside comes from another port.
+    From,
+}
+
 pub struct Gateway {
+    pub wrong: Option<Wrong>,
+    /// What it knows for ESP, when that is something else, and whether it uses something old there.
+    esp: Option<(Knows, bool)>,
+    /// So many questions for keys of ESP get no answer.
+    pub esp_sleeps: u32,
     /// What it hands out.
     pub address: Ipv4Addr,
     pub dns: Ipv4Addr,
@@ -154,6 +189,9 @@ impl Gateway {
             draft: false,
             life: None,
             strict: false,
+            wrong: None,
+            esp: None,
+            esp_sleeps: 0,
             knows: Knows::New,
             old: false,
             offers_of_old: 0,
@@ -178,6 +216,18 @@ impl Gateway {
         }
     }
 
+    fn esp_suite(&self) -> Suite {
+        let is_old = self.esp.map_or(self.old, |(_, is_old)| is_old);
+        Suite {
+            cipher: if is_old {
+                Cipher::TripleDes
+            } else {
+                Cipher::Aes256
+            },
+            check: HASH,
+        }
+    }
+
     fn block(&self) -> usize {
         self.suite().cipher.block()
     }
@@ -185,7 +235,7 @@ impl Gateway {
     /// The transform for ESP that this server knows, with its number.
     fn wanted(&self) -> (u8, Vec<(u16, u32)>) {
         let wrap = if self.draft { 61_444 } else { 4 };
-        if self.old {
+        if self.esp_suite().weak() {
             (3, vec![(4, wrap), (5, 2)])
         } else {
             (12, vec![(4, wrap), (5, 2), (6, 256)])
@@ -196,12 +246,17 @@ impl Gateway {
     fn inform(&mut self, said: &[(u8, Vec<u8>)]) -> Vec<u8> {
         let message = u32::from_be_bytes(*random::<4>());
         let payloads = wire::build(said);
-        let check = HASH.keyed(&self.keys.prove, &[&message.to_be_bytes(), &payloads]);
+        let mut check = HASH.keyed(&self.keys.prove, &[&message.to_be_bytes(), &payloads]);
+        check[0] ^= u8::from(self.does(Wrong::Check));
         let mut whole = wire::build(&[(8, check.to_vec())]);
         whole[0] = said[0].0;
         whole.extend(payloads);
         let mut header = self.agreed.expect("it is connected");
         (header.exchange, header.message, header.next) = (5, message, 8);
+        if self.does(Wrong::Open) {
+            header.flags = 0;
+            return [&[0; 4], &header.message(&whole)[..]].concat();
+        }
         let data = self.encrypt(header, &self.start(message), whole);
         [&[0; 4], &data[..]].concat()
     }
@@ -214,6 +269,30 @@ impl Gateway {
     pub fn knows(&mut self, knows: Knows) {
         self.knows = knows;
         self.old = matches!(knows, Knows::Old | Knows::OldInSilence);
+    }
+
+    pub fn knows_for_esp(&mut self, knows: Knows) {
+        let is_old = matches!(knows, Knows::Old | Knows::OldInSilence);
+        self.esp = Some((knows, is_old));
+    }
+
+    pub fn uses_old_for_esp(&self) -> bool {
+        self.esp_suite().weak()
+    }
+
+    fn does(&self, wrong: Wrong) -> bool {
+        self.wrong == Some(wrong)
+    }
+
+    /// Says that it is there, as the answer to a question with this number.
+    pub fn i_am(&mut self, number: u32) -> Said {
+        let head = [&DOMAIN[..], &[1, 16, 0x8d, 0x29]].concat();
+        let body = [head, self.cookies(), number.to_be_bytes().to_vec()].concat();
+        let data = self.inform(&[(11, body)]);
+        Said {
+            datagrams: vec![(4500, data)],
+            packets: Vec::new(),
+        }
     }
 
     /// Forgets the tunnel that was closed.
@@ -268,11 +347,13 @@ impl Gateway {
             }],
         });
         let own = [1, 17, 6, 165, 10, 9, 9, 2];
+        let [high, low] = self.port.to_be_bytes();
+        let port = if self.does(Wrong::Port) { low ^ 1 } else { low };
         let payloads = wire::build(&[
             (1, offer),
             (10, nonce.clone()),
             (5, own.to_vec()),
-            (5, own.to_vec()),
+            (5, vec![1, 17, high, port, 10, 2, 0, 2]),
         ]);
         let check = HASH.keyed(&self.keys.prove, &[&message.to_be_bytes(), &payloads]);
         let mut whole = wire::build(&[(8, check.to_vec())]);
@@ -307,7 +388,7 @@ impl Gateway {
     fn pair(&self, ours: &[u8], theirs: &[u8], nonces: &[u8], now: Instant) -> Option<Pair> {
         let number = |spi: &[u8]| u32::from_be_bytes(spi.try_into().expect("four bytes"));
         Pair::new(
-            self.suite(),
+            self.esp_suite(),
             (number(ours), &self.keyed(ours, nonces)),
             (number(theirs), &self.keyed(theirs, nonces)),
             now,
@@ -399,9 +480,20 @@ impl Gateway {
         }
         header.theirs = *random::<8>();
         header.next = 1;
+        let mut chosen = chosen?;
+        if self.does(Wrong::Group) {
+            let attributes = &mut chosen.transforms[0].attributes;
+            attributes.retain(|(kind, _)| *kind != 4);
+            attributes.push((4, 2));
+        }
+        let udp = match self.draft {
+            _ if self.does(Wrong::NoUdp) => [9; 16],
+            true => DRAFT,
+            false => NAT,
+        };
         let payloads = [
-            (1, wire::write_proposal(&chosen?)),
-            (13, if self.draft { DRAFT } else { NAT }.to_vec()),
+            (1, wire::write_proposal(&chosen)),
+            (13, udp.to_vec()),
             (13, ALIVE.to_vec()),
         ];
         Some(header.message(&wire::build(&payloads)))
@@ -425,7 +517,12 @@ impl Gateway {
                 } else {
                     Group::Modp2048
                 };
-                let (half, ours) = (Half::new(group), random::<32>());
+                let size = match self.wrong {
+                    Some(Wrong::Nonce) => 7,
+                    Some(Wrong::LongNonce) => 257,
+                    _ => 32,
+                };
+                let (half, ours) = (Half::new(group), random::<257>()[..size].to_vec());
                 let shared = half.agree(&theirs)?;
                 let root = HASH.keyed(SECRET.as_bytes(), &[&nonce, &ours[..]]);
                 let round = |before: &[u8], number: u8| {
@@ -445,7 +542,7 @@ impl Gateway {
                     halves: [theirs, half.public.clone()],
                 };
                 header.next = 4;
-                let payloads = [(4, half.public), (10, ours.to_vec())];
+                let payloads = [(4, half.public), (10, ours.clone())];
                 Some(header.message(&wire::build(&payloads)))
             }
             (2, _) => {
@@ -466,7 +563,8 @@ impl Gateway {
                     return None;
                 }
                 let own = [1, 0, 0, 0, 10, 9, 9, 2];
-                let proof = check([ours, theirs], [cookies[1], cookies[0]], &own);
+                let mut proof = check([ours, theirs], [cookies[1], cookies[0]], &own);
+                proof[0] ^= u8::from(self.does(Wrong::Proof));
                 header.next = 5;
                 let last = &rest[rest.len() - self.block()..];
                 let payloads = wire::build(&[(5, own.to_vec()), (8, proof)]);
@@ -493,7 +591,7 @@ impl Gateway {
     fn keyed(&self, spi: &[u8], nonces: &[u8]) -> Secret {
         let mut out: Vec<u8> = Vec::new();
         let mut last: Vec<u8> = Vec::new();
-        while out.len() < self.suite().keys() {
+        while out.len() < self.esp_suite().keys() {
             last = HASH
                 .keyed(&self.keys.derive, &[&last, &[3], spi, nonces])
                 .to_vec();
@@ -523,26 +621,50 @@ impl Gateway {
             let refused = [&DOMAIN[..], &[3, 0, 0, 18]].concat();
             return Some(self.inform(&[(11, refused)])[4..].to_vec());
         }
+        if self.esp_sleeps > 0 {
+            self.esp_sleeps -= 1;
+            return None;
+        }
         let (offer, nonce) = (body(&payloads, 1)?, body(&payloads, 10)?);
+        if let Some((Knows::Both, is_old)) = &mut self.esp {
+            *is_old = choose(&offer, 3, &[]).is_some();
+        }
         self.offers_of_old += usize::from(choose(&offer, 3, &[]).is_some());
         let mut chosen = {
             let (id, wanted) = self.wanted();
             match choose(&offer, id, &wanted) {
                 Some(chosen) => chosen,
-                None if self.knows == Knows::OldInSilence => return None,
+                None if self.esp.map_or(self.knows, |(knows, _)| knows) == Knows::OldInSilence => {
+                    return None;
+                }
                 None => {
                     let refused = [&DOMAIN[..], &[3, 0, 0, 14]].concat();
                     return Some(self.inform(&[(11, refused)])[4..].to_vec());
                 }
             }
         };
-        let (ours, spi) = (random::<32>(), *random::<4>());
+        let size = if self.does(Wrong::EspNonce) { 7 } else { 32 };
+        let (ours, mut spi) = (random::<32>()[..size].to_vec(), *random::<4>());
+        if self.does(Wrong::Number) {
+            spi = [0, 0, 0, 255];
+        }
+        if self.does(Wrong::Mode) {
+            let attributes = &mut chosen.transforms[0].attributes;
+            attributes.retain(|(kind, _)| *kind != 4);
+            attributes.push((4, 3));
+        }
         let theirs = std::mem::replace(&mut chosen.spi, spi.to_vec());
         let nonces = [&nonce, &ours[..]].concat();
         let pair = self.pair(&spi, &theirs, &nonces, now)?;
-        let mut answer = vec![(1, wire::write_proposal(&chosen)), (10, ours.to_vec())];
+        let mut answer = vec![(1, wire::write_proposal(&chosen)), (10, ours.clone())];
         let named = payloads.iter().filter(|payload| payload.kind == 5);
         answer.extend(named.map(|payload| (5, payload.body.to_vec())));
+        match self.wrong {
+            Some(Wrong::Port) => answer[2].1[3] ^= 1,
+            Some(Wrong::Protocol) => answer[3].1[1] = 6,
+            Some(Wrong::Nothing) => answer.truncate(2),
+            _ => {}
+        }
         if let Some(life) = self.life {
             let attributes = wire::write_attributes(&[(1, 1), (2, life)]);
             let head = [&DOMAIN[..], &[3, 0, 0x60, 0]].concat();
@@ -550,7 +672,8 @@ impl Gateway {
         }
         let answer = wire::build(&answer);
         let message = header.message.to_be_bytes();
-        let check = HASH.keyed(&self.keys.prove, &[&message, &nonce, &answer]);
+        let mut check = HASH.keyed(&self.keys.prove, &[&message, &nonce, &answer]);
+        check[0] ^= u8::from(self.does(Wrong::Check));
         let mut whole = wire::build(&[(8, check.to_vec())]);
         whole[0] = 1;
         whole.extend(answer);
@@ -568,7 +691,8 @@ impl Gateway {
         let length = u16::try_from(data.len() + 8).expect("a small message");
         let [high, low] = length.to_be_bytes();
         let [one, two] = self.port.to_be_bytes();
-        let inner = [&[6, 165, one, two, high, low, 0, 0], data].concat();
+        let from = 0xa5 ^ u8::from(self.does(Wrong::From));
+        let inner = [&[6, from, one, two, high, low, 0, 0], data].concat();
         if let Some(data) = self.pair.as_mut().and_then(|pair| pair.seal(UDP, &inner)) {
             said.datagrams.push((4500, data));
         }

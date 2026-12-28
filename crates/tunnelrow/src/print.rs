@@ -122,6 +122,14 @@ fn row(text: &mut String, line: &Line, width: usize) {
             ""
         );
     }
+    if let Some(name) = &line.proved {
+        let _ = write!(
+            text,
+            "\n{:width$}  its server calls itself {}",
+            "",
+            shown(name)
+        );
+    }
     for warning in &line.warnings {
         let words = match warning {
             Warning::Weak => "weak: its server only knows ciphers that can be broken",

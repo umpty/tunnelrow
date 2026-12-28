@@ -59,6 +59,8 @@ struct Node {
     alive: Arc<AtomicBool>,
     state: Option<State>,
     problem: Option<String>,
+    /// How its server called itself.
+    proved: Option<String>,
     looked: Option<Instant>,
     since: Option<Instant>,
     /// Questions inside the VPN before it: the ticket, and which server they are about.
@@ -96,6 +98,7 @@ impl Node {
         self.opened.clear();
         self.waiting = None;
         self.asked = None;
+        self.proved = None;
         self.given.clear();
     }
 }

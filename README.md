@@ -55,7 +55,7 @@ A server that only knows 3DES or keys of 1024 bits is refused. `--old-ciphers` a
 
 A password that the server refuses is never sent again by itself. Some servers allow one connection for each user and refuse the right password while they still hold the last one, for example after a crash. tunnelrow says so when the password worked before. Then switch it off, and on again after a minute.
 
-Everybody who has the shared secret can pretend to be the server. With MS-CHAPv2 the server has to prove that it knows the password too. Some servers only take the password as it is, and then `status` says that this proof is missing. What the server calls itself is not checked.
+Everybody who has the shared secret can pretend to be the server. With MS-CHAPv2 the server has to prove that it knows the password too. Some servers only take the password as it is, and then `status` says that this proof is missing. `status` shows how the server calls itself. That is not checked, because everybody with the secret can choose it.
 
 ### Rules
 

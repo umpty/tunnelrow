@@ -513,6 +513,11 @@ impl Service {
                 }
                 Err(problem) => self.end(name, problem),
             },
+            News::Server { name: server } => {
+                if let Some(node) = self.nodes.get_mut(name) {
+                    node.proved = Some(server);
+                }
+            }
             News::Refused(purpose) => {
                 if let Some(node) = self.nodes.get_mut(name) {
                     node.given.remove(&purpose);

@@ -227,6 +227,11 @@ mod tests {
                     broken[at] ^= 1;
                     assert_eq!(there.open(&broken), None);
                 }
+                // The same again looks different from its first block on.
+                let again = here.seal(17, &data).unwrap();
+                let (from, block) = (HEAD, cipher.block());
+                assert_ne!(again[from..from + block], sealed[from..from + block]);
+                assert_ne!(again[from + block..], sealed[from + block..]);
                 assert_eq!(there.open(&sealed), Some((17, data)));
                 assert_eq!(there.open(&sealed), None);
             }

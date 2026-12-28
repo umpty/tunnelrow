@@ -729,6 +729,32 @@ mod tests {
     }
 
     #[test]
+    fn nothing_goes_through_before_the_password_is_right() {
+        for method in [PLAIN, HASHED, BOTH] {
+            let mut talk = Scene::new();
+            for agreed in [false, true] {
+                if agreed {
+                    talk.agree(method);
+                }
+                talk.raw(&[0x21, b'y']);
+                assert!(talk.ppp.packet(b"x").is_none());
+                // Addresses are not talked about before that either.
+                assert_eq!(talk.say(ADDRESS, REQUEST, 1, &[3, 6, 1, 2, 3, 4]).len(), 0);
+                assert!(talk.heard.is_empty());
+            }
+        }
+        // An answer that fits another method opens nothing.
+        let mut talk = Scene::new();
+        talk.agree(BOTH);
+        talk.say(PAP, ACK, 1, &[0]);
+        assert_eq!(talk.ppp.stage, Stage::Proof);
+        let mut talk = Scene::new();
+        talk.agree(HASHED);
+        talk.say(CHAP, NAK, 1, b"welcome");
+        assert_eq!(talk.ppp.stage, Stage::Proof);
+    }
+
+    #[test]
     fn a_wrong_password_ends_it() {
         let mut talk = Scene::new();
         talk.agree(PLAIN);

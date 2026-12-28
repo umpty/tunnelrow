@@ -37,11 +37,13 @@ pub enum Fault {
     Silent,
     #[error("the server does not answer any more")]
     Lost,
-    #[error("the server takes none of the ciphers that are allowed for this VPN")]
+    #[error("the server says that it takes none of the ciphers that are allowed for this VPN")]
     Ciphers,
-    #[error("the server does not accept the shared secret or the name of this side")]
+    #[error(
+        "the server falls silent once the shared secret is used. Most likely it has another one, or knows this side by another name"
+    )]
     Secret,
-    #[error("the server cannot send IPsec in UDP, so it does not work without the kernel")]
+    #[error("the server says nothing about IPsec in UDP, and without that it does not work")]
     Udp,
     #[error("the server refused it with code {0}")]
     Refused(u16),

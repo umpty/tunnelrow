@@ -137,6 +137,9 @@ pub struct Line {
     /// What it, or a VPN of the chain, wants to know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked: Option<Asked>,
+    /// How its server called itself when it proved who it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proved: Option<String>,
     /// What is not as safe as it could be while it is connected.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<Warning>,

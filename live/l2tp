@@ -292,6 +292,7 @@ if [ -n "$program" ]; then
   has "it needs less than a tenth of its memory" yes "$(awk '/^VmData/ { print $2 < 26000 ? "yes" : $2 }' "/proc/$reader/status")"
   has "no socket besides the one to the service" 1 "$(find "/proc/$reader/fd" -lname 'socket:*' -printf '%l\n' | sort -u | wc -l)"
   has "it is on" '"condition":"on"' "$(tr --json status | command tr -d ' \n')"
+  has "it says how the server calls itself" "its server calls itself 10.9.9.2" "$(tr status)"
   tr off office
   tr on office
   has "off and on again" yes "$(reach 10.255.255.0)"
@@ -364,7 +365,7 @@ has "CHAP" "$up" "$(try eva seconds=6)"
 
 echo "== a server with old ciphers only"
 begin "$old" "$oldesp" "$v2"
-has "it is refused" "Refused(Ipsec(Ciphers))" "$(try eva seconds=60)"
+has "it is refused" "Connecting(Some(Ipsec(Ciphers)))" "$(try eva seconds=10)"
 got=$(try eva weak ping=10.255.255.0 seconds=8)
 has "it connects when that is allowed" "$up" "$got"
 has "it is called weak" "weak=true" "$got"

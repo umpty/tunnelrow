@@ -19,7 +19,7 @@ mod l2tp {
     use tunnelrow_core::text::Name;
     use tunnelrow_core::wireguard;
     use tunnelrow_ipsec::wire::{self, Header};
-    use tunnelrow_lab::gateway::{Gateway, Knows, PASSWORD, SECRET, Said, USER};
+    use tunnelrow_lab::gateway::{Gateway, Knows, PASSWORD, SECRET, Said, USER, Wrong};
     use tunnelrow_lab::world::{Setup, WHO, World, keys};
 
     const MACHINE: &str = "192.0.2.2";
@@ -37,6 +37,10 @@ mod l2tp {
         news: Vec<News>,
         /// An adapter in another process, as the service has it.
         apart: Option<(Id, Device)>,
+        /// Somebody on the way, who keeps the first agreement from the server and answers with this forgery.
+        meddler: Option<u8>,
+        /// Somebody on the way who sends back what we say, and how much was answered to that.
+        mirror: Option<usize>,
     }
 
     fn settings() -> L2tp {
@@ -104,6 +108,8 @@ mod l2tp {
                 now: Instant::now(),
                 news: Vec::new(),
                 apart: None,
+                meddler: None,
+                mirror: None,
             }
         }
 
@@ -192,11 +198,34 @@ mod l2tp {
                             PORT + u16::try_from(tunnel).unwrap(),
                         );
                         let headers = if to.is_ipv6() { 48 } else { 28 };
+                        if to.ip().to_string() == GATEWAY {
+                            assert!(matches!(to.port(), 500 | 4500), "{to}");
+                            for secret in [&SECRET, &PASSWORD] {
+                                let mut parts = data.windows(secret.len());
+                                assert!(!parts.any(|part| part == secret.as_bytes()));
+                            }
+                        }
                         assert!(
                             data.len() + headers <= 1500,
                             "{} bytes on the wire",
                             data.len()
                         );
+                        let ike = data.strip_prefix(&[0; 4]).unwrap_or(&data);
+                        if let Some(answered) = self.mirror {
+                            let mut more = Vec::new();
+                            self.engine.far(tunnel, to, &data, self.now, &mut more);
+                            self.mirror = Some(answered + more.len());
+                        }
+                        if let Some(kind) = self
+                            .meddler
+                            .filter(|kind| is_first(ike) && (*kind < 10 || ike[19] == 1))
+                        {
+                            let forged = forge(to, ike, kind % 10);
+                            let mut more = Vec::new();
+                            self.engine.far(tunnel, to, &forged, self.now, &mut more);
+                            queue.extend(more);
+                            continue;
+                        }
                         let sent = packet::datagram(own, to, &data).unwrap();
                         for back in self.world.take(sent) {
                             let parsed = packet::parse(&back).unwrap();
@@ -807,14 +836,11 @@ mod l2tp {
         let id = lab.add(BTreeMap::new(), None);
         lab.answer(id, answer(&SECRET));
         lab.answer(id, answer(&PASSWORD));
-        // Once can be forged by anybody on the way.
         assert_eq!(lab.state(id), State::Lost);
-        lab.wait(Duration::from_secs(8));
-        assert_eq!(lab.state(id), State::Ended);
-        let Some(News::Ended { reason }) = lab.news.last() else {
-            panic!("{:?}", lab.news)
-        };
-        assert!(reason.contains("ciphers"), "{reason}");
+        // Anybody on the way can say this, so it is tried again, and said.
+        lab.wait(Duration::from_mins(5));
+        assert_eq!(lab.state(id), State::Lost);
+        assert!(lab.told("ciphers"));
 
         let old = L2tp {
             old_ciphers: true,
@@ -852,6 +878,7 @@ mod l2tp {
         assert_eq!(lab.asks(), None);
         lab.wait(Duration::from_mins(3));
         assert_eq!(lab.asks(), Some(Purpose::SharedSecret));
+        assert!(!lab.news.contains(&News::Refused(Purpose::SharedSecret)));
         lab.answer(id, answer(&SECRET));
         assert_eq!(lab.state(id), State::Up);
     }
@@ -968,12 +995,14 @@ mod l2tp {
     }
 
     /// What somebody on the way could answer to a message of the first agreement.
-    fn forge(sent: &[u8], kind: u8) -> Vec<u8> {
+    fn forge(to: SocketAddr, sent: &[u8], kind: u8) -> Vec<u8> {
         let refusal = |code: u8| [&[0, 0, 0, 1][..], &[1, 0, 0, code]].concat();
         let (exchange, payloads) = match kind {
             0 => (5, vec![(11, refusal(14))]),
             1 => (5, vec![(11, refusal(24))]),
             2 => (2, vec![(1, vec![0; 8])]),
+            // An answer of aggressive mode.
+            3 => (4, vec![(4, vec![7; 256]), (10, vec![1; 16])]),
             _ => (2, vec![(4, vec![7; 256]), (10, vec![1; 16])]),
         };
         let theirs: [u8; 8] = sent[8..16].try_into().unwrap();
@@ -986,7 +1015,9 @@ mod l2tp {
             flags: 0,
             message: 0,
         };
-        header.message(&wire::build(&payloads))
+        // On the shared port four zeros tell this from ESP.
+        let mark = if to.port() == 4500 { 4 } else { 0 };
+        [vec![0; mark], header.message(&wire::build(&payloads))].concat()
     }
 
     /// A first connection in which the message with this number gets a forged answer before the right one.
@@ -1009,7 +1040,7 @@ mod l2tp {
                     Action::Send { to, data } => {
                         let sent = data.strip_prefix(&[0; 4]).unwrap_or(&data);
                         if is_first(sent) {
-                            back.extend((seen == step).then(|| (to, forge(sent, kind))));
+                            back.extend((seen == step).then(|| (to, forge(to, sent, kind))));
                             seen += 1;
                         }
                         let packet = packet::datagram(SocketAddr::new(local, PORT), to, &data);
@@ -1127,11 +1158,296 @@ mod l2tp {
     #[test]
     fn one_forged_message_ends_nothing() {
         for step in 0..3 {
-            for kind in 0..4 {
+            for kind in 0..5 {
                 let (state, news) = meddled(step, kind);
                 assert_eq!(state, State::Up, "{step} {kind} {news:?}");
+                if kind == 3 {
+                    // Aggressive mode is not even heard.
+                    let lost = |news: &News| matches!(news, News::Lost { .. });
+                    assert!(!news.iter().any(lost), "{step} {news:?}");
+                }
             }
         }
+    }
+
+    /// A datagram again and again, at the machine.
+    fn again(lab: &mut Lab, id: Id, from: SocketAddr, data: &[u8]) -> usize {
+        let mut output = Vec::new();
+        lab.engine.far(id, from, data, lab.now, &mut output);
+        let count = output.len();
+        lab.carry(output);
+        count
+    }
+
+    fn from_gateway() -> SocketAddr {
+        SocketAddr::new(GATEWAY.parse().unwrap(), 4500)
+    }
+
+    fn with_wrong(wrong: Option<Wrong>) -> Lab {
+        let mut lab = Lab::new();
+        lab.change(|gateway| gateway.wrong = wrong);
+        let id = lab.add(known(&SECRET, &PASSWORD), None);
+        lab.wait(Duration::from_mins(4));
+        let up = wrong.is_none();
+        assert_eq!(lab.state(id) == State::Up, up, "{wrong:?}");
+        assert_eq!(lab.offers().len(), usize::from(up), "{wrong:?}");
+        lab.change(|gateway| gateway.wrong = None);
+        lab.wait(Duration::from_mins(2));
+        assert_eq!(lab.state(id), State::Up, "{wrong:?}");
+        lab
+    }
+
+    #[test]
+    fn a_server_with_one_thing_wrong_is_not_connected_to() {
+        with_wrong(None);
+        for wrong in [
+            Wrong::Group,
+            Wrong::NoUdp,
+            Wrong::Nonce,
+            Wrong::LongNonce,
+            Wrong::EspNonce,
+            Wrong::Proof,
+            Wrong::Check,
+            Wrong::Port,
+            Wrong::Protocol,
+            Wrong::Nothing,
+            Wrong::Mode,
+            Wrong::Number,
+            Wrong::From,
+        ] {
+            with_wrong(Some(wrong));
+        }
+    }
+
+    #[test]
+    fn what_does_not_prove_to_be_from_the_server_changes_nothing() {
+        for wrong in [Wrong::Check, Wrong::Open] {
+            let mut lab = Lab::new();
+            let id = lab.add(known(&SECRET, &PASSWORD), None);
+            lab.change(|gateway| gateway.wrong = Some(wrong));
+            for everything in [true, false] {
+                assert_eq!(lab.hears(id, |gateway| gateway.delete(everything)), 0);
+            }
+            assert_eq!(lab.hears(id, |gateway| gateway.are_you_there(1)), 0);
+            assert_eq!(lab.state(id), State::Up);
+            lab.everything_through(id);
+            assert_eq!(lab.ask(b"who").unwrap(), GATEWAY.as_bytes());
+        }
+        // New keys for a port that we do not use.
+        let mut lab = Lab::new();
+        let id = lab.add(known(&SECRET, &PASSWORD), None);
+        lab.change(|gateway| gateway.wrong = Some(Wrong::Port));
+        assert_eq!(lab.hears(id, Gateway::new_keys), 0);
+        lab.change(|gateway| gateway.wrong = None);
+        assert_eq!(lab.hears(id, Gateway::new_keys), 1);
+    }
+
+    #[test]
+    fn a_message_counts_once_and_only_from_the_server() {
+        let mut lab = Lab::new();
+        let id = lab.add(known(&SECRET, &PASSWORD), None);
+        let came = lab.world.with_gateway(|gateway| gateway.are_you_there(1));
+        let (from, data) = opened(&came[0]);
+        for other in ["203.0.115.1:4501", "203.0.115.2:4500"] {
+            assert_eq!(again(&mut lab, id, other.parse().unwrap(), &data), 0);
+        }
+        assert_eq!(again(&mut lab, id, from, &data), 1);
+        assert_eq!(again(&mut lab, id, from, &data), 0);
+        // The question for new keys is answered in the same way when it is repeated, and is no question later on.
+        let came = lab.world.with_gateway(Gateway::new_keys);
+        let (from, data) = opened(&came[0]);
+        assert_eq!(again(&mut lab, id, from, &data), 1);
+        for _ in 0..8 {
+            lab.says(id, Gateway::new_keys);
+        }
+        assert_eq!(again(&mut lab, id, from, &data), 0);
+    }
+
+    #[test]
+    fn numbers_of_messages_run_out_and_start_with_a_new_agreement() {
+        let mut lab = Lab::new();
+        let id = lab.add(known(&SECRET, &PASSWORD), None);
+        let mut answered = 0;
+        for _ in 0..17_000 {
+            answered += lab.hears(id, |gateway| gateway.are_you_there(1));
+        }
+        assert!((8_000..8_200).contains(&answered), "{answered}");
+        lab.wait(Duration::from_secs(5));
+        assert_eq!(lab.hears(id, |gateway| gateway.are_you_there(1)), 1);
+        assert_eq!(lab.state(id), State::Up);
+    }
+
+    #[test]
+    fn a_dead_server_does_not_look_alive() {
+        let mut lab = Lab::new();
+        let id = lab.add(known(&SECRET, &PASSWORD), None);
+        let came = lab.world.with_gateway(|gateway| gateway.are_you_there(1));
+        let (from, recorded) = opened(&came[0]);
+        assert_eq!(again(&mut lab, id, from, &recorded), 1);
+        lab.world.power(GATEWAY, false);
+        lab.mirror = Some(0);
+        let mut lost = None;
+        for second in 0..90 {
+            assert_eq!(again(&mut lab, id, from, &recorded), 0);
+            // Right in everything but the number that was asked.
+            for number in [0, 9, second] {
+                assert_eq!(lab.hears(id, |gateway| gateway.i_am(number)), 0);
+            }
+            if lab.state(id) != State::Up {
+                lost.get_or_insert(second);
+            }
+            lab.wait(Duration::from_secs(1));
+        }
+        assert!(lost.is_some_and(|second| second < 45), "{lost:?}");
+        assert_eq!(lab.mirror, Some(0));
+    }
+
+    #[test]
+    fn old_keys_open_what_was_under_way_and_nothing_later() {
+        let mut lab = Lab::new();
+        let id = lab.add(known(&SECRET, &PASSWORD), None);
+        let inner = packet::datagram(
+            format!("{HOST}:9").parse().unwrap(),
+            "10.2.0.2:9".parse().unwrap(),
+            b"x",
+        );
+        let inner = inner.unwrap();
+        let sealed: Vec<Vec<u8>> = (0..2)
+            .map(|_| opened(&lab.world.with_gateway(|gateway| gateway.enter(&inner))[0]).1)
+            .collect();
+        lab.says(id, Gateway::new_keys);
+        let received = |lab: &Lab| lab.engine.traffic(id).unwrap().received;
+        let before = received(&lab);
+        again(&mut lab, id, from_gateway(), &sealed[0]);
+        assert_eq!(received(&lab), before + inner.len() as u64);
+        again(&mut lab, id, from_gateway(), &sealed[0]);
+        lab.wait(Duration::from_secs(31));
+        again(&mut lab, id, from_gateway(), &sealed[1]);
+        assert_eq!(received(&lab), before + inner.len() as u64);
+    }
+
+    #[test]
+    fn a_refusal_that_is_repeated_all_the_time_decides_nothing() {
+        // As long as somebody on the way answers for the server, whatever they say.
+        for kind in 0..4 {
+            for proven in [false, true] {
+                let mut lab = Lab::new();
+                let texts = if proven {
+                    known(&SECRET, &PASSWORD)
+                } else {
+                    BTreeMap::new()
+                };
+                let id = lab.add(texts, None);
+                for said in [&SECRET, &PASSWORD].iter().filter(|_| !proven) {
+                    let mut output = Vec::new();
+                    lab.engine.answer(id, answer(said), lab.now, &mut output);
+                    lab.carry(output);
+                }
+                lab.meddler = Some(kind);
+                // One that is connected already has to start again.
+                lab.world.power(GATEWAY, false);
+                lab.wait(Duration::from_mins(2));
+                lab.world.power(GATEWAY, true);
+                lab.wait(Duration::from_mins(10));
+                assert_eq!(lab.state(id), State::Lost, "{kind} {proven} {:?}", lab.news);
+                assert!(
+                    !lab.news
+                        .iter()
+                        .any(|news| matches!(news, News::Ended { .. }))
+                );
+                let asks = lab.news.iter().filter(|news| matches!(news, News::Ask(_)));
+                assert_eq!(asks.count(), if proven { 0 } else { 2 });
+                lab.meddler = None;
+                lab.wait(Duration::from_mins(1));
+                assert_eq!(lab.state(id), State::Up, "{kind} {proven}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_refusal_after_our_proof_is_not_heard() {
+        for kind in [10, 11] {
+            let mut lab = Lab::new();
+            let id = lab.add(BTreeMap::new(), None);
+            for said in [&SECRET, &PASSWORD] {
+                let mut output = Vec::new();
+                lab.engine.answer(id, answer(said), lab.now, &mut output);
+                lab.carry(output);
+            }
+            let asked = lab.news.len();
+            lab.meddler = Some(kind);
+            lab.wait(Duration::from_secs(5));
+            assert_eq!(lab.state(id), State::Connecting);
+            assert_eq!(lab.news.len(), asked, "{:?}", lab.news);
+            lab.meddler = None;
+            lab.wait(Duration::from_secs(6));
+            assert_eq!(lab.state(id), State::Up);
+        }
+    }
+
+    #[test]
+    fn silence_after_the_proof_is_asked_about_and_ends_nothing_that_worked() {
+        let mut lab = Lab::new();
+        let id = lab.add(known(&SECRET, &PASSWORD), None);
+        lab.change(|gateway| gateway.wrong = Some(Wrong::Proof));
+        lab.world.power(GATEWAY, false);
+        lab.wait(Duration::from_mins(1));
+        lab.world.power(GATEWAY, true);
+        lab.wait(Duration::from_mins(5));
+        assert_eq!(lab.asks(), Some(Purpose::SharedSecret));
+        assert_eq!(lab.state(id), State::Asks);
+        // Nobody answers, and it comes back with what it has.
+        lab.change(|gateway| gateway.wrong = None);
+        lab.wait(Duration::from_mins(1));
+        assert_eq!(lab.state(id), State::Up);
+        lab.everything_through(id);
+        assert_eq!(lab.ask(b"who").unwrap(), GATEWAY.as_bytes());
+    }
+
+    #[test]
+    fn esp_gets_new_ciphers_whenever_the_server_has_them() {
+        for sleeps in 0..8 {
+            for old_ike in [false, true] {
+                let mut lab = Lab::new();
+                lab.change(|gateway| {
+                    if old_ike {
+                        gateway.knows(Knows::Old);
+                    }
+                    gateway.knows_for_esp(Knows::Both);
+                    gateway.esp_sleeps = sleeps;
+                });
+                let id = lab.add_with(old(), known(&SECRET, &PASSWORD), None);
+                lab.wait(Duration::from_mins(2));
+                assert_eq!(lab.state(id), State::Up, "{sleeps} {old_ike}");
+                assert_eq!(lab.engine.weak(id), old_ike);
+                lab.change(|gateway| {
+                    assert!(!gateway.uses_old_for_esp(), "{sleeps} {old_ike}");
+                    // Under new ciphers silence is no reason to offer old ones.
+                    assert!(old_ike || gateway.offers_of_old == 0);
+                });
+            }
+        }
+        // A server that says that it has nothing else gets the old one, and that is told.
+        let mut lab = Lab::new();
+        lab.change(|gateway| gateway.knows_for_esp(Knows::Old));
+        let id = lab.add_with(old(), known(&SECRET, &PASSWORD), None);
+        assert_eq!(lab.state(id), State::Up);
+        assert!(lab.engine.weak(id));
+        // And not without permission.
+        let mut lab = Lab::new();
+        lab.change(|gateway| gateway.knows_for_esp(Knows::Old));
+        let id = lab.add(known(&SECRET, &PASSWORD), None);
+        lab.wait(Duration::from_mins(1));
+        assert_ne!(lab.state(id), State::Up);
+        lab.change(|gateway| assert_eq!(gateway.offers_of_old, 0));
+    }
+
+    #[test]
+    fn it_says_how_the_server_calls_itself() {
+        let mut lab = Lab::new();
+        lab.add(known(&SECRET, &PASSWORD), None);
+        let name = "10.9.9.2".to_owned();
+        assert!(lab.news.contains(&News::Server { name }));
     }
 
     #[test]

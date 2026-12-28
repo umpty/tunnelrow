@@ -21,10 +21,8 @@ const INSIDE: usize = 8 + 10 + 4;
 const PATIENCE: Duration = Duration::from_secs(45);
 /// How long the server gets to confirm that it heard the goodbye.
 const GOODBYE: Duration = Duration::from_millis(700);
-/// After so many refusals in a row the secret is another one now.
+/// After so many times of silence the secret may be another one now.
 const MOST_SECRETS: u32 = 4;
-/// Nobody proves a refusal of the ciphers, so one that may be forged is not the end.
-const MOST_REFUSALS: u32 = 2;
 /// A server that connects more often than this in a minute gets a long pause.
 const MOST_UPS: u32 = 6;
 const MINUTE: Duration = Duration::from_mins(1);
@@ -43,8 +41,8 @@ pub struct Config {
     pub password: Secret,
     /// Also takes 3DES and small groups, for a server that knows nothing better.
     pub weak: bool,
-    /// It worked before with all of this. A server that starts can say for a moment that it knows no ciphers and no
-    /// secret, so a refusal is not the end then.
+    /// It worked before with this secret. Then silence is not the end: a server that starts, or somebody on the way, can
+    /// be the reason too.
     pub proven: bool,
     /// The largest packet inside, see [`Client::overhead`].
     pub mtu: u16,
@@ -68,6 +66,8 @@ pub struct Given {
     pub mtu: u16,
     /// The server proved that it knows the password. If not, whoever knows the shared secret can pretend to be it.
     pub mutual: bool,
+    /// How the server called itself when it proved that it knows the shared secret.
+    pub server: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,9 +101,8 @@ pub struct Client {
     check: bool,
     weak: bool,
     leaving: Option<Instant>,
-    /// How often in a row the secret was refused, and the ciphers.
+    /// How often the server fell silent after our proof since it worked.
     secrets: u32,
-    refusals: u32,
     /// How often it came up since then.
     ups: (Instant, u32),
     mutual: bool,
@@ -134,9 +133,11 @@ fn protect(ours: u16) -> Protect {
 
 fn content(port: u16, data: &[u8]) -> Option<&[u8]> {
     let head = data.first_chunk::<8>()?;
+    let theirs = u16::from_be_bytes([head[0], head[1]]);
     let ours = u16::from_be_bytes([head[2], head[3]]);
     let length = usize::from(u16::from_be_bytes([head[4], head[5]]));
-    data.get(8..length).filter(|_| ours == port)
+    data.get(8..length)
+        .filter(|_| ours == port && theirs == PORT)
 }
 
 impl Attempt {
@@ -224,7 +225,6 @@ impl Client {
             weak: false,
             leaving: None,
             secrets: 0,
-            refusals: 0,
             ups: (now, 0),
             mutual: false,
         }
@@ -246,6 +246,11 @@ impl Client {
     /// True when the server only knew ciphers that can be broken.
     pub fn weak(&self) -> bool {
         self.weak
+    }
+
+    /// True when the secret that worked may be another one now. It is still tried.
+    pub fn doubts_secret(&self) -> bool {
+        self.secrets >= MOST_SECRETS
     }
 
     /// When keys were last agreed on.
@@ -382,6 +387,7 @@ impl Client {
                         dns: given.dns,
                         mtu: given.most.min(self.config.mtu).max(ppp::SMALLEST),
                         mutual: given.mutual,
+                        server: attempt.ipsec.server().unwrap_or_default().to_owned(),
                     });
                 }
                 Some(Step::Ppp(ppp::Event::Up(_))) => {}
@@ -465,16 +471,10 @@ impl Client {
         self.goodbye(now, out);
         self.again = now + self.pause;
         self.pause = (self.pause * 2).min(LONGEST_PAUSE);
-        let refused = matches!(
-            fault,
-            Fault::Ipsec(ipsec::Fault::Ciphers | ipsec::Fault::Udp)
-        );
-        self.refusals = if refused { self.refusals + 1 } else { 0 };
         let lasts = match &fault {
-            _ if refused => !self.config.proven && self.refusals >= MOST_REFUSALS,
             Fault::Ipsec(ipsec::Fault::Secret) => {
                 self.secrets += 1;
-                !self.config.proven || self.secrets >= MOST_SECRETS
+                !self.config.proven
             }
             fault => fault.lasts(),
         };

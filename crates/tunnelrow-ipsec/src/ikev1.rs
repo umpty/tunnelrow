@@ -5,6 +5,7 @@ use crate::esp::{Pair, Suite};
 use crate::suite::{Cipher, Group, Half, Hash, Key, Secret, random, same};
 use crate::wire::{self, Attribute, Header, Notice, Payload, Proposal, Transform};
 use crate::{Fault, Output, SHARED, START, State};
+use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
@@ -73,6 +74,10 @@ const ANSWER: Duration = Duration::from_secs(3);
 const QUESTIONS: u32 = 5;
 const MOST_ANSWERED: usize = 8;
 const MOST_PAIRS: usize = 8;
+/// Numbers of messages that are remembered. After half of them there is a new agreement, and after all of them nothing
+/// new is taken under the old one.
+const MOST_NUMBERS: usize = 1 << 14;
+const NONCE_SIZES: std::ops::RangeInclusive<usize> = 8..=256;
 
 /// What the keys are for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -403,6 +408,11 @@ struct Agreement {
     alive: bool,
     made: Instant,
     life: Duration,
+    /// Every number that was used under this agreement, by either side. Both use the same keys, so a message of ours
+    /// that comes back would look right.
+    numbers: BTreeSet<u32>,
+    /// How the server called itself in its proof.
+    server: String,
 }
 
 struct Quick {
@@ -411,8 +421,7 @@ struct Quick {
     nonce: Zeroizing<[u8; 32]>,
     spi: u32,
     pending: Pending,
-    /// Old ciphers are in the offer.
-    weak: bool,
+    old: Old,
 }
 
 /// A question for new keys that came from the server.
@@ -443,11 +452,44 @@ pub struct Session {
     retry: Option<Instant>,
     /// The server is awake, so silence about the better ciphers means that it has none.
     awake: bool,
+    /// The same for new keys for ESP.
+    awake_for_esp: bool,
 }
 
 fn find<'a>(payloads: &[Payload<'a>], kind: u8) -> Option<&'a [u8]> {
     let found = payloads.iter().find(|payload| payload.kind == kind);
     found.map(|payload| payload.body)
+}
+
+fn nonce<'a>(payloads: &[Payload<'a>]) -> Option<&'a [u8]> {
+    find(payloads, NONCE).filter(|nonce| NONCE_SIZES.contains(&nonce.len()))
+}
+
+/// An identity in words. The proof covers it, but everybody who knows the secret can choose it.
+fn words(identity: &[u8]) -> String {
+    let [kind, _, _, _, rest @ ..] = identity else {
+        return "nothing".to_owned();
+    };
+    match (*kind, rest.len()) {
+        (1, 4) => IpAddr::from([rest[0], rest[1], rest[2], rest[3]]).to_string(),
+        (5, 16) => {
+            let octets: [u8; 16] = rest.try_into().unwrap_or_default();
+            IpAddr::from(octets).to_string()
+        }
+        (2 | 3, 1..=255) => String::from_utf8_lossy(rest).into_owned(),
+        (kind, _) => format!("something of kind {kind}"),
+    }
+}
+
+/// Whether the two identities of a quick mode are about the protocol and the ports that we asked for: first those of
+/// `first`, then of `second`. A server behind a NAT can name other addresses, and the addresses are not used.
+fn about(payloads: &[Payload<'_>], protocol: u8, first: u16, second: u16) -> bool {
+    let mut named = payloads.iter().filter(|payload| payload.kind == IDENTITY);
+    let fits = |payload: Option<&Payload<'_>>, port: u16| {
+        let [high, low] = port.to_be_bytes();
+        payload.is_some_and(|payload| payload.body.get(1..4) == Some(&[protocol, high, low]))
+    };
+    fits(named.next(), first) && fits(named.next(), second) && named.next().is_none()
 }
 
 fn octets(address: IpAddr) -> Vec<u8> {
@@ -548,6 +590,25 @@ impl Fresh {
 }
 
 impl Agreement {
+    /// A number for a message of ours.
+    fn number(&mut self) -> u32 {
+        loop {
+            let number = number();
+            if self.numbers.insert(number) {
+                return number;
+            }
+        }
+    }
+
+    /// Whether a message with this number may count: a number is used once.
+    fn takes(&mut self, number: u32) -> bool {
+        self.numbers.len() < MOST_NUMBERS && self.numbers.insert(number)
+    }
+
+    fn worn(&self, now: Instant) -> bool {
+        now.duration_since(self.made) >= self.life * 4 / 5 || self.numbers.len() >= MOST_NUMBERS / 2
+    }
+
     fn header(&self, exchange: u8, message: u32) -> Header {
         Header {
             next: HASH,
@@ -780,7 +841,7 @@ impl First {
                 }
                 let offer = *offer;
                 let payloads = wire::chain(header.next, body)?;
-                let (theirs, nonce) = (find(&payloads, KEY)?, find(&payloads, NONCE)?);
+                let (theirs, nonce) = (find(&payloads, KEY)?, nonce(&payloads)?);
                 let shared = half.agree(theirs)?;
                 let halves = [half.public.clone(), theirs.to_vec()];
                 let nonces = [&self.nonce[..], nonce];
@@ -829,6 +890,8 @@ impl First {
                     alive: self.alive,
                     made: now,
                     life: self.life,
+                    numbers: BTreeSet::new(),
+                    server: words(identity),
                 })
             }
         }
@@ -894,6 +957,7 @@ impl Session {
             number: number(),
             retry: None,
             awake: false,
+            awake_for_esp: false,
         }
     }
 
@@ -917,6 +981,11 @@ impl Session {
     /// When the newest keys were agreed on.
     pub fn agreed(&self) -> Option<Instant> {
         self.current().map(|at| self.pairs[at].made)
+    }
+
+    /// How the server called itself when it proved that it knows the secret.
+    pub fn server(&self) -> Option<&str> {
+        Some(&self.agreement.as_ref()?.server)
     }
 
     /// True when something in use can be broken by somebody who really wants to.
@@ -1049,10 +1118,11 @@ impl Session {
                 .and_then(|body| wire::notice(body.strip_prefix(&DOMAIN)?))
                 .map(|notice| notice.kind)
                 .filter(|kind| *kind < LAST_ERROR);
-            if let Some(kind) = refused {
+            // Anybody on the way can say this. After our proof it would mean another secret, and that is only concluded
+            // from a server that keeps silent.
+            if let Some(kind) = refused.filter(|_| !matches!(first.step, Step::Proof(..))) {
                 first.hint = Some(match (&first.step, kind) {
                     (Step::Choice, NO_PROPOSAL) => Fault::Ciphers,
-                    (Step::Proof(..), _) => Fault::Secret,
                     _ => Fault::Refused(kind),
                 });
             }
@@ -1092,25 +1162,38 @@ impl Session {
             };
             self.first = Some(First::with(&self.config, first.again, old, now, out));
         }
-        if self.config.weak
+        // Under new ciphers a server can say that it has no new ones for ESP, and nobody on the way can say that for it.
+        // Only one that is old already may do so by silence.
+        let is_old = self
+            .agreement
+            .as_ref()
+            .is_some_and(|agreement| agreement.offer.weak());
+        if is_old
             && self.quick.as_ref().is_some_and(|quick| {
-                !quick.weak && quick.pending.tries >= STRONG_TRIES && now >= quick.pending.due
+                quick.old == Old::No
+                    && quick.pending.tries >= STRONG_TRIES
+                    && now >= quick.pending.due
             })
         {
-            self.ask_with(true, now, out);
+            let old = if self.awake_for_esp {
+                Old::Needed
+            } else {
+                Old::Perhaps
+            };
+            self.ask_with(old, now, out);
         }
     }
 
     /// Asks for new keys for ESP.
     fn ask(&mut self, now: Instant, out: &mut Vec<Output>) {
-        self.ask_with(false, now, out);
+        self.ask_with(Old::No, now, out);
     }
 
-    fn ask_with(&mut self, weak: bool, now: Instant, out: &mut Vec<Output>) {
-        let Some(agreement) = &self.agreement else {
+    fn ask_with(&mut self, old: Old, now: Instant, out: &mut Vec<Output>) {
+        let Some(agreement) = &mut self.agreement else {
             return;
         };
-        let (message, spi) = (number(), number());
+        let (message, spi) = (agreement.number(), number());
         let nonce = random::<32>();
         let Protect::Transport {
             protocol,
@@ -1118,7 +1201,7 @@ impl Session {
             theirs,
         } = self.config.protect;
         let nat = agreement.nat;
-        let transforms = suites(weak)
+        let transforms = suites(old != Old::No)
             .into_iter()
             .enumerate()
             .map(|(at, suite)| suite_transform(at, suite, nat.transport()))
@@ -1153,7 +1236,7 @@ impl Session {
             nonce,
             spi,
             pending: Pending::new(to, marked(&data), now, out),
-            weak,
+            old,
         });
     }
 
@@ -1226,8 +1309,23 @@ impl Session {
         let (quick, agreement) = (self.quick.as_ref()?, self.agreement.as_ref()?);
         let (plain, mut blocks) = quick.blocks.decrypt(body)?;
         let (payloads, _) = agreement.checked(header, &plain, &quick.nonce[..])?;
-        let nonce = find(&payloads, NONCE)?;
-        let (suite, theirs, transform, _) = self.chosen(find(&payloads, SA)?, quick.weak)?;
+        let nonce = nonce(&payloads)?;
+        let Protect::Transport {
+            protocol,
+            ours,
+            theirs: port,
+        } = self.config.protect;
+        if !about(&payloads, protocol, ours, port) {
+            return None;
+        }
+        let (suite, theirs, transform, _) =
+            self.chosen(find(&payloads, SA)?, quick.old != Old::No)?;
+        if suite.weak() && quick.old == Old::Perhaps {
+            // It is awake now, and may have slept through the offer without old ciphers.
+            self.awake_for_esp = true;
+            self.ask(now, out);
+            return None;
+        }
         let nonces: Secret = Zeroizing::new([&quick.nonce[..], nonce].concat());
         let mut lasts = life(&transform.attributes, (1, 2), ESP_LIFE);
         for payload in payloads.iter().filter(|payload| payload.kind == NOTICE) {
@@ -1275,10 +1373,19 @@ impl Session {
         let agreement = self.agreement.as_ref()?;
         let (plain, mut blocks) = agreement.blocks(header.message).decrypt(body)?;
         let (payloads, _) = agreement.checked(header, &plain, &[])?;
-        if find(&payloads, KEY).is_some() {
+        let Protect::Transport {
+            protocol,
+            ours,
+            theirs: port,
+        } = self.config.protect;
+        if find(&payloads, KEY).is_some()
+            || !about(&payloads, protocol, port, ours)
+            || !self.agreement.as_mut()?.takes(header.message)
+        {
             return None;
         }
-        let nonce = find(&payloads, NONCE)?;
+        let agreement = self.agreement.as_ref()?;
+        let nonce = nonce(&payloads)?;
         let offer = find(&payloads, SA)?;
         let better = self.chosen(offer, false);
         let (suite, theirs, transform, proposal) =
@@ -1353,6 +1460,23 @@ impl Session {
         let (plain, _) = agreement.blocks(header.message).decrypt(body)?;
         let (payloads, _) = agreement.checked(header, &plain, &[])?;
         let cookies = [header.ours, header.theirs].concat();
+        if !self.agreement.as_mut()?.takes(header.message) {
+            return None;
+        }
+        // An answer has the number of a question that is still open. An older one says nothing about now.
+        let open = |notice: Notice<'_>| {
+            let number = <[u8; 4]>::try_from(notice.data).map(u32::from_be_bytes);
+            notice.spi == cookies
+                && number.is_ok_and(|number| self.number.wrapping_sub(number) < self.questions)
+        };
+        let is_late = payloads
+            .iter()
+            .filter(|payload| payload.kind == NOTICE)
+            .filter_map(|payload| wire::notice(payload.body.strip_prefix(&DOMAIN)?))
+            .any(|notice| notice.kind == I_AM && !open(notice));
+        if is_late {
+            return None;
+        }
         self.hear(now);
         let mut answered = false;
         for payload in &payloads[1..] {
@@ -1372,9 +1496,12 @@ impl Session {
                         }
                         kind if kind < LAST_ERROR && self.quick.is_some() => {
                             if self.config.weak
-                                && self.quick.as_ref().is_some_and(|quick| !quick.weak)
+                                && self
+                                    .quick
+                                    .as_ref()
+                                    .is_some_and(|quick| quick.old != Old::Needed)
                             {
-                                self.ask_with(true, now, out);
+                                self.ask_with(Old::Needed, now, out);
                                 return None;
                             }
                             self.quick = None;
@@ -1420,8 +1547,8 @@ impl Session {
     }
 
     fn inform(&mut self, kind: u8, body: Vec<u8>, now: Instant, out: &mut Vec<Output>) {
-        if let Some(agreement) = &self.agreement {
-            let message = number();
+        if let Some(agreement) = &mut self.agreement {
+            let message = agreement.number();
             let mut blocks = agreement.blocks(message);
             let payloads = [(kind, body)];
             let data = agreement.seal(INFORMATION, message, &mut blocks, &[], &payloads);
@@ -1503,7 +1630,7 @@ impl Session {
         };
         let due = self.old(at, now);
         match &self.agreement {
-            Some(agreement) if now.duration_since(agreement.made) < agreement.life * 4 / 5 => {
+            Some(agreement) if !agreement.worn(now) => {
                 if due {
                     self.ask(now, out);
                 }
@@ -1548,6 +1675,7 @@ impl Session {
         if self.current().is_some() && self.questions == 0 {
             self.questions = 1;
             self.questioned = Some(now);
+            self.number = self.number.wrapping_add(1);
             let data = self.number.to_be_bytes();
             self.tell(ARE_YOU_THERE, &data, now, out);
         }

@@ -136,6 +136,7 @@ impl Service {
                     question,
                 })
             }),
+            proved: last.and_then(|node| node.proved.clone()),
             warnings: self.warnings(way.iter().filter(|_| on)),
             unasked: on && self.unasked.contains(name),
             problem: way
