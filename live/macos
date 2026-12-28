@@ -368,6 +368,15 @@ sudo route -qn add default 10.77.0.1 > /dev/null
 sleep 2
 wait_for 203.0.114.1
 is "it goes on when the same address comes back" 203.0.114.1 "$(get 198.51.100.1)"
+echo "== a new version over it"
+watch_wire
+( while [ ! -e "$work/done" ]; do get 198.51.100.1 1 >> "$work/seen"; echo >> "$work/seen"; done ) &
+sudo "$program" service install
+wait_for 203.0.114.1
+touch "$work/done"
+is "it is on again" 203.0.114.1 "$(get 198.51.100.1)"
+is "nothing leaked meanwhile" 0 "$(leaked '> 203.0.113.1 17')"
+is "nobody was answered directly" 0 "$(grep -c 10.77.0 "$work/seen" || true)"
 tr off --all
 tr on one two
 is "both are on" 203.0.113.1 "$(get 198.51.100.1)"
@@ -376,6 +385,8 @@ is "uninstalling with VPNs on gives the network back" 10.77.0.9 "$(get 198.51.10
 sudo "$program" service install
 tr off --all
 is "no interface is left" "" "$(ifconfig | grep -F 198.18.53. || true)"
+tr on one two
+is "both are on" 203.0.113.1 "$(get 198.51.100.1)"
 sudo "$program" service uninstall
 is "nothing of it is left" "" "$(ls -d "$installed" /Library/LaunchDaemons/io.github.umpty.tunnelrow.plist /var/run/tunnelrow/control 2> /dev/null)"
 is "no rule of it is left" "" "$(sudo pfctl -a com.apple/tunnelrow -s rules 2> /dev/null)"

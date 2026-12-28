@@ -240,10 +240,19 @@ tr off one
 same "the network is as before"
 is "goes directly again" 192.0.2.2 "$(get 198.51.100.1)"
 tr on one
+is "anybody can see that something is held" yes "$([ -e /run/tunnelrow/held ] && echo yes)"
 crash
+is "also without the service" yes "$([ -e /run/tunnelrow/held ] && echo yes)"
+is "the command line says so" 1 "$(tr status 2>&1 | grep -c "holds the internet closed")"
 tr service repair
 same "the network is as before after a repair without the service"
+is "nothing is held after that" "" "$(ls /run/tunnelrow/held 2> /dev/null)"
 start
+crash
+tr service open
+is "somebody can open the internet" 192.0.2.2 "$(get 198.51.100.1)"
+start
+is "and it stays open with the service" 192.0.2.2 "$(get 198.51.100.1)"
 tr off --all
 
 echo "== the service stops and starts as for an update"

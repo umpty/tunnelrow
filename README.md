@@ -4,7 +4,7 @@
 
 Runs several VPNs at the same time, each for its own part of the traffic, also one through another.
 
-**Not ready for use.** It is not released, and the protection against leaks still has [known gaps](https://github.com/umpty/tunnelrow/issues). See the [roadmap](docs/roadmap.md). Today it runs WireGuard and OpenVPN files from the command line, on Linux and macOS. A window comes next.
+**Not ready for use.** It is not released, and the protection against leaks still has [known gaps](https://github.com/umpty/tunnelrow/issues). See the [roadmap](docs/roadmap.md). Today it runs WireGuard and OpenVPN files on Linux and macOS, from a window, a menu in the bar and the command line.
 
 ## Install and update
 
@@ -19,7 +19,13 @@ The second line copies the program to a place that only root can write, and lets
 
 `sudo tunnelrow service uninstall` stops it, puts the network back and removes it. Your VPNs stay, unless you add `--forget`.
 
+With a window: take the `.dmg`, `.deb` or `.AppImage` of the [last release](https://github.com/umpty/tunnelrow/releases). The window installs the service when you ask for it. The package for macOS is not signed with a certificate of Apple, so macOS asks once in System Settings, Privacy & Security.
+
 ## Usage
+
+Drop or paste a file in the window. On the left are your chains, your VPNs by service, and the rules. Each VPN shows the path from this computer to the internet, what it carries, and what happens when it drops. Adding a VPN to the path makes a chain.
+
+On the command line:
 
 ```sh
 tunnelrow import ~/Downloads/nl-1.conf
@@ -88,7 +94,7 @@ What belongs in a VPN that is on does not leave in another way. That holds when 
 
 The system starts the service again after a crash. When it cannot read its own files it does not know what may leave: everything stays stopped, and `tunnelrow status` says why.
 
-Only `off`, `service uninstall` and `service repair` take the protection away. The service looks every few seconds whether another program did, puts it back and says so. It cannot do that while it does not run itself.
+Only `off`, `service open`, `service repair` and `service uninstall` take the protection away. The service looks every few seconds whether another program did, puts it back and says so. It cannot do that while it does not run itself.
 
 On macOS the protection is part of the packet filter that is built in. If you have rules of your own there that let traffic pass before it, or that replace the usual ones, a VPN is refused and your rules stay as they are. Switching a VPN on ends connections that the packet filter remembers.
 
@@ -100,11 +106,13 @@ On macOS the protection is part of the packet filter that is built in. If you ha
 | `always` | Stopped | Stopped |
 | `never` | Directly | As if it were not there |
 
-If the service does not come back, this puts the network as it was:
+If the service does not come back, what belongs in a VPN stays stopped. The window and the menu say so and have a button that opens the internet again. On the command line:
 
 ```sh
-sudo tunnelrow service repair
+sudo tunnelrow service open
 ```
+
+That stops the service and switches every VPN off. `service repair` only puts the network as it was and leaves the rest.
 
 **When the machine starts**, there is no protection until the service runs. On Linux the system waits for it before it brings up the network, when that is done by a program that keeps to `network-pre.target`, as NetworkManager and systemd-networkd do. On macOS nothing guarantees that order, so programs that start early may send something in the open.
 

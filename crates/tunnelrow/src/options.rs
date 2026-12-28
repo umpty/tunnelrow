@@ -168,6 +168,8 @@ pub(crate) enum ServiceOrder {
     /// Speaks with the server of one VPN, without rights. The service does this
     #[command(hide = true)]
     Speak,
+    /// Stop the service, switch every VPN off, and let all traffic go directly
+    Open,
     /// Run it here. The system does this
     Run {
         #[arg(long)]

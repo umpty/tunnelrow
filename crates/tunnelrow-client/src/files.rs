@@ -50,6 +50,20 @@ enum Beside {
 }
 
 impl Files {
+    /// One file that came without a place, such as one that was pasted.
+    pub fn alone(name: String, bytes: Zeroizing<Vec<u8>>) -> Self {
+        let found = Found {
+            name,
+            form: Form::of(&bytes),
+            bytes,
+            place: String::new(),
+        };
+        Self {
+            found: vec![found],
+            ..Self::default()
+        }
+    }
+
     /// A key or certificate next to one of the files. Never anything else, and never from another place.
     pub fn beside(&self, found: &Found, name: &str) -> Option<Zeroizing<Vec<u8>>> {
         if !is_key(name) || name.contains(['/', '\\']) {
@@ -199,15 +213,7 @@ fn from_zip(bytes: &[u8]) -> anyhow::Result<Files> {
 pub fn read(path: &str) -> anyhow::Result<Files> {
     if path == "-" {
         let bytes = limited(std::io::stdin().lock(), LARGEST_FILE, "standard input")?;
-        return Ok(Files {
-            found: vec![Found {
-                name: String::new(),
-                form: Form::of(&bytes),
-                bytes,
-                place: String::new(),
-            }],
-            ..Files::default()
-        });
+        return Ok(Files::alone(String::new(), bytes));
     }
     let place = Path::new(path);
     let kind = fs::metadata(place).with_context(|| shown(path))?;

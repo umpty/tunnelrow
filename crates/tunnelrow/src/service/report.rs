@@ -102,6 +102,7 @@ impl Service {
             since: last
                 .and_then(|node| node.since)
                 .map(|since| since.elapsed().as_secs()),
+            open: on && networks.is_empty() && condition != Condition::On,
             condition,
             agreed: id
                 .and_then(|id| self.engine.health(id, Instant::now())?.agreed)
@@ -161,6 +162,7 @@ impl Service {
             guarded: self.guarded,
             dns_outside: self.dns_outside,
             disturbed: self.disturbed,
+            closed: self.store.why_closed().is_some(),
             problem: self.trouble(),
         }
     }

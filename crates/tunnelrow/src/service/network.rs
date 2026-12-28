@@ -6,6 +6,7 @@ use super::{
     Journal, Name, Offer, Protocol, Questions, Resolver, Server, Service, SocketAddr, System,
     Table, Way, down, firewall, journal_path, plan, platform, threads,
 };
+use tunnelrow_client::places;
 use tunnelrow_core::plan::closed;
 use tunnelrow_system::device::wait_until_gone;
 
@@ -203,7 +204,7 @@ impl Service {
             return Ok(());
         }
         let result = self.apply(&arrangement);
-        self.guarded = result.is_ok() && firewall::needed(&arrangement);
+        self.show_guard(result.is_ok() && firewall::needed(&arrangement));
         self.applied = result.is_ok().then(|| (arrangement, self.link.clone()));
         self.problem = result.as_ref().err().cloned();
         self.failed = result.is_err().then(Instant::now);
@@ -228,10 +229,30 @@ impl Service {
         self.engine
             .arrange(arrangement.table.clone(), Vec::new(), Vec::new());
         let result = self.apply(&arrangement);
-        self.guarded = result.is_ok();
+        self.show_guard(result.is_ok());
         self.failed = result.is_err().then(Instant::now);
         self.applied = result.is_ok().then(|| (arrangement, self.link.clone()));
         result
+    }
+
+    /// Leaves a sign for programs without rights. They need it most when this service does not answer.
+    fn show_guard(&mut self, guarded: bool) {
+        self.guarded = guarded;
+        let sign = places::held();
+        let shown = if guarded {
+            std::fs::write(&sign, "")
+        } else {
+            std::fs::remove_file(&sign)
+        };
+        if let Err(error) = shown.or_else(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound && !guarded {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        }) {
+            self.log(&format!("{}: {error}", sign.display()));
+        }
     }
 
     /// Looks whether another program took something of the arrangement away, and puts it back.
@@ -285,7 +306,11 @@ impl Service {
     pub(super) fn leave(&mut self, guard: bool) -> Result<(), String> {
         self.applied = None;
         self.mtu = None;
-        self.guarded = false;
+        if guard {
+            self.guarded = false;
+        } else {
+            self.show_guard(false);
+        }
         let name = self.device.take().map(|device| device.name().to_owned());
         if let Some(reader) = self.reader.take() {
             // The interface is only gone when the thread has let go of it.
