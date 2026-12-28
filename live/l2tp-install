@@ -3,7 +3,7 @@
 set -euo pipefail
 
 server=${1:?usage: live/l2tp-install <strongswan|libreswan|accel>}
-packages=(xl2tpd ppp iproute2 iptables tcpdump procps)
+packages=(xl2tpd ppp iproute2 iputils-ping iptables nftables tcpdump procps)
 strongswan=(strongswan-charon strongswan-swanctl libcharon-extra-plugins libcharon-extauth-plugins libstrongswan-extra-plugins libstrongswan-standard-plugins)
 case $server in
   strongswan) packages+=("${strongswan[@]}") ;;

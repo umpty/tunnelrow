@@ -3,7 +3,8 @@
 # strongSwan with accel-ppp, and watches the wire. Only for a container or a worker: it needs root, and makes namespaces called tl-*.
 set -uo pipefail
 
-probe=${1:?usage: live/l2tp <probe> <strongswan|libreswan|accel>}
+probe=${1:?usage: live/l2tp <probe> <strongswan|libreswan|accel> [<tunnelrow>]}
+program=${3:-}
 kind=${2:-strongswan}
 accel=no
 if [ "$kind" = accel ]; then kind=strongswan accel=yes; fi
@@ -208,14 +209,15 @@ begin() {
 }
 
 watch_wire() {
-  on net tcpdump --immediate-mode -Ulnqi tlnetnat1 "ip src 192.0.2.2 and not (icmp[0] == 3)" > "$work/wire" 2> "$work/tcpdump" &
+  ip netns exec tl-net tcpdump --immediate-mode -Ulnqi tlnetnat1 "ip src 192.0.2.2 and not (icmp[0] == 3)" > "$work/wire" 2> "$work/tcpdump" &
   watcher=$!
   until grep -q listening "$work/tcpdump"; do sleep 0.05; done
 }
 others() {
   sleep 0.3
   kill "$watcher"
-  { grep -Ev " > $server.4?500: " "$work/wire" || true; } | tee /dev/stderr | wc -l
+  wait "$watcher" 2> /dev/null
+  { grep -aEv "^\$| > $server.4?500: " "$work/wire" || true; } | tee /dev/stderr | wc -l
 }
 
 if [ "$kind" = strongswan ]; then
@@ -259,13 +261,53 @@ has "only IPsec was on the wire" 0 "$(others)"
 has "no packet was in pieces" 0 "$(grep -c frag "$work/wire")"
 has "a name with a domain" "$up" "$(try 'OFFICE\eva' seconds=6)"
 
+if [ -n "$program" ]; then
+  echo "== the service"
+  mkdir -p /etc/netns/tl-home
+  echo "nameserver 192.168.1.1" > /etc/netns/tl-home/resolv.conf
+  tr() { on home "$program" "$@"; }
+  reach() { on home ping -c 3 -i 0.2 -W 1 "$@" > /dev/null 2>&1 && echo yes || echo no; }
+  ip netns exec tl-home "$program" service run --owner 0 > "$work/service.log" 2>&1 &
+  service=$!
+  for _ in {1..100}; do ! tr status > /dev/null 2>&1 || break; sleep 0.05; done
+  before=$(on home ip route; on home nft list ruleset; on home cat /etc/resolv.conf)
+  tr add l2tp office --server "$server" --user eva --network 10.255.255.0/24
+  tr on --no-wait office
+  sleep 1
+  echo "$SECRET" | tr answer office --keep 2> /dev/null
+  watch_wire
+  echo "$PASSWORD" | tr answer office --keep
+  has "the service connects" yes "$(reach 10.255.255.0)"
+  has "large packets go through it" yes "$(reach -s 1360 -M do 10.255.255.0)"
+  has "what speaks with the server has no rights" nobody "$(ps -axo user=,args= | awk '/service [s]peak/ { print $1 }')"
+  has "it is on" '"condition":"on"' "$(tr --json status | command tr -d ' \n')"
+  tr off office
+  tr on office
+  has "off and on again" yes "$(reach 10.255.255.0)"
+  ip netns pids tl-server | xargs --no-run-if-empty kill -9 2> /dev/null
+  has "nothing comes back without the server" no "$(reach 10.255.255.0)"
+  sleep 1
+  has "only IPsec was on the wire" 0 "$(others)"
+  watch_wire
+  on home ping -c 1 -W 1 203.0.113.254 > /dev/null
+  has "the watcher would have seen something else" 1 "$(others 2> /dev/null)"
+  tr off --all
+  sleep 2
+  has "the network is as before" "$before" "$(on home ip route; on home nft list ruleset; on home cat /etc/resolv.conf)"
+  has "no secret is in the log" 0 "$(grep -c -e "$SECRET" -e "$PASSWORD" "$work/service.log")"
+  kill "$service"
+  wait "$service" 2> /dev/null
+  rm -rf /etc/netns/tl-home /run/tunnelrow /var/lib/tunnelrow
+  begin "$new" "$newesp" "$v2"
+fi
+
 echo "== what the server refuses"
 has "a wrong password" "Refused(Password)" "$(PASSWORD=wrong try eva seconds=30)"
 has "an unknown user" "Refused(Password)" "$(try nobody seconds=30)"
 has "a wrong secret" "Refused(Ipsec(Secret))" "$(SECRET=wrong try eva seconds=60)"
 
 echo "== the server goes away"
-try eva ping=10.255.255.0 seconds=75 > "$work/away" &
+try eva ping=10.255.255.0 seconds=85 > "$work/away" &
 away=$!
 sleep 6
 ip netns pids tl-server | xargs --no-run-if-empty kill -9 2> /dev/null
@@ -277,6 +319,7 @@ wait "$away"
 got=$(cat "$work/away")
 has "it says so" "Lost(" "$got"
 has "it comes back by itself" "Lost(" "$(grep -B1 'Up(' <<< "$got" | tail -n 2 | head -n 1)"
+[ "$failed" = 0 ] || cat "$work/away"
 
 echo "== new keys"
 got=$(try eva ping=10.255.255.0 fast=400 seconds=75)

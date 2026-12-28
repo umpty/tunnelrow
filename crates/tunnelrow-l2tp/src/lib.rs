@@ -36,13 +36,11 @@ pub enum Fault {
 }
 
 impl Fault {
-    /// True when trying again changes nothing. Too many wrong passwords lock an account.
+    /// True when trying again changes nothing, whatever was before. Too many wrong passwords lock an account.
     pub fn lasts(&self) -> bool {
-        use tunnelrow_ipsec::Fault as Ipsec;
         matches!(
             self,
-            Self::Ipsec(Ipsec::Ciphers | Ipsec::Secret | Ipsec::Udp)
-                | Self::TunnelPassword
+            Self::TunnelPassword
                 | Self::Password
                 | Self::Expired
                 | Self::Forbidden

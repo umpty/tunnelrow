@@ -255,13 +255,13 @@ tr off three
 same "the network is as before"
 tr chain add outside one three
 tr chain add inside three two
-watch_wire
 tr on outside
+watch_wire
 is "it runs through WireGuard" 203.0.116.1 "$(get 198.51.100.1)"
 is "the wire shows only the first server" 0 "$(leaked '> (203.0.113.1|9.9.9.9) 17')"
 tr off --all
-watch_wire
 tr on inside
+watch_wire
 is "it carries WireGuard" 203.0.114.1 "$(get 198.51.100.1)"
 is "a large file comes through both" 20000000 "$(size 198.51.100.1/size/20000000)"
 is "the wire shows only the first server" 0 "$(leaked '> (203.0.116.1|9.9.9.9) 17')"

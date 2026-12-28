@@ -4,7 +4,7 @@ use crate::adapter::{Action, Adapter, Health, State};
 use crate::kind::{Answer, News, Purpose, Question};
 use crate::profile::{BadProfile, Endpoint, Offer, SecretText};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::time::Instant;
 use tunnelrow_ipsec::Fault as Ipsec;
@@ -75,8 +75,8 @@ pub struct Device {
     ended: bool,
     /// It says goodbye, which is no news for anybody.
     leaving: bool,
-    /// The password worked before, so a server that refuses it may mean something else.
-    proven: bool,
+    /// The texts that worked before. A server that refuses one of them may mean something else.
+    proven: BTreeSet<Purpose>,
 }
 
 impl Device {
@@ -93,7 +93,7 @@ impl Device {
         let headers = if server.is_ipv6() { 48 } else { 28 };
         let added = headers + Client::overhead(settings.old_ciphers);
         Self {
-            proven: texts.contains_key(&Purpose::Password),
+            proven: texts.keys().copied().collect(),
             settings,
             promised,
             texts,
@@ -136,6 +136,7 @@ impl Device {
             user: self.settings.user.clone(),
             password,
             weak: self.settings.old_ciphers,
+            proven: self.proven.len() == 2,
             mtu: self.mtu,
         };
         self.client = Some(Client::new(config, now));
@@ -164,7 +165,7 @@ impl Device {
         self.told = Some(state.clone());
         match state {
             Stage::Up(given) => {
-                self.proven = true;
+                self.proven = [Purpose::Password, Purpose::SharedSecret].into();
                 actions.push(Action::Tell(News::Offer(Offer {
                     addresses: vec![given.address.into()],
                     dns: given.dns.into_iter().map(IpAddr::from).collect(),
@@ -177,7 +178,7 @@ impl Device {
                 self.ask(Purpose::SharedSecret, actions);
             }
             // What was kept stays kept, because it may well be right.
-            Stage::Refused(Fault::Password) if self.proven => {
+            Stage::Refused(Fault::Password) if self.proven.contains(&Purpose::Password) => {
                 let reason = MAY_BE_BUSY.to_owned();
                 actions.push(Action::Tell(News::Problem { reason }));
                 self.ask(Purpose::Password, actions);
@@ -283,7 +284,7 @@ impl Adapter for Device {
     fn answer(&mut self, answer: Answer, now: Instant, actions: &mut Vec<Action>) {
         if let (Some(purpose), Answer::Text { text, .. }) = (self.asked, answer) {
             self.asked = None;
-            self.proven &= purpose != Purpose::Password;
+            self.proven.remove(&purpose);
             self.texts.insert(purpose, text);
             self.begin(now, actions);
         }

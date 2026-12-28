@@ -80,6 +80,7 @@ fn main() -> std::io::Result<()> {
             user: words[1].clone(),
             password: secret("PASSWORD"),
             weak,
+            proven: false,
             mtu,
         },
         clock(),

@@ -384,7 +384,9 @@ mod l2tp {
     #[test]
     fn a_wrong_secret_is_asked_again() {
         let mut lab = Lab::new();
-        let id = lab.add(known("wrong", PASSWORD), None);
+        let id = lab.add(BTreeMap::new(), None);
+        lab.answer(id, answer("wrong"));
+        lab.answer(id, answer(PASSWORD));
         assert_eq!(lab.state(id), State::Connecting);
         lab.wait(Duration::from_secs(20));
         assert_eq!(lab.asks(), Some(Purpose::SharedSecret));
@@ -650,7 +652,9 @@ mod l2tp {
     fn old_ciphers_are_only_for_a_vpn_that_may_use_them() {
         let mut lab = Lab::new();
         lab.change(|gateway| gateway.old = true);
-        let id = lab.add(known(SECRET, PASSWORD), None);
+        let id = lab.add(BTreeMap::new(), None);
+        lab.answer(id, answer(SECRET));
+        lab.answer(id, answer(PASSWORD));
         lab.wait(Duration::from_secs(4));
         assert_eq!(lab.state(id), State::Ended);
         let Some(News::Ended { reason }) = lab.news.last() else {
@@ -668,6 +672,34 @@ mod l2tp {
         lab.everything_through(id);
         let most = usize::from(lab.engine.mtu(id).unwrap()) - 28;
         assert_eq!(lab.ask(&vec![b'x'; most]).unwrap(), GATEWAY.as_bytes());
+    }
+
+    #[test]
+    fn a_server_that_starts_and_knows_nothing_yet_is_not_the_end() {
+        let mut lab = Lab::new();
+        let id = lab.add(known(SECRET, PASSWORD), None);
+        assert_eq!(lab.state(id), State::Up);
+        lab.world.power(GATEWAY, false);
+        lab.wait(Duration::from_mins(2));
+        lab.change(|gateway| gateway.refuses = Some(14));
+        lab.world.power(GATEWAY, true);
+        lab.wait(Duration::from_mins(2));
+        assert_eq!(lab.state(id), State::Lost);
+        lab.change(|gateway| gateway.refuses = None);
+        lab.wait(Duration::from_secs(60));
+        assert_eq!(lab.state(id), State::Up);
+    }
+
+    #[test]
+    fn a_secret_that_changed_is_asked_after_some_tries() {
+        let mut lab = Lab::new();
+        let id = lab.add(known("the one from before", PASSWORD), None);
+        lab.wait(Duration::from_secs(30));
+        assert_eq!(lab.asks(), None);
+        lab.wait(Duration::from_mins(3));
+        assert_eq!(lab.asks(), Some(Purpose::SharedSecret));
+        lab.answer(id, answer(SECRET));
+        assert_eq!(lab.state(id), State::Up);
     }
 
     #[test]

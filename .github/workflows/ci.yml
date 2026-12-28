@@ -60,9 +60,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo build --release --locked --package tunnelrow-l2tp --example probe
+      - run: cargo build --release --locked --package tunnelrow-l2tp --package tunnelrow --example probe --bin tunnelrow
       - run: sudo apt-get update && sudo apt-get install -y "linux-modules-extra-$(uname -r)" && sudo modprobe -a l2tp_ppp esp4 xfrm_user
-      - run: docker run --rm --privileged --volume "$PWD:/work:ro" --workdir /work --env SERVER --env GITHUB_ACTIONS debian:trixie-slim sh -c 'live/l2tp-install "$SERVER" && live/l2tp target/release/examples/probe "$SERVER"'
+      - run: docker run --rm --privileged --volume "$PWD:/work:ro" --workdir /work --env SERVER --env GITHUB_ACTIONS debian:trixie-slim sh -c 'live/l2tp-install "$SERVER" && live/l2tp target/release/examples/probe "$SERVER" target/release/tunnelrow'
         env:
           SERVER: ${{ matrix.server }}
   gate:

@@ -21,6 +21,8 @@ const INSIDE: usize = 8 + 10 + 4;
 const PATIENCE: Duration = Duration::from_secs(45);
 /// How long the server gets to confirm that it heard the goodbye.
 const GOODBYE: Duration = Duration::from_millis(700);
+/// After so many refusals in a row the secret is another one now.
+const MOST_SECRETS: u32 = 4;
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
 const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 
@@ -36,6 +38,9 @@ pub struct Config {
     pub password: Secret,
     /// Also takes 3DES and small groups, for a server that knows nothing better.
     pub weak: bool,
+    /// It worked before with all of this. A server that starts can say for a moment that it knows no ciphers and no
+    /// secret, so a refusal is not the end then.
+    pub proven: bool,
     /// The largest packet inside, see [`Client::overhead`].
     pub mtu: u16,
 }
@@ -89,6 +94,8 @@ pub struct Client {
     check: bool,
     weak: bool,
     leaving: Option<Instant>,
+    /// How often in a row the secret was refused.
+    secrets: u32,
 }
 
 /// What a layer has to say to the one above or below it.
@@ -205,6 +212,7 @@ impl Client {
             check: false,
             weak: false,
             leaving: None,
+            secrets: 0,
         }
     }
 
@@ -340,6 +348,8 @@ impl Client {
                 }
                 Some(Step::Ppp(ppp::Event::Packet(data))) => out.push(Output::Receive(data)),
                 Some(Step::Ppp(ppp::Event::Up(given))) if self.leaving.is_none() => {
+                    self.config.proven = true;
+                    self.secrets = 0;
                     self.weak = attempt.ipsec.weak();
                     self.pause = FIRST_PAUSE;
                     self.state = State::Up(Given {
@@ -429,8 +439,16 @@ impl Client {
         self.goodbye(now, out);
         self.again = now + self.pause;
         self.pause = (self.pause * 2).min(LONGEST_PAUSE);
+        let lasts = match &fault {
+            Fault::Ipsec(ipsec::Fault::Ciphers | ipsec::Fault::Udp) => !self.config.proven,
+            Fault::Ipsec(ipsec::Fault::Secret) => {
+                self.secrets += 1;
+                !self.config.proven || self.secrets == MOST_SECRETS
+            }
+            fault => fault.lasts(),
+        };
         self.state = match &self.state {
-            _ if fault.lasts() => State::Refused(fault),
+            _ if lasts => State::Refused(fault),
             State::Up(_) | State::Lost(_) => State::Lost(fault),
             _ => State::Connecting(Some(fault)),
         };
