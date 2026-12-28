@@ -672,7 +672,7 @@ mod l2tp {
                 "ended the tunnel (L2TP, code 6) because it shuts down",
             ),
             (
-                |gateway| gateway.hangs_up(true, b"\0\x02\0\x04one \x1b[31mis there"),
+                |gateway| gateway.hangs_up(true, b"\0\x02\0\x04one \x1b[31m is there"),
                 "ended the call (L2TP, code 2, error 4) because of an error and says \"one is there\"",
             ),
             (
