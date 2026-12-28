@@ -75,6 +75,7 @@ END
     tunnelrow=/usr/local/libexec/tunnelrow
     "$tunnelrow" off --all
     sleep 1
+    is "nothing of it is left" 0 "$(ip rule | grep -c -e 5290 -e 5280 || true)"
     is "it would have been seen" yes "$([ "$(grep -c '203.0.113.9' "$wire-watches")" -gt 10 ] && echo yes)"
     ;;
 esac

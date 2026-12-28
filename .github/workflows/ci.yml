@@ -67,7 +67,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --release --locked --package tunnelrow
       - run: |
-          printf 'FROM debian:trixie-slim\nRUN apt-get update && apt-get install -y --no-install-recommends iproute2 nftables python3-minimal systemd systemd-resolved tcpdump\nCMD ["/lib/systemd/systemd"]\n' | docker build --tag boot -
+          printf 'FROM debian:trixie-slim\nRUN apt-get update && apt-get install -y --no-install-recommends iproute2 nftables python3-minimal systemd systemd-resolved tcpdump udev\nCMD ["/lib/systemd/systemd"]\n' | docker build --tag boot -
           docker run --detach --name boot --privileged --cgroupns private --tmpfs /run --tmpfs /tmp --volume "$PWD:/work:ro" boot
           sleep 5
           docker exec boot /work/live/systemd-boot before /work/target/release/tunnelrow
