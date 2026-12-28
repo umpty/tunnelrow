@@ -80,7 +80,7 @@ fn put(out: &mut Vec<u8>, kind: u16, value: &[u8]) {
     out.extend(value);
 }
 
-/// The values in a control message. `None` when it is broken, or needs something that we do not know.
+/// The values in a control message. `None` when it is broken.
 fn values(mut data: &[u8]) -> Option<Vec<(u16, &[u8])>> {
     let mut found = Vec::new();
     while !data.is_empty() {

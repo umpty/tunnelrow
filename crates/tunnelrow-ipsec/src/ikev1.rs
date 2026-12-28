@@ -96,6 +96,18 @@ pub struct Config {
     pub weak: bool,
 }
 
+impl Config {
+    fn identity(&self) -> Vec<u8> {
+        self.name.as_ref().map_or_else(
+            || address_identity(self.local, 0, 0),
+            |name| {
+                let kind = if name.contains('@') { 3 } else { 2 };
+                [&[kind, 0, 0, 0], name.as_bytes()].concat()
+            },
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Offer {
     cipher: Cipher,
@@ -359,6 +371,8 @@ struct First {
     pending: Pending,
     /// What somebody said who did not prove to be the server.
     hint: Option<Fault>,
+    /// Two different halves of the key came. One of them is forged, so silence after that says nothing about the secret.
+    meddled: bool,
     /// There is an agreement already, that this one follows.
     again: bool,
 }
@@ -644,6 +658,7 @@ impl First {
                 ..Pending::new(to, data, now, out)
             },
             hint: None,
+            meddled: false,
             again,
         }
     }
@@ -727,6 +742,7 @@ impl First {
                 ]));
                 let to = SocketAddr::new(config.server, START);
                 self.pending = Pending::new(to, data, now, out);
+                self.hint = None;
                 self.step = Step::Half(offer, half);
                 None
             }
@@ -741,13 +757,7 @@ impl First {
                 let halves = [half.public.clone(), theirs.to_vec()];
                 let nonces = [&self.nonce[..], nonce];
                 let mut fresh = Fresh::new(config, offer, &self.header, &shared, nonces, halves)?;
-                let identity = config.name.as_ref().map_or_else(
-                    || address_identity(config.local, 0, 0),
-                    |name| {
-                        let kind = if name.contains('@') { 3 } else { 2 };
-                        [&[kind, 0, 0, 0], name.as_bytes()].concat()
-                    },
-                );
+                let identity = config.identity();
                 let proof = fresh.proof(offer.hash, &self.header, &self.offer, &identity, true);
                 let mut payloads = vec![(IDENTITY, identity), (HASH, proof.to_vec())];
                 if !self.again {
@@ -761,11 +771,17 @@ impl First {
                 let data = fresh.blocks.encrypt(header, body);
                 let to = SocketAddr::new(config.server, SHARED);
                 self.pending = Pending::new(to, marked(&data), now, out);
+                self.hint = None;
                 self.step = Step::Proof(offer, Box::new(fresh));
                 None
             }
             Step::Proof(offer, fresh) => {
-                if header.flags & ENCRYPTED == 0 || header.theirs != self.header.theirs {
+                if header.theirs != self.header.theirs {
+                    return None;
+                }
+                if header.flags & ENCRYPTED == 0 {
+                    let half = find(&wire::chain(header.next, body)?, KEY)?;
+                    self.meddled |= half != fresh.halves[1];
                     return None;
                 }
                 let (plain, blocks) = fresh.blocks.decrypt(body)?;
@@ -804,6 +820,7 @@ impl First {
     /// Why it did not work, once it is clear that it does not.
     fn fault(&self) -> Fault {
         match (&self.hint, &self.step) {
+            (_, Step::Proof(..)) if self.meddled => Fault::Silent,
             (Some(hint), _) => hint.clone(),
             (None, Step::Proof(..)) => Fault::Secret,
             (None, _) => Fault::Silent,
@@ -1263,6 +1280,7 @@ impl Session {
         let (payloads, _) = agreement.checked(header, &plain, &[])?;
         let cookies = [header.ours, header.theirs].concat();
         self.hear(now);
+        let mut answered = false;
         for payload in &payloads[1..] {
             let Some(rest) = payload.body.strip_prefix(&DOMAIN) else {
                 continue;
@@ -1273,7 +1291,9 @@ impl Session {
                         continue;
                     };
                     match notice.kind {
-                        ARE_YOU_THERE if notice.spi == cookies => {
+                        // One message can ask it many times, and is answered once.
+                        ARE_YOU_THERE if notice.spi == cookies && !answered => {
+                            answered = true;
                             self.tell(I_AM, notice.data, now, out);
                         }
                         kind if kind < LAST_ERROR && self.quick.is_some() => {

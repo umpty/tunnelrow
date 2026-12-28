@@ -29,6 +29,10 @@ pub enum Fault {
     Impostor,
     #[error("the server wants to check the password in a way that is not supported")]
     Method,
+    #[error("the server proved before that it knows the password, and does not do that any more")]
+    Unproven,
+    #[error("the server starts over again and again")]
+    Restless,
     #[error("the server gives no address")]
     Address,
     #[error("the server ended the connection")]

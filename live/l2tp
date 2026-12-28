@@ -255,6 +255,7 @@ watch_wire
 got=$(try eva ping=10.255.255.0 seconds=12)
 has "connects with MS-CHAPv2" "$up" "$got"
 has "the DNS server came along" "dns: [10.20.12.53]" "$got"
+has "the server proved the password too" "mutual: true" "$got"
 has "it is not called weak" "weak=false" "$got"
 has "pings of every size come back" yes "$(answered 20 <<< "$got")"
 has "only IPsec was on the wire" 0 "$(others)"
@@ -331,7 +332,13 @@ has "the server makes new ones without losing a packet" yes "$(answered 150 <<< 
 has "the connection stays" 1 "$(grep -c 'Up(' <<< "$got")"
 
 echo "== another way to prove the password"
+try eva seconds=70 > "$work/less" &
+less=$!
+sleep 6
 begin "$middle" "$middleesp" "refuse-chap refuse-mschap refuse-mschap-v2 require-pap"
+wait "$less"
+has "a server that proved it cannot ask for the password itself" "Lost(Unproven)" "$(cat "$work/less")"
+has "and it does not get it" 1 "$(grep -c 'Up(' "$work/less")"
 has "PAP" "$up" "$(try eva seconds=6)"
 begin "$middle" "$middleesp" "refuse-pap refuse-mschap refuse-mschap-v2 require-chap"
 has "CHAP" "$up" "$(try eva seconds=6)"

@@ -93,9 +93,9 @@ A private network that the machine is in does not win from the same network of a
 | Traffic | A server that sends on to other servers | Server to machine | Holes in the firewall for any address | Two public addresses besides those of the profile, never for the DNS, and only for the user that speaks the protocol |
 | The machine | A VPN server | Server to machine | Connections to services here, answers that nobody asked for, broken packets | Only answers to known flows, of the VPN that was asked. Every length is checked. Limits on flows and pieces |
 | Keys | Files, logs, messages | Root to user | Reading them | One file for root. The types hide themselves. Values of keys are never in a message |
+| Passwords | A server that only pretends | Server to machine | Asking for the password in the open | Only inside IPsec, after both sides proved the shared secret. With MS-CHAPv2 the server proves the password too, and once it did it cannot ask for less until the VPN is switched off. Without it `status` says so. A wrong password is never sent again by itself |
+| Traffic | An L2TP server | Server to machine | Taking the traffic or the questions of another VPN, or letting its own out | Networks and domains come only from the user. The address and the DNS server count only inside this VPN. A server that names no DNS server any more does not change where questions go |
 | The program | Its own file | User to root | Replacing what root runs | `service install` copies it to a place that only root can write |
-
-| Passwords | A server that only pretends | Server to machine | Asking for the password in the open | Only inside IPsec, after both sides proved the shared secret. With MS-CHAPv2 the server proves the password too. A wrong password is never sent again by itself |
 
 Out of scope: somebody who is root already, a VPN service that looks at its own traffic, and hiding that a VPN is used.
 

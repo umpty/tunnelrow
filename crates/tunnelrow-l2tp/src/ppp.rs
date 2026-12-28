@@ -37,6 +37,8 @@ pub(crate) const SMALLEST: u16 = 576;
 pub(crate) struct Login {
     pub(crate) user: String,
     pub(crate) password: Secret,
+    /// The server proved before that it knows the password, so it has to do that again.
+    pub(crate) mutual: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +77,8 @@ pub(crate) struct Given {
     pub(crate) dns: Vec<Ipv4Addr>,
     /// The largest packet that the server takes.
     pub(crate) most: u16,
+    /// The server proved that it knows the password.
+    pub(crate) mutual: bool,
 }
 
 pub(crate) enum Event {
@@ -367,6 +371,7 @@ impl Ppp {
                 address,
                 dns,
                 most: self.most,
+                mutual: self.method == Method::Microsoft,
             }),
             None => Event::Down(Fault::Address),
         });
@@ -396,7 +401,7 @@ impl Ppp {
             END => {
                 events.push(Event::Send(frame(LINK, &message(ENDED, id, &[]))));
                 let fault = match self.stage {
-                    Stage::Proof if self.method != Method::None => Fault::Password,
+                    Stage::Proof if self.said.is_some() => Fault::Password,
                     _ => Fault::Ended,
                 };
                 events.push(Event::Down(fault));
@@ -447,10 +452,19 @@ impl Ppp {
         } else if !better.is_empty() {
             self.link.corrections += 1;
             if self.link.corrections >= CORRECTIONS {
-                events.push(Event::Down(Fault::Method));
+                let method = better.iter().any(|(kind, _)| *kind == 3);
+                events.push(Event::Down(if method {
+                    Fault::Method
+                } else {
+                    Fault::Ended
+                }));
                 return;
             }
             message(NAK, id, &list(&better))
+        } else if self.login.mutual && method != Method::Microsoft {
+            // Whoever knows the shared secret could ask for the password in plain text.
+            events.push(Event::Down(Fault::Unproven));
+            return;
         } else {
             self.link.theirs = true;
             self.method = method;
@@ -504,14 +518,13 @@ impl Ppp {
             }
             // The codes are those of a request and its answers, moved by one.
             NAK if self.method == Method::Microsoft => {
-                let proven = self
-                    .proof
-                    .take()
-                    .is_some_and(|proof| password::proven(body, &proof.expected));
-                if proven {
-                    self.said_yes(now, events);
-                } else if self.stage == Stage::Proof {
-                    events.push(Event::Down(Fault::Impostor));
+                match self.proof.take() {
+                    Some(proof) if password::proven(body, &proof.expected) => {
+                        self.said_yes(now, events);
+                    }
+                    // The same answer once more.
+                    None if self.stage != Stage::Proof => {}
+                    _ => events.push(Event::Down(Fault::Impostor)),
                 }
             }
             NAK if self.said.is_some() => self.said_yes(now, events),
@@ -604,6 +617,7 @@ mod tests {
             let login = Login {
                 user: "eva".to_owned(),
                 password: Secret::new(b"pw".to_vec()),
+                mutual: false,
             };
             let (now, mut events) = (Instant::now(), Vec::new());
             let ppp = Ppp::new(login, SMALL, now, &mut events);
@@ -696,6 +710,7 @@ mod tests {
         assert_eq!(given.address, Ipv4Addr::new(10, 20, 12, 5));
         assert_eq!(given.dns, [Ipv4Addr::new(10, 20, 12, 53)]);
         assert_eq!(given.most, 1400);
+        assert!(!given.mutual);
         assert_eq!(talk.ppp.packet(b"x").unwrap(), [0xff, 3, 0, 0x21, b'x']);
         for packet in [&[0x21, b'y'][..], &[0xff, 3, 0, 0x21, b'y']] {
             talk.raw(packet);
@@ -747,6 +762,47 @@ mod tests {
         talk.agree(BOTH);
         talk.say(CHAP, NAK, 1, b"S=");
         assert_eq!(talk.fault(), Some(&Fault::Impostor));
+    }
+
+    #[test]
+    fn a_server_that_proved_itself_cannot_ask_for_less() {
+        for method in [PLAIN, HASHED, &[]] {
+            let mut talk = Scene::new();
+            talk.ppp.login.mutual = true;
+            assert_eq!(talk.say(LINK, REQUEST, 1, method).len(), 0);
+            assert_eq!(talk.fault(), Some(&Fault::Unproven));
+            let id = talk.ppp.link.id;
+            assert_eq!(talk.say(LINK, ACK, id, &[]).len(), 0);
+        }
+        let mut talk = Scene::new();
+        talk.ppp.login.mutual = true;
+        talk.agree(BOTH);
+        let challenge = [&[16], &[7; 16][..]].concat();
+        assert_eq!(talk.say(CHAP, REQUEST, 1, &challenge).len(), 1);
+        let expected = talk.ppp.proof.as_ref().unwrap().expected.clone();
+        let expected = format!("S={expected}");
+        talk.say(CHAP, NAK, 1, expected.as_bytes());
+        talk.addresses();
+        assert!(matches!(talk.heard.last(), Some(Event::Up(given)) if given.mutual));
+        // The same answer again is nothing new, and a wrong one to a new challenge is.
+        talk.say(CHAP, NAK, 1, expected.as_bytes());
+        assert_eq!(talk.fault(), None);
+        talk.say(CHAP, REQUEST, 2, &challenge);
+        talk.say(CHAP, NAK, 2, b"S=1");
+        assert_eq!(talk.fault(), Some(&Fault::Impostor));
+    }
+
+    #[test]
+    fn an_end_before_the_password_says_nothing_about_it() {
+        let mut talk = Scene::new();
+        talk.agree(BOTH);
+        talk.say(LINK, END, 1, &[]);
+        assert_eq!(talk.fault(), Some(&Fault::Ended));
+        let mut talk = Scene::new();
+        talk.agree(BOTH);
+        talk.say(CHAP, REQUEST, 1, &[&[16], &[7; 16][..]].concat());
+        talk.say(LINK, END, 1, &[]);
+        assert_eq!(talk.fault(), Some(&Fault::Password));
     }
 
     #[test]

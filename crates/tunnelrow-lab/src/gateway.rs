@@ -55,8 +55,9 @@ struct Call {
 }
 
 pub struct Gateway {
-    address: Ipv4Addr,
-    dns: Ipv4Addr,
+    /// What it hands out.
+    pub address: Ipv4Addr,
+    pub dns: Ipv4Addr,
     offer: Vec<u8>,
     keys: Keys,
     quick: Option<Quick>,
@@ -167,12 +168,12 @@ impl Gateway {
     }
 
     /// Something that the server says by itself.
-    fn inform(&mut self, kind: u8, body: Vec<u8>) -> Vec<u8> {
+    fn inform(&mut self, said: &[(u8, Vec<u8>)]) -> Vec<u8> {
         let message = u32::from_be_bytes(*random::<4>());
-        let payloads = wire::build(&[(kind, body)]);
+        let payloads = wire::build(said);
         let check = HASH.keyed(&self.keys.prove, &[&message.to_be_bytes(), &payloads]);
         let mut whole = wire::build(&[(8, check.to_vec())]);
-        whole[0] = kind;
+        whole[0] = said[0].0;
         whole.extend(payloads);
         let mut header = self.agreed.expect("it is connected");
         (header.exchange, header.message, header.next) = (5, message, 8);
@@ -190,8 +191,8 @@ impl Gateway {
         self.closed = None;
     }
 
-    /// Asks the client whether it is there.
-    pub fn are_you_there(&mut self) -> Said {
+    /// Asks the client whether it is there, so many times in one message.
+    pub fn are_you_there(&mut self, times: usize) -> Said {
         let body = [
             &DOMAIN[..],
             &[1, 16, 0x8d, 0x28],
@@ -199,7 +200,7 @@ impl Gateway {
             &[0, 0, 0, 9],
         ]
         .concat();
-        let data = self.inform(11, body);
+        let data = self.inform(&vec![(11, body); times]);
         Said {
             datagrams: vec![(4500, data)],
             packets: Vec::new(),
@@ -214,7 +215,7 @@ impl Gateway {
             let spi = self.pair.as_ref().map_or(0, Pair::ours);
             [&DOMAIN[..], &[3, 4, 0, 1], &spi.to_be_bytes()].concat()
         };
-        let data = self.inform(12, body);
+        let data = self.inform(&[(12, body)]);
         Said {
             datagrams: vec![(4500, data)],
             packets: Vec::new(),
@@ -298,7 +299,7 @@ impl Gateway {
         self.questions += 1;
         let mut answer = notice;
         answer[7] = 0x29;
-        let answer = self.inform(11, answer);
+        let answer = self.inform(&[(11, answer)]);
         Some(answer[4..].to_vec())
     }
 
@@ -477,7 +478,7 @@ impl Gateway {
         let payloads = wire::chain(8, &plain)?;
         if self.strict && body(&payloads, 5)?[2..4] != 1701_u16.to_be_bytes() {
             let refused = [&DOMAIN[..], &[3, 0, 0, 18]].concat();
-            return Some(self.inform(11, refused)[4..].to_vec());
+            return Some(self.inform(&[(11, refused)])[4..].to_vec());
         }
         let (offer, nonce) = (body(&payloads, 1)?, body(&payloads, 10)?);
         let mut chosen = {
@@ -649,6 +650,35 @@ impl Gateway {
             _ => {}
         }
         Some(())
+    }
+
+    /// Says anything at all inside PPP.
+    pub fn says(&mut self, protocol: u16, code: u8, id: u8, data: &[u8]) -> Said {
+        let mut said = Said::default();
+        self.message(protocol, code, id, data, &mut said);
+        said
+    }
+
+    /// Bytes without any sense, with the right keys: in L2TP, in its control messages, in PPP or in IKE.
+    pub fn babbles(&mut self, place: u8, data: &[u8]) -> Said {
+        let mut said = Said::default();
+        let to = self.call.theirs;
+        match place {
+            0 => self.protect(data, &mut said),
+            1 => {
+                let number = self.call.next.to_be_bytes();
+                let head = [&[0x88, 2], &to[..2], &[0, 0], &number, &[0, 4]].concat();
+                self.protect(&[&head, data].concat(), &mut said);
+            }
+            2 => self.protect(&[&[0, 2], &to[..], data].concat(), &mut said),
+            _ => {
+                let kind = 11 + (place & 1);
+                let body = [&DOMAIN[..], data].concat();
+                let data = self.inform(&[(kind, body)]);
+                said.datagrams.push((4500, data));
+            }
+        }
+        said
     }
 
     /// Sends a packet into the VPN.

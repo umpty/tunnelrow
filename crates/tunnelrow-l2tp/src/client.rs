@@ -23,6 +23,11 @@ const PATIENCE: Duration = Duration::from_secs(45);
 const GOODBYE: Duration = Duration::from_millis(700);
 /// After so many refusals in a row the secret is another one now.
 const MOST_SECRETS: u32 = 4;
+/// Nobody proves a refusal of the ciphers, so one that may be forged is not the end.
+const MOST_REFUSALS: u32 = 2;
+/// A server that connects more often than this in a minute gets a long pause.
+const MOST_UPS: u32 = 6;
+const MINUTE: Duration = Duration::from_mins(1);
 const FIRST_PAUSE: Duration = Duration::from_secs(1);
 const LONGEST_PAUSE: Duration = Duration::from_secs(30);
 
@@ -61,6 +66,8 @@ pub struct Given {
     pub address: Ipv4Addr,
     pub dns: Vec<Ipv4Addr>,
     pub mtu: u16,
+    /// The server proved that it knows the password. If not, whoever knows the shared secret can pretend to be it.
+    pub mutual: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,8 +101,12 @@ pub struct Client {
     check: bool,
     weak: bool,
     leaving: Option<Instant>,
-    /// How often in a row the secret was refused.
+    /// How often in a row the secret was refused, and the ciphers.
     secrets: u32,
+    refusals: u32,
+    /// How often it came up since then.
+    ups: (Instant, u32),
+    mutual: bool,
 }
 
 /// What a layer has to say to the one above or below it.
@@ -213,6 +224,9 @@ impl Client {
             weak: false,
             leaving: None,
             secrets: 0,
+            refusals: 0,
+            ups: (now, 0),
+            mutual: false,
         }
     }
 
@@ -333,6 +347,7 @@ impl Client {
                     let login = Login {
                         user: self.config.user.clone(),
                         password: self.config.password.clone(),
+                        mutual: self.mutual,
                     };
                     attempt.ppp = Some(Ppp::new(login, self.config.mtu, now, &mut ppp));
                 }
@@ -348,7 +363,17 @@ impl Client {
                 }
                 Some(Step::Ppp(ppp::Event::Packet(data))) => out.push(Output::Receive(data)),
                 Some(Step::Ppp(ppp::Event::Up(given))) if self.leaving.is_none() => {
+                    if now.duration_since(self.ups.0) >= MINUTE {
+                        self.ups = (now, 0);
+                    }
+                    self.ups.1 += 1;
+                    if self.ups.1 > MOST_UPS {
+                        self.ups = (now, 0);
+                        self.pause = LONGEST_PAUSE;
+                        return self.broken(Fault::Restless, now, out);
+                    }
                     self.config.proven = true;
+                    self.mutual = given.mutual;
                     self.secrets = 0;
                     self.weak = attempt.ipsec.weak();
                     self.pause = FIRST_PAUSE;
@@ -356,6 +381,7 @@ impl Client {
                         address: given.address,
                         dns: given.dns,
                         mtu: given.most.min(self.config.mtu).max(ppp::SMALLEST),
+                        mutual: given.mutual,
                     });
                 }
                 Some(Step::Ppp(ppp::Event::Up(_))) => {}
@@ -439,11 +465,16 @@ impl Client {
         self.goodbye(now, out);
         self.again = now + self.pause;
         self.pause = (self.pause * 2).min(LONGEST_PAUSE);
+        let refused = matches!(
+            fault,
+            Fault::Ipsec(ipsec::Fault::Ciphers | ipsec::Fault::Udp)
+        );
+        self.refusals = if refused { self.refusals + 1 } else { 0 };
         let lasts = match &fault {
-            Fault::Ipsec(ipsec::Fault::Ciphers | ipsec::Fault::Udp) => !self.config.proven,
+            _ if refused => !self.config.proven && self.refusals >= MOST_REFUSALS,
             Fault::Ipsec(ipsec::Fault::Secret) => {
                 self.secrets += 1;
-                !self.config.proven || self.secrets == MOST_SECRETS
+                !self.config.proven || self.secrets >= MOST_SECRETS
             }
             fault => fault.lasts(),
         };
