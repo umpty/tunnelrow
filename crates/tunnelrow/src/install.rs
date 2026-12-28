@@ -51,9 +51,8 @@ fn start() -> anyhow::Result<()> {
         .context("the service could not be started")
 }
 
-/// It comes back with the machine, unless it is taken away `for_good`.
 #[cfg(target_os = "macos")]
-fn stop(_for_good: bool) -> anyhow::Result<()> {
+fn stop() -> anyhow::Result<()> {
     if run("launchctl", &["print", LABEL], None).is_err() {
         return Ok(());
     }
@@ -76,22 +75,26 @@ fn start() -> anyhow::Result<()> {
         .context("the service could not be started")
 }
 
-/// It comes back with the machine, unless it is taken away `for_good`.
 #[cfg(not(target_os = "macos"))]
-fn stop(for_good: bool) -> anyhow::Result<()> {
+fn stop() -> anyhow::Result<()> {
     if !Path::new("/run/systemd/system").exists() {
         return Ok(());
     }
     // Also one whose description is gone: systemd still knows it. It fails when it knows nothing.
     let stopped = run("systemctl", &["stop", UNIT], None);
-    if for_good && Path::new(places::SERVICE).exists() {
-        run("systemctl", &["disable", UNIT], None)?;
-    }
     if run("systemctl", &["is-active", "--quiet", UNIT], None).is_ok() {
         stopped?;
         bail!("the service did not stop");
     }
     Ok(())
+}
+
+/// Takes back that it starts with the machine. A description that is damaged is no reason to leave anything else.
+fn forget_start() {
+    #[cfg(not(target_os = "macos"))]
+    if run("systemctl", &["disable", UNIT], None).is_err() {
+        let _ = remove(&Path::new("/etc/systemd/system/multi-user.target.wants").join(UNIT));
+    }
 }
 
 fn wait(problem: &str, done: impl Fn() -> bool) -> anyhow::Result<()> {
@@ -214,7 +217,7 @@ fn put(owner: u32, files: &[(Option<PathBuf>, &Path)]) -> anyhow::Result<()> {
         }
     }
     let was_there = files.iter().all(|(_, path)| before(path).exists());
-    let started = stop(false).and_then(|()| {
+    let started = stop().and_then(|()| {
         for (next, path) in files {
             if let Some(next) = next {
                 fs::rename(next, path)?;
@@ -226,7 +229,7 @@ fn put(owner: u32, files: &[(Option<PathBuf>, &Path)]) -> anyhow::Result<()> {
     if !was_there {
         return Err(problem);
     }
-    let again = stop(false).and_then(|()| {
+    let again = stop().and_then(|()| {
         for (_, path) in files {
             fs::rename(before(path), path)?;
         }
@@ -272,7 +275,7 @@ fn give_back() -> anyhow::Result<()> {
 /// can repair the rest.
 pub(crate) fn uninstall(forget: bool) -> anyhow::Result<()> {
     root()?;
-    stop(true)?;
+    stop()?;
     give_back().context("nothing was removed, because the network is not as it was")?;
     if forget {
         let state = places::state();
@@ -292,9 +295,12 @@ pub(crate) fn uninstall(forget: bool) -> anyhow::Result<()> {
     remove(&journal)?;
     // Empty by now, and gone with the next start of the machine anyway.
     let _ = fs::remove_dir(places::run());
+    forget_start();
     for path in [places::SERVICE, places::PROGRAM] {
         remove(Path::new(path))?;
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = run("systemctl", &["daemon-reload"], None);
     Ok(())
 }
 
@@ -305,7 +311,7 @@ pub(crate) fn repair() -> anyhow::Result<()> {
     if tunnelrow_client::service::status().is_ok() {
         bail!("the service runs and takes care of the network itself. Use: tunnelrow off --all");
     }
-    let stopped = stop(false);
+    let stopped = stop();
     give_back()?;
     stopped
 }
@@ -314,7 +320,7 @@ pub(crate) fn repair() -> anyhow::Result<()> {
 /// off, and the network is as it was.
 pub(crate) fn open() -> anyhow::Result<()> {
     root()?;
-    let stopped = stop(false);
+    let stopped = stop();
     give_back()?;
     stopped?;
     if let Ok(mut store) = Store::open(places::state()) {
