@@ -9,8 +9,16 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
-/// Larger than any packet, with room for an offer of the largest size.
+/// Room for an offer of the largest size, and for what a process starts with.
 const LONGEST: usize = 1 << 20;
+/// A packet or a datagram with an address in front.
+const LONGEST_PACKET: usize = (1 << 16) + 32;
+const LONGEST_ABOUT: usize = 256;
+/// More is not true of any protocol. What it says takes room away from packets, also from those of a VPN inside it.
+const MOST_OVERHEAD: u16 = 300;
+const MOST_STEP: u16 = 64;
+/// What a message costs besides its bytes, so that many small ones count as well.
+const COST: usize = 2048;
 
 /// What the service says to the other process.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +38,8 @@ pub enum Order {
 /// What comes back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
+    /// It has given up its rights. Before this it gets nothing that is worth stealing.
+    Ready,
     Send {
         to: SocketAddr,
         data: Vec<u8>,
@@ -120,7 +130,10 @@ fn write(out: &mut impl Write, kind: u8, parts: &[&[u8]]) -> io::Result<()> {
     out.write_all(&message)
 }
 
-fn read(from: &mut impl Read) -> io::Result<(u8, Zeroizing<Vec<u8>>)> {
+fn read(
+    from: &mut impl Read,
+    longest: impl Fn(u8) -> usize,
+) -> io::Result<(u8, Zeroizing<Vec<u8>>)> {
     let mut length = [0; 4];
     from.read_exact(&mut length)?;
     let length = u32::from_be_bytes(length) as usize;
@@ -129,6 +142,9 @@ fn read(from: &mut impl Read) -> io::Result<(u8, Zeroizing<Vec<u8>>)> {
     }
     let mut kind = [0];
     from.read_exact(&mut kind)?;
+    if length > longest(kind[0]) {
+        return Err(ErrorKind::InvalidData.into());
+    }
     let mut data = Zeroizing::new(vec![0; length - 1]);
     from.read_exact(&mut data)?;
     Ok((kind[0], data))
@@ -144,7 +160,7 @@ pub fn write_value(out: &mut impl Write, value: &impl Serialize) -> io::Result<(
 }
 
 pub fn read_value<T: for<'a> Deserialize<'a>>(from: &mut impl Read) -> io::Result<T> {
-    let (kind, data) = read(from)?;
+    let (kind, data) = read(from, |_| LONGEST)?;
     if kind != 0 {
         return Err(ErrorKind::InvalidData.into());
     }
@@ -152,6 +168,14 @@ pub fn read_value<T: for<'a> Deserialize<'a>>(from: &mut impl Read) -> io::Resul
 }
 
 impl Order {
+    /// How much room it takes while it waits.
+    pub fn cost(&self) -> usize {
+        COST + match self {
+            Self::Packet(data) | Self::Far { data, .. } => data.len(),
+            _ => 0,
+        }
+    }
+
     pub fn write(&self, out: &mut impl Write) -> io::Result<()> {
         match self {
             Self::Packet(packet) => write(out, 1, &[packet]),
@@ -168,7 +192,7 @@ impl Order {
     }
 
     pub fn read(from: &mut impl Read) -> io::Result<Self> {
-        let (kind, data) = read(from)?;
+        let (kind, data) = read(from, |_| LONGEST)?;
         Ok(match kind {
             1 => Self::Packet(data.to_vec()),
             2 => {
@@ -209,6 +233,19 @@ impl Order {
 }
 
 impl Reply {
+    /// How much room it takes while it waits.
+    pub fn cost(&self) -> usize {
+        COST + match self {
+            Self::Send { data, .. } | Self::Receive(data) => data.len(),
+            _ => 0,
+        }
+    }
+
+    /// True for what makes the service look at the whole, and so may not come all the time.
+    pub fn is_heavy(&self) -> bool {
+        matches!(self, Self::Tell(_) | Self::About(_))
+    }
+
     /// What an action looks like for the service. An adapter in a process of its own has nothing to hand on.
     pub fn from_action(action: Action) -> Option<Self> {
         match action {
@@ -230,11 +267,16 @@ impl Reply {
             Self::Tell(news) => write(out, 3, &[&json(news)?]),
             Self::About(about) => write(out, 4, &[&json(about)?]),
             Self::Bye => write(out, 5, &[]),
+            Self::Ready => write(out, 6, &[]),
         }
     }
 
     pub fn read(from: &mut impl Read) -> io::Result<Self> {
-        let (kind, data) = read(from)?;
+        let (kind, data) = read(from, |kind| match kind {
+            1 | 2 => LONGEST_PACKET,
+            3 => LONGEST,
+            _ => LONGEST_ABOUT,
+        })?;
         Ok(match kind {
             1 => {
                 let (to, data) = cut(&data).ok_or(ErrorKind::InvalidData)?;
@@ -247,6 +289,7 @@ impl Reply {
             3 => Self::Tell(serde_json::from_slice(&data)?),
             4 => Self::About(serde_json::from_slice(&data)?),
             5 => Self::Bye,
+            6 => Self::Ready,
             _ => return Err(ErrorKind::InvalidData.into()),
         })
     }
@@ -304,14 +347,13 @@ impl Adapter for Apart {
     }
 
     fn step(&self) -> u16 {
-        self.about.step.max(1)
+        self.about.step
     }
 
     fn health(&self, now: Instant) -> Health {
-        let agreed = self
-            .about
-            .agreed
-            .map(|agreed| Duration::from_secs(agreed) + now.duration_since(self.since));
+        let agreed = self.about.agreed.map(|agreed| {
+            Duration::from_secs(agreed).saturating_add(now.duration_since(self.since))
+        });
         Health {
             state: self.about.state,
             agreed,
@@ -327,7 +369,11 @@ impl Adapter for Apart {
     }
 
     fn learn(&mut self, about: About, now: Instant) {
-        self.about = about;
+        self.about = About {
+            overhead: about.overhead.min(MOST_OVERHEAD),
+            step: about.step.clamp(1, MOST_STEP),
+            ..about
+        };
         self.since = now;
     }
 
@@ -376,6 +422,7 @@ mod tests {
             step: 1,
         };
         let replies = [
+            Reply::Ready,
             Reply::Send {
                 to: "192.0.2.1:9".parse().unwrap(),
                 data: vec![0; 1400],
@@ -394,6 +441,43 @@ mod tests {
             assert_eq!(Reply::read(&mut wire).unwrap(), reply);
         }
         assert!(Reply::read(&mut wire).is_err());
+    }
+
+    #[test]
+    fn a_message_has_a_size_that_fits_what_it_is() {
+        for (kind, length) in [(1, LONGEST_PACKET), (2, LONGEST_PACKET), (4, LONGEST_ABOUT)] {
+            let mut wire = Vec::new();
+            write(&mut wire, kind, &[&vec![0; length + 1]]).unwrap();
+            // Refused before the room for it is taken.
+            assert_eq!(
+                Reply::read(&mut &wire[..5]).unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+        }
+        assert_eq!(
+            Reply::read(&mut &[255; 5][..]).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn numbers_that_cannot_be_do_no_harm() {
+        let now = Instant::now();
+        let mut apart = Apart::new(Vec::new(), now);
+        for (agreed, overhead, step) in [(u64::MAX, u16::MAX, u16::MAX), (0, 0, 0)] {
+            let agreed = Some(agreed);
+            apart.learn(
+                About {
+                    state: State::Up,
+                    agreed,
+                    overhead,
+                    step,
+                },
+                now,
+            );
+            assert!(apart.health(now + Duration::from_secs(9)).agreed.is_some());
+            assert!(apart.overhead() <= MOST_OVERHEAD && (1..=MOST_STEP).contains(&apart.step()));
+        }
     }
 
     proptest! {

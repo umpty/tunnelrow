@@ -167,7 +167,16 @@ pub(crate) enum ServiceOrder {
     Repair,
     /// Speaks with the server of one VPN, without rights. The service does this
     #[command(hide = true)]
-    Speak,
+    Speak {
+        #[arg(long)]
+        user: u32,
+    },
+    /// Ends what is left of such a process. The service does this
+    #[command(hide = true)]
+    End {
+        #[arg(long)]
+        user: u32,
+    },
     /// Stop the service, switch every VPN off, and let all traffic go directly
     Open,
     /// Run it here. The system does this

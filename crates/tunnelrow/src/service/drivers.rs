@@ -2,14 +2,13 @@
 
 use super::apart::{Apart as Process, Beginning, Stream};
 use super::{
-    Arc, AtomicBool, BTreeMap, Event, Id, Instant, IpAddr, Kind, Name, Ordering, Out as Way,
-    Secrets, Service, SocketAddr, State, SyncSender, WireGuard, socket, threads, wireguard_index,
+    Arc, AtomicBool, Event, Id, Instant, IpAddr, Kind, Name, Ordering, Out as Way, Secrets,
+    Service, SocketAddr, State, SyncSender, WireGuard, socket, threads, wireguard_index,
 };
 use ipnet::IpNet;
 use std::collections::BTreeSet;
 use std::io;
 use std::net::{TcpStream, UdpSocket};
-use std::os::fd::BorrowedFd;
 use std::sync::mpsc::{RecvTimeoutError, TrySendError, sync_channel};
 use std::time::Duration;
 use tunnelrow_core::adapter::{Action, Adapter};
@@ -64,13 +63,12 @@ impl Hands {
         false
     }
 
-    fn way(&self, server: Option<Server>, adopted: bool) -> io::Result<Way> {
+    fn way(&self, server: Option<Server>) -> io::Result<Way> {
         let gone = || io::Error::from(io::ErrorKind::ConnectionAborted);
         let (reply, answer) = sync_channel(1);
         let sent = self.send(Event::Open {
             turn: self.turn,
             server,
-            adopted,
             reply,
         });
         while sent && self.alive.load(Ordering::Relaxed) {
@@ -93,7 +91,7 @@ impl Outside for Hands {
     fn udp(&self, server: SocketAddr) -> io::Result<UdpSocket> {
         let protocol = Protocol::Udp;
         let address = server;
-        let way = self.way(Some(Server { address, protocol }), false)?;
+        let way = self.way(Some(Server { address, protocol }))?;
         let socket = socket::outside(server, &way.interface)?;
         socket.connect(server)?;
         Ok(socket)
@@ -102,31 +100,26 @@ impl Outside for Hands {
     fn tcp(&self, server: SocketAddr, patience: Duration) -> io::Result<TcpStream> {
         let protocol = Protocol::Tcp;
         let address = server;
-        let way = self.way(Some(Server { address, protocol }), false)?;
+        let way = self.way(Some(Server { address, protocol }))?;
         socket::connect(server, &way.interface, patience)
     }
 
-    fn adopt(&self, socket: BorrowedFd<'_>, server: Server) -> io::Result<()> {
-        let way = self.way(Some(server), true)?;
-        socket::adopt(socket, &way.interface, server.address.is_ipv6())
-    }
-
     fn look_up(&self, name: &Domain) -> io::Result<Vec<IpAddr>> {
-        let way = self.way(None, false)?;
+        let way = self.way(None)?;
         threads::ask_outside(name, &way).map_err(io::Error::other)
     }
 }
 
 /// Whether a driver may have a way out to this server. Each is a hole in the guard, and the address can come from a
 /// server that means harm.
-fn may_open(known: &[Option<SocketAddr>], opened: &BTreeMap<Server, bool>, server: Server) -> bool {
+fn may_open(known: &[Option<SocketAddr>], opened: &BTreeSet<Server>, server: Server) -> bool {
     let ip = server.address.ip();
     let of_profile = |ip: IpAddr| known.iter().flatten().any(|known| known.ip() == ip);
-    if of_profile(ip) || opened.keys().any(|open| open.address.ip() == ip) {
+    if of_profile(ip) || opened.iter().any(|open| open.address.ip() == ip) {
         return opened.len() < known.len() + 2 * MOST_OTHERS + 4;
     }
     let others: BTreeSet<IpAddr> = opened
-        .keys()
+        .iter()
         .map(|open| open.address.ip())
         .filter(|ip| !of_profile(*ip))
         .collect();
@@ -170,6 +163,13 @@ impl Service {
             }),
             (Kind::WireGuard(_) | Kind::OpenVpn(_), _) => {
                 Err("its keys are gone. Import it again".to_owned())
+            }
+            #[cfg(feature = "made-up")]
+            (Kind::MadeUp(made_up), Some(secrets)) if made_up.user.starts_with("hostile") => {
+                Ok(Speaker::Apart {
+                    secrets,
+                    over_tcp: false,
+                })
             }
             #[cfg(feature = "made-up")]
             (Kind::MadeUp(_), _) => Ok(Speaker::Driver(Box::new(tunnelrow_lab::made_up::MadeUp))),
@@ -222,7 +222,7 @@ impl Service {
     pub(super) fn part(
         &mut self,
         name: &Name,
-        beginning: &Beginning,
+        beginning: Beginning,
         over_tcp: bool,
         via: Option<Id>,
     ) -> Result<(), String> {
@@ -270,7 +270,7 @@ impl Service {
                     .perform(id, Action::Send { to, data }, now, &mut output);
             }
             Reply::Receive(packet) => self.engine.handed(id, packet, now, &mut output),
-            Reply::Tell(News::Packet(_)) | Reply::Bye => {}
+            Reply::Tell(News::Packet(_)) | Reply::Ready | Reply::Bye => {}
             Reply::Tell(news) => self.heard(&name, news),
             Reply::About(about) => {
                 self.engine.learn(id, about, now);
@@ -339,7 +339,7 @@ impl Service {
         Ok(())
     }
 
-    fn turned(&self, turn: u64) -> Option<Name> {
+    pub(super) fn turned(&self, turn: u64) -> Option<Name> {
         self.nodes
             .iter()
             .find(|(_, node)| node.turn == turn && (node.running.is_some() || node.apart.is_some()))
@@ -347,13 +347,7 @@ impl Service {
     }
 
     /// Lets the firewall and the routes know a server before a driver talks to it.
-    pub(super) fn open(
-        &mut self,
-        turn: u64,
-        server: Option<Server>,
-        adopted: bool,
-        reply: &SyncSender<Way>,
-    ) {
+    pub(super) fn open(&mut self, turn: u64, server: Option<Server>, reply: &SyncSender<Way>) {
         let Some(name) = self.turned(turn) else {
             return;
         };
@@ -369,8 +363,7 @@ impl Service {
                 // Without an answer the driver hears that it may not.
                 return;
             }
-            let before = node.opened.insert(server, adopted);
-            if before != Some(adopted)
+            if node.opened.insert(server)
                 && let Err(problem) = self.arrange()
             {
                 self.log(&problem);
@@ -439,7 +432,7 @@ impl Service {
     }
 
     fn heard(&mut self, name: &Name, news: News) {
-        match news {
+        match news.checked() {
             News::Packet(packet) => {
                 let mut output = Vec::new();
                 if let Some(id) = self.nodes.get(name).and_then(|node| node.id) {
@@ -447,21 +440,20 @@ impl Service {
                 }
                 self.send(output);
             }
-            News::Offer(offer) => {
-                if let Err(problem) = self.offered(name, offer) {
-                    self.end(
-                        name,
-                        &format!("the server hands out what cannot be: {problem}"),
-                    );
-                }
-            }
+            News::Offer(offer) => self.take_offer(name, offer),
             News::Connecting => {
                 if let Some(node) = self.nodes.get_mut(name) {
                     node.asked = None;
+                    node.problem = None;
                 }
                 self.state(name, State::Connecting);
             }
-            News::Lost => self.state(name, State::Lost),
+            News::Lost { reason } => {
+                self.state(name, State::Lost);
+                if let Some(node) = self.nodes.get_mut(name) {
+                    node.problem = reason;
+                }
+            }
             News::Ask(question) => match question.checked() {
                 Ok(question) => {
                     self.turn += 1;
@@ -483,6 +475,43 @@ impl Service {
                 }
             }
             News::Ended { reason } => self.end(name, &reason),
+        }
+    }
+
+    /// An offer changes routes and the firewall, which takes long when it is a large one. A server that sends one after
+    /// the other gets a tenth of the time, and only its last one counts.
+    fn take_offer(&mut self, name: &Name, offer: Offer) {
+        let began = Instant::now();
+        let Some(node) = self.nodes.get_mut(name) else {
+            return;
+        };
+        if began < node.calm {
+            node.waiting = Some(offer);
+            return;
+        }
+        node.waiting = None;
+        if let Err(problem) = self.offered(name, offer) {
+            self.end(
+                name,
+                &format!("the server hands out what cannot be: {problem}"),
+            );
+        }
+        if let Some(node) = self.nodes.get_mut(name) {
+            node.calm = Instant::now() + began.elapsed() * 9;
+        }
+    }
+
+    /// Takes the offers that had to wait.
+    pub(super) fn take_waiting(&mut self) {
+        let now = Instant::now();
+        let waiting: Vec<(Name, Offer)> = self
+            .nodes
+            .iter_mut()
+            .filter(|(_, node)| node.calm <= now)
+            .filter_map(|(name, node)| Some((name.clone(), node.waiting.take()?)))
+            .collect();
+        for (name, offer) in waiting {
+            self.take_offer(&name, offer);
         }
     }
 
@@ -603,7 +632,7 @@ mod tests {
             protocol: Protocol::Tcp,
         };
         let known = [Some("10.0.0.1:443".parse().unwrap())];
-        let mut opened = BTreeMap::new();
+        let mut opened = BTreeSet::new();
         assert!(may_open(&known, &opened, server("10.0.0.1:443")));
         for bad in [
             "10.0.0.2:443",
@@ -617,14 +646,14 @@ mod tests {
         }
         for good in ["203.0.113.1:443", "203.0.113.2:443"] {
             assert!(may_open(&known, &opened, server(good)));
-            opened.insert(server(good), true);
+            opened.insert(server(good));
         }
         assert!(!may_open(&known, &opened, server("203.0.113.3:443")));
         assert!(may_open(&known, &opened, server("203.0.113.2:8443")));
         for port in 1..100 {
             let server = server(&format!("203.0.113.1:{port}"));
             if may_open(&known, &opened, server) {
-                opened.insert(server, false);
+                opened.insert(server);
             }
         }
         assert!(opened.len() < 10);

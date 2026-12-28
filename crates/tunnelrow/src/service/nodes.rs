@@ -3,8 +3,8 @@
 use super::apart::Beginning;
 use super::drivers::Speaker;
 use super::{
-    Arc, AtomicBool, BTreeMap, DNS_PORT, Endpoint, Id, Instant, IpAddr, LOOKUP_LIFE, Lookup, Name,
-    Node, Service, SocketAddr, Store, dns, socket, threads,
+    Arc, AtomicBool, BTreeMap, BTreeSet, DNS_PORT, Endpoint, Id, Instant, IpAddr, LOOKUP_LIFE,
+    Lookup, Name, Node, Service, SocketAddr, Store, dns, socket, threads,
 };
 use tunnelrow_core::adapter::Adapter;
 
@@ -75,7 +75,9 @@ impl Service {
                 stream: None,
                 asking: false,
                 turn: 0,
-                opened: BTreeMap::new(),
+                opened: BTreeSet::new(),
+                waiting: None,
+                calm: Instant::now(),
                 asked: None,
                 given: BTreeMap::new(),
                 session: BTreeMap::new(),
@@ -171,7 +173,7 @@ impl Service {
                     secrets,
                     servers,
                 };
-                self.part(name, &beginning, over_tcp, outer)
+                self.part(name, beginning, over_tcp, outer)
             }
             Err(problem) => Err(problem),
         };

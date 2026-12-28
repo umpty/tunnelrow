@@ -629,7 +629,7 @@ impl Session {
         };
         self.stage = Stage::Pauses(now + pause);
         actions.push(Action::Tell(if self.worked {
-            News::Lost
+            News::Lost { reason: None }
         } else {
             News::Connecting
         }));

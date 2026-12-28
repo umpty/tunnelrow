@@ -163,7 +163,7 @@ impl Engine {
             .map(|server| headers(*server))
             .max()
             .unwrap_or(0)
-            + adapter.overhead();
+            .saturating_add(adapter.overhead());
         let room = mtu.saturating_sub(most);
         let room = room - room % adapter.step().max(1);
         let mtu = offer.mtu.map_or(room, |wanted| wanted.min(room));

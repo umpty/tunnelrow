@@ -3,27 +3,36 @@
 
 use super::drivers::Hands;
 use super::{Event, SocketAddr, threads};
+use crate::backlog::{Backlog, Place};
 use std::io::{self, BufReader, BufWriter, Write};
 use std::net::{IpAddr, Shutdown, TcpStream};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::time::{Duration, Instant};
 use tunnelrow_core::adapter::Adapter;
 use tunnelrow_core::apart::{About, Order, Reply, read_value, write_value};
 use tunnelrow_core::kind::{News, Outside};
 use tunnelrow_core::profile::{Kind, Profile, Secrets};
-use tunnelrow_system::command;
+use tunnelrow_system::cage::{self, Caged, Needs, User};
 
 const TICK: Duration = Duration::from_millis(200);
 const GOODBYE: Duration = Duration::from_millis(300);
 const PATIENCE: Duration = Duration::from_secs(10);
-/// Packets that wait for the other process. More are dropped, as on any network.
-const MOST_WAITING: usize = 1024;
+/// Bytes that wait for the other process, or for a server over TCP. More packets are dropped, as on any network.
+const MOST_WAITING: usize = 4 << 20;
+/// Orders that are no packets, which are few. A process that lets these pile up does not read any more.
+const MOST_ORDERS: usize = 1 << 18;
+/// What one process has under way to the service, so that it never fills the queue of all.
+const MOST_SAID: usize = 1 << 20;
+/// Messages for the server that a goodbye can have.
+const MOST_LAST: usize = 16;
+const QUEUE: usize = 1024;
+const FULL: Duration = Duration::from_millis(1);
+/// What a message costs besides its bytes, so that many small ones count as well.
+const COST: usize = 2048;
 
 /// What the other process starts with.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -36,106 +45,116 @@ pub(super) struct Beginning {
 
 /// The process of one VPN.
 pub(super) struct Apart {
-    orders: Sender<Order>,
-    waiting: Arc<AtomicUsize>,
+    orders: Sender<(Order, Place)>,
+    packets: Backlog,
+    rest: Backlog,
     goodbye: Receiver<Vec<(SocketAddr, Vec<u8>)>>,
-    child: Child,
     ours: UnixStream,
+    _process: Caged,
 }
 
-/// A user that owns nothing.
-fn nobody() -> io::Result<(u32, u32)> {
-    let user = nix::unistd::User::from_name("nobody").map_err(io::Error::from)?;
-    let user = user.ok_or_else(|| io::Error::other("there is no user called nobody"))?;
-    if user.uid.is_root() || user.gid.as_raw() == 0 {
-        return Err(io::Error::other("the user nobody has rights"));
+/// How often a process may say something that makes the service look at the whole: some at once, then two a second.
+struct Pace {
+    spare: u32,
+    counted: Instant,
+}
+
+impl Pace {
+    const MOST: u32 = 32;
+    const EVERY: Duration = Duration::from_millis(500);
+
+    fn new(now: Instant) -> Self {
+        Self {
+            spare: Self::MOST,
+            counted: now,
+        }
     }
-    Ok((user.uid.as_raw(), user.gid.as_raw()))
+
+    /// How long it has to wait before it may say something.
+    fn wait(&mut self, now: Instant) -> Duration {
+        let passed = now.duration_since(self.counted);
+        let more = u32::try_from(passed.as_millis() / Self::EVERY.as_millis()).unwrap_or(u32::MAX);
+        if more > 0 {
+            self.spare = self.spare.saturating_add(more).min(Self::MOST);
+            self.counted = now;
+        }
+        match self.spare.checked_sub(1) {
+            Some(left) => {
+                self.spare = left;
+                Duration::ZERO
+            }
+            None => Self::EVERY.saturating_sub(passed),
+        }
+    }
+}
+
+/// This program in the cage, as a process that only has its standard input.
+fn caged(theirs: UnixStream) -> io::Result<Caged> {
+    let user = User::take()?;
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .args(["service", "speak", "--user", &user.number().to_string()])
+        .env_clear()
+        .current_dir("/")
+        .stdin(Stdio::from(OwnedFd::from(theirs)))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    Caged::start(&mut command, user)
 }
 
 impl Apart {
-    pub(super) fn start(beginning: &Beginning, hands: Hands) -> io::Result<Self> {
-        let (user, group) = nobody()?;
-        let program = std::env::current_exe()?;
+    pub(super) fn start(beginning: Beginning, hands: Hands) -> io::Result<Self> {
         let (ours, theirs) = UnixStream::pair()?;
-        let mut command = Command::new(program);
-        command
-            .args(["service", "speak"])
-            .env_clear()
-            .current_dir("/")
-            .stdin(Stdio::from(OwnedFd::from(theirs)))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .uid(user)
-            .gid(group);
-        let child = command::spawn(&mut command)?;
-        drop(command);
-        let mut out = BufWriter::new(ours.try_clone()?);
-        write_value(&mut out, beginning)?;
-        out.flush()?;
-        let (orders, heard) = channel::<Order>();
-        let waiting = Arc::new(AtomicUsize::new(0));
-        let count = Arc::clone(&waiting);
+        ours.set_write_timeout(Some(PATIENCE))?;
+        let process = caged(theirs)?;
+        let (ready, is_ready) = sync_channel::<()>(1);
+        let (orders, heard) = channel::<(Order, Place)>();
+        let out = ours.try_clone()?;
         threads::spawn("apart-out", move || {
-            while let Ok(order) = heard.recv() {
-                let mut written = Ok(());
-                for order in std::iter::once(order).chain(heard.try_iter()) {
-                    if matches!(order, Order::Packet(_) | Order::Far { .. }) {
-                        count.fetch_sub(1, Ordering::Relaxed);
-                    }
-                    written = written.and_then(|()| order.write(&mut out));
-                }
-                if written.and_then(|()| out.flush()).is_err() {
-                    return;
-                }
+            // Nothing that is worth stealing goes over before the other end has no rights.
+            let said = is_ready.recv_timeout(PATIENCE).is_ok()
+                && say(beginning, &heard, BufWriter::new(&out)).is_ok();
+            if !said {
+                // Then the thread below ends as well, and says so.
+                let _ = out.shutdown(Shutdown::Both);
             }
         })?;
         let (tell, goodbye) = sync_channel(1);
-        let mut from = BufReader::with_capacity(1 << 17, ours.try_clone()?);
+        let from = BufReader::with_capacity(1 << 17, ours.try_clone()?);
         threads::spawn("apart-in", move || {
-            let mut last = Vec::new();
-            loop {
-                match Reply::read(&mut from) {
-                    Ok(Reply::Bye) => {
-                        let _ = tell.send(last);
-                        return;
-                    }
-                    Ok(reply) if hands.is_alive() => {
-                        let turn = hands.turn;
-                        hands.send(Event::Did { turn, reply });
-                    }
-                    // The service says goodbye and does not look at other things meanwhile.
-                    Ok(Reply::Send { to, data }) => last.push((to, data)),
-                    Ok(_) => {}
-                    Err(_) => {
-                        let reason = "the part that speaks with the server stopped".to_owned();
-                        let (turn, news) = (hands.turn, News::Ended { reason });
-                        hands.send(Event::Did {
-                            turn,
-                            reply: Reply::Tell(news),
-                        });
-                        return;
-                    }
-                }
+            if listen_to(from, &hands, &ready, &tell).is_err() {
+                let reason = "the part that speaks with the server stopped".to_owned();
+                let (turn, news) = (hands.turn, News::Ended { reason });
+                let reply = Reply::Tell(news);
+                hands.send(Event::Did {
+                    turn,
+                    reply,
+                    place: None,
+                });
             }
         })?;
         Ok(Self {
             orders,
-            waiting,
+            packets: Backlog::new(MOST_WAITING),
+            rest: Backlog::new(MOST_ORDERS),
             goodbye,
-            child,
             ours,
+            _process: process,
         })
     }
 
     pub(super) fn order(&self, order: Order) {
-        if matches!(order, Order::Packet(_) | Order::Far { .. })
-            && self.waiting.fetch_add(1, Ordering::Relaxed) >= MOST_WAITING
-        {
-            self.waiting.fetch_sub(1, Ordering::Relaxed);
-            return;
+        let is_packet = matches!(order, Order::Packet(_) | Order::Far { .. });
+        let backlog = if is_packet { &self.packets } else { &self.rest };
+        match backlog.take(order.cost()) {
+            Some(place) => {
+                let _ = self.orders.send((order, place));
+            }
+            None if is_packet => {}
+            None => {
+                let _ = self.ours.shutdown(Shutdown::Both);
+            }
         }
-        let _ = self.orders.send(order);
     }
 
     /// The last messages for the server. The hands have to be let go of before this.
@@ -148,19 +167,112 @@ impl Apart {
 impl Drop for Apart {
     fn drop(&mut self) {
         let _ = self.ours.shutdown(Shutdown::Both);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    }
+}
+
+fn say(
+    beginning: Beginning,
+    heard: &Receiver<(Order, Place)>,
+    mut out: BufWriter<&UnixStream>,
+) -> io::Result<()> {
+    write_value(&mut out, &beginning)?;
+    drop(beginning);
+    out.flush()?;
+    while let Ok((order, place)) = heard.recv() {
+        order.write(&mut out)?;
+        drop(place);
+        for (order, _place) in heard.try_iter() {
+            order.write(&mut out)?;
+        }
+        out.flush()?;
+    }
+    Ok(())
+}
+
+/// Takes what the other process says, and believes nothing of it. An error when it does not keep to the rules.
+fn listen_to(
+    mut from: BufReader<UnixStream>,
+    hands: &Hands,
+    ready: &SyncSender<()>,
+    tell: &SyncSender<Vec<(SocketAddr, Vec<u8>)>>,
+) -> io::Result<()> {
+    if Reply::read(&mut from)? != Reply::Ready {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let _ = ready.send(());
+    let backlog = Backlog::new(MOST_SAID);
+    let mut rhythm = Pace::new(Instant::now());
+    let mut last = Vec::new();
+    loop {
+        let reply = Reply::read(&mut from)?;
+        if !hands.is_alive() {
+            match reply {
+                Reply::Bye => {
+                    let _ = tell.send(last);
+                    return Ok(());
+                }
+                // The service says goodbye and does not look at other things meanwhile.
+                Reply::Send { to, data } if last.len() < MOST_LAST => last.push((to, data)),
+                _ => {}
+            }
+            continue;
+        }
+        if reply.is_heavy() {
+            let wait = rhythm.wait(Instant::now());
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
+                let _ = rhythm.wait(Instant::now());
+            }
+        }
+        let place = loop {
+            if let Some(place) = backlog.take(reply.cost()) {
+                break Some(place);
+            }
+            if !hands.is_alive() {
+                break None;
+            }
+            std::thread::sleep(FULL);
+        };
+        let turn = hands.turn;
+        hands.send(Event::Did { turn, reply, place });
     }
 }
 
 /// The other process: from its first to its last word. It only has its standard input.
-pub(crate) fn speak() -> anyhow::Result<()> {
+pub(crate) fn speak(user: u32) -> anyhow::Result<()> {
+    // On macOS the sandbox is around the program from its start, so it starts twice: the second time without rights.
+    if nix::unistd::geteuid().is_root() {
+        cage::confine(user, Needs::Nothing)?;
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::process::CommandExt;
+            let program = std::env::current_exe()?;
+            let error = cage::sandboxed(&program, Needs::Nothing)?
+                .args(["service", "speak", "--user", &user.to_string()])
+                .exec();
+            return Err(error.into());
+        }
+    }
+    anyhow::ensure!(
+        nix::unistd::geteuid().as_raw() == user && cage::is_ours(user),
+        "this part does not run as another user"
+    );
+    talk()
+}
+
+fn talk() -> anyhow::Result<()> {
     use std::os::fd::AsFd;
     let line = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
-    drop_rights()?;
     let mut from = BufReader::with_capacity(1 << 17, line.try_clone()?);
     let mut out = BufWriter::with_capacity(1 << 17, line);
+    Reply::Ready.write(&mut out)?;
+    out.flush()?;
     let beginning: Beginning = read_value(&mut from)?;
+    #[cfg(feature = "made-up")]
+    if let Kind::MadeUp(made_up) = &beginning.profile.kind {
+        tunnelrow_lab::hostile::act(&made_up.user, from, out);
+        return Ok(());
+    }
     let mut adapter = match make(&beginning) {
         Ok(adapter) => adapter,
         Err(reason) => {
@@ -169,7 +281,7 @@ pub(crate) fn speak() -> anyhow::Result<()> {
         }
     };
     drop(beginning);
-    let (sender, orders) = sync_channel(MOST_WAITING);
+    let (sender, orders) = sync_channel(QUEUE);
     threads::spawn("orders", move || {
         while let Ok(order) = Order::read(&mut from) {
             if sender.send(order).is_err() {
@@ -214,23 +326,6 @@ pub(crate) fn speak() -> anyhow::Result<()> {
     }
 }
 
-/// No new rights, no memory for others to look at, no files.
-fn drop_rights() -> anyhow::Result<()> {
-    use nix::sys::resource::{Resource, setrlimit};
-    anyhow::ensure!(
-        !nix::unistd::geteuid().is_root(),
-        "this part does not run as root"
-    );
-    #[cfg(target_os = "linux")]
-    {
-        nix::sys::prctl::set_no_new_privs()?;
-        nix::sys::prctl::set_dumpable(false)?;
-    }
-    setrlimit(Resource::RLIMIT_CORE, 0, 0)?;
-    setrlimit(Resource::RLIMIT_FSIZE, 0, 0)?;
-    Ok(())
-}
-
 /// The one place that names the adapters for this process.
 fn make(beginning: &Beginning) -> Result<Box<dyn Adapter>, String> {
     let Beginning {
@@ -252,20 +347,28 @@ fn make(beginning: &Beginning) -> Result<Box<dyn Adapter>, String> {
     }
 }
 
+/// A message for a server over TCP, or `None` to hang up.
+type Message = Option<(SocketAddr, Vec<u8>, Place)>;
+
 /// A connection over TCP for a protocol whose messages have their length in front.
 pub(super) struct Stream {
-    messages: Sender<Option<(SocketAddr, Vec<u8>)>>,
+    messages: Sender<Message>,
+    backlog: Backlog,
 }
 
 impl Stream {
     pub(super) fn start(hands: Hands) -> io::Result<Self> {
         let (messages, heard) = channel();
         threads::spawn("stream", move || carry(&Arc::new(hands), &heard))?;
-        Ok(Self { messages })
+        let backlog = Backlog::new(MOST_WAITING);
+        Ok(Self { messages, backlog })
     }
 
+    /// Drops it when the server takes nothing any more.
     pub(super) fn send(&self, to: SocketAddr, data: Vec<u8>) {
-        let _ = self.messages.send(Some((to, data)));
+        if let Some(place) = self.backlog.take(data.len() + COST) {
+            let _ = self.messages.send(Some((to, data, place)));
+        }
     }
 }
 
@@ -275,7 +378,7 @@ impl Drop for Stream {
     }
 }
 
-fn carry(hands: &Arc<Hands>, heard: &Receiver<Option<(SocketAddr, Vec<u8>)>>) {
+fn carry(hands: &Arc<Hands>, heard: &Receiver<Message>) {
     let mut open: Option<(SocketAddr, TcpStream)> = None;
     let mut refused: Option<Instant> = None;
     let hang_up = |open: &mut Option<(SocketAddr, TcpStream)>| {
@@ -283,7 +386,7 @@ fn carry(hands: &Arc<Hands>, heard: &Receiver<Option<(SocketAddr, Vec<u8>)>>) {
             let _ = stream.shutdown(Shutdown::Both);
         }
     };
-    while let Ok(Some((to, data))) = heard.recv() {
+    while let Ok(Some((to, data, _place))) = heard.recv() {
         if refused.is_some_and(|at| at.elapsed() < TICK) {
             // What was still meant for the connection that is gone.
             continue;
@@ -316,13 +419,53 @@ fn broken(hands: &Hands) {
 
 fn listen(mut stream: TcpStream, from: SocketAddr, hands: &Hands) {
     use io::Read;
+    let backlog = Backlog::new(MOST_SAID);
     let mut head = [0; 2];
     while hands.is_alive() && stream.read_exact(&mut head).is_ok() {
         let mut data = vec![0; usize::from(u16::from_be_bytes(head))];
         let turn = hands.turn;
-        if stream.read_exact(&mut data).is_err() || !hands.send(Event::Came { turn, from, data }) {
+        if stream.read_exact(&mut data).is_err() {
+            break;
+        }
+        // What waits here also waits at the server.
+        let place = loop {
+            if let Some(place) = backlog.take(data.len() + COST) {
+                break place;
+            }
+            if !hands.is_alive() {
+                return;
+            }
+            std::thread::sleep(FULL);
+        };
+        let came = Event::Came {
+            turn,
+            from,
+            data,
+            _place: place,
+        };
+        if !hands.send(came) {
             break;
         }
     }
     broken(hands);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heavy_news_has_a_pace() {
+        let start = Instant::now();
+        let mut pace = Pace::new(start);
+        let (mut now, mut count) = (start, 0);
+        while now < start + Duration::from_secs(10) {
+            let wait = pace.wait(now);
+            if wait.is_zero() {
+                count += 1;
+            }
+            now += wait.max(Duration::from_micros(10));
+        }
+        assert!((50..=54).contains(&count), "{count}");
+    }
 }
