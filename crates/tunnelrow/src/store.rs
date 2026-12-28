@@ -1,5 +1,6 @@
 //! The profiles, the settings and what is switched on, as the service keeps them.
 
+use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -29,6 +30,9 @@ struct Kept {
     /// Domains that a VPN may answer for although another one carries everything.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     agreed: BTreeMap<Name, Vec<Domain>>,
+    /// Networks that a server wanted for itself next to a VPN for everything, and got a yes for.
+    #[serde(default)]
+    agreed_networks: BTreeMap<Name, Vec<IpNet>>,
     /// VPNs that ended, and why. Only the user starts them again.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     ended: BTreeMap<Name, String>,
@@ -282,6 +286,23 @@ impl Store {
         })
     }
 
+    pub(crate) fn agreed_networks(&self, name: &Name) -> &[IpNet] {
+        let agreed = self.kept.agreed_networks.get(name);
+        agreed.map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn agree_to_networks(
+        &mut self,
+        name: &Name,
+        networks: &[IpNet],
+    ) -> Result<(), StoreError> {
+        self.note(|kept| {
+            let all = kept.agreed_networks.entry(name.clone()).or_default();
+            all.extend(networks);
+            *all = IpNet::aggregate(all);
+        })
+    }
+
     pub(crate) fn offered(&mut self, name: &Name, offer: Offer) -> Result<(), StoreError> {
         if self.offer(name) == Some(&offer) {
             return Ok(());
@@ -472,6 +493,7 @@ impl Store {
         keys.insert(profile.name.clone(), secrets);
         kept.offers.remove(&profile.name);
         kept.agreed.remove(&profile.name);
+        kept.agreed_networks.remove(&profile.name);
         kept.ended.remove(&profile.name);
         // The user says again how it is.
         kept.known.remove(&profile.name);
@@ -524,6 +546,7 @@ impl Store {
         kept.settings.guards.remove(name);
         kept.offers.remove(name);
         kept.agreed.remove(name);
+        kept.agreed_networks.remove(name);
         kept.ended.remove(name);
         kept.known.remove(name);
         self.save(kept)?;

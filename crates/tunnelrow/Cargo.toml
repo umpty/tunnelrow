@@ -32,6 +32,7 @@ psl.workspace = true
 nix.workspace = true
 signal-hook.workspace = true
 tunnelrow-lab = { workspace = true, optional = true }
+tunnelrow-openconnect.workspace = true
 tunnelrow-openvpn.workspace = true
 tunnelrow-system.workspace = true
 

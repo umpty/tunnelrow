@@ -120,13 +120,12 @@ pub(crate) fn owner(given: Option<u32>) -> anyhow::Result<u32> {
 }
 
 /// Puts a copy of this program next to the installed one and looks whether it runs. `None` when this is that one.
-fn copy_program() -> anyhow::Result<Option<PathBuf>> {
-    let from = std::env::current_exe()?;
-    if from == Path::new(places::PROGRAM) {
+fn copy_program(from: &Path, to: &Path) -> anyhow::Result<Option<PathBuf>> {
+    if from == to {
         return Ok(None);
     }
-    let bytes = fs::read(&from)?;
-    let next = beside(places::PROGRAM, "next");
+    let bytes = fs::read(from).with_context(|| from.display().to_string())?;
+    let next = beside(&to.display().to_string(), "next");
     if let Some(directory) = next.parent() {
         if !directory.exists() {
             fs::create_dir_all(directory)?;
@@ -149,6 +148,10 @@ fn copy_program() -> anyhow::Result<Option<PathBuf>> {
         .and_then(|()| fs::set_permissions(&next, fs::Permissions::from_mode(0o755)))
         .with_context(|| next.display().to_string())
         .and_then(|()| {
+            // The other one runs in its cage and nowhere else.
+            if to != Path::new(places::PROGRAM) {
+                return Ok(());
+            }
             let said = std::process::Command::new(&next)
                 .arg("--version")
                 .output()?;
@@ -162,6 +165,10 @@ fn copy_program() -> anyhow::Result<Option<PathBuf>> {
         remove(&next)?;
     }
     made.map(|()| Some(next))
+}
+
+fn openconnect_at() -> PathBuf {
+    Path::new(places::PROGRAM).with_file_name(places::OPENCONNECT)
 }
 
 fn beside(path: &str, word: &str) -> PathBuf {
@@ -189,15 +196,26 @@ pub(crate) fn install(owner: u32) -> anyhow::Result<()> {
         "these tools of the system are not there: {}",
         missing.join(", ")
     );
-    let next = copy_program()?;
+    let next = copy_program(&std::env::current_exe()?, Path::new(places::PROGRAM))?;
+    let other = openconnect_at();
+    let from = places::openconnect();
+    let next_other = match &from {
+        Some(from) => copy_program(from, &other)?,
+        None => None,
+    };
     let files = [
+        (next_other, other.as_path()),
         (next, Path::new(places::PROGRAM)),
         (
             Some(beside(places::SERVICE, "next")),
             Path::new(places::SERVICE),
         ),
     ];
-    let result = put(owner, &files);
+    let mut result = put(owner, &files);
+    if result.is_ok() && from.is_none() {
+        // An older one would stay behind and be used with this version.
+        result = remove(&other);
+    }
     for (next, path) in &files {
         remove(&beside(&path.display().to_string(), "before"))?;
         if let Some(next) = next {
@@ -222,7 +240,9 @@ fn put(owner: u32, files: &[(Option<PathBuf>, &Path)]) -> anyhow::Result<()> {
             _ => {}
         }
     }
-    let was_there = files.iter().all(|(_, path)| before(path).exists());
+    let was_there = [places::PROGRAM, places::SERVICE]
+        .iter()
+        .all(|path| before(Path::new(path)).exists());
     let started = stop().and_then(|()| {
         for (next, path) in files {
             if let Some(next) = next {
@@ -237,7 +257,11 @@ fn put(owner: u32, files: &[(Option<PathBuf>, &Path)]) -> anyhow::Result<()> {
     }
     let again = stop().and_then(|()| {
         for (_, path) in files {
-            fs::rename(before(path), path)?;
+            if before(path).exists() {
+                fs::rename(before(path), path)?;
+            } else {
+                remove(path)?;
+            }
         }
         begin()
     });
@@ -309,6 +333,7 @@ pub(crate) fn uninstall(forget: bool) -> anyhow::Result<()> {
     for path in [places::SERVICE, places::PROGRAM] {
         remove(Path::new(path))?;
     }
+    remove(&openconnect_at())?;
     #[cfg(not(target_os = "macos"))]
     let _ = run("systemctl", &["daemon-reload"], None);
     Ok(())

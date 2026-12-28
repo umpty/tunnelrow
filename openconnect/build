@@ -1,0 +1,175 @@
+#!/bin/sh
+# Builds tunnelrow-openconnect from the sources named in the file next to this one.
+# usage: openconnect/build <directory for the work> [arm64 or x86_64, on macOS]
+# It leaves the program there, its licenses in NOTICES-openconnect, and with SOURCE=1 all of its source in one archive.
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd)
+mkdir -p "$1/archives"
+work=$(cd "$1" && pwd)
+system=$(uname -s)
+arch=${2:-$(uname -m)}
+jobs=${JOBS:-4}
+root=$work/$arch
+flags='-O2 -fPIC -fstack-protector-strong -D_FORTIFY_SOURCE=2 -Wno-error'
+link=
+host=
+if [ "$system" = Darwin ]; then
+  export MACOSX_DEPLOYMENT_TARGET=13.0
+  # What this SDK knows and macOS 13 does not have would be a crash there, so it is an error here.
+  export ac_cv_func_strchrnul=no
+  flags="$flags -arch $arch -Werror=unguarded-availability-new"
+  link="-arch $arch"
+  if [ "$arch" = arm64 ]; then
+    target=darwin64-arm64-cc
+    host=aarch64-apple-darwin
+  else
+    target=darwin64-x86_64-cc
+    host=x86_64-apple-darwin
+  fi
+  hash='shasum -a 256'
+else
+  target=linux-$arch
+  hash=sha256sum
+fi
+mkdir -p "$root"
+
+while read -r sum url; do
+  file=$work/archives/${url##*/}
+  if ! echo "$sum  $file" | $hash -c - > /dev/null 2>&1; then
+    curl --silent --show-error --fail --location --retry 5 --retry-all-errors --output "$file" "$url"
+    echo "$sum  $file" | $hash -c - > /dev/null
+  fi
+done < "$here/sources"
+
+unpack() {
+  archive=$(sed -n "s|.*/\($1-[0-9.]*\.tar\..*\)|\1|p" "$here/sources")
+  name=${archive%.tar.*}
+  rm -rf "${root:?}/$name"
+  tar -xf "$work/archives/$archive" -C "$root"
+  cd "$root/$name"
+}
+
+# Something is built again when its part of this file, its flags or a source changes.
+recipe() { { cat "$here/sources"; echo "$flags"; sed -n "/^ *unpack $1\$/,/^ *finished $1\$/p" "$here/build"; } | cksum; }
+done_with() { [ "$(cat "$root/$1.done" 2> /dev/null)" = "$(recipe "$1")" ]; }
+finished() { recipe "$1" > "$root/$1.done"; }
+
+# Nothing of the machine is looked for: only what is named here gets in.
+printf '#!/bin/sh\n[ "$1" = --atleast-pkgconfig-version ]\n' > "$root/pkg-config"
+chmod +x "$root/pkg-config"
+
+if ! done_with openssl; then
+  unpack openssl
+  # The settings of the machine for OpenSSL are not ours to follow, and nothing is loaded while it runs.
+  ./Configure "$target" --prefix="$root/usr" --libdir=lib --openssldir=/etc/ssl \
+    no-shared no-module no-dso no-engine no-apps no-tests no-docs no-autoload-config no-comp no-ssl3 \
+    -fPIC -O2 > "$root/openssl.log"
+  make -j"$jobs" >> "$root/openssl.log" 2>&1 || { tail -30 "$root/openssl.log"; exit 1; }
+  make install_sw >> "$root/openssl.log" 2>&1
+  finished openssl
+fi
+
+if [ "$system" = Darwin ]; then
+  xml_cflags="-I$(xcrun --sdk macosx --show-sdk-path)/usr/include/libxml2"
+  xml_libs=-lxml2
+  zlib_cflags=
+  zlib_libs="-lz -liconv -framework Security -framework CoreFoundation"
+else
+  link=-static
+  if ! done_with zlib; then
+    unpack zlib
+    CFLAGS=$flags ./configure --static --prefix="$root/usr" > "$root/zlib.log"
+    make -j"$jobs" install >> "$root/zlib.log" 2>&1
+    finished zlib
+  fi
+  if ! done_with libxml2; then
+    unpack libxml2
+    ./configure --prefix="$root/usr" --disable-shared --enable-static --without-python --without-zlib \
+      --without-modules --without-http --without-catalog --without-debug CFLAGS="$flags" \
+      PKG_CONFIG="$root/pkg-config" > "$root/libxml2.log" 2>&1 || { tail -30 "$root/libxml2.log"; exit 1; }
+    make -j"$jobs" install >> "$root/libxml2.log" 2>&1 || { tail -30 "$root/libxml2.log"; exit 1; }
+    finished libxml2
+  fi
+  xml_cflags=-I$root/usr/include/libxml2
+  xml_libs="-L$root/usr/lib -lxml2 -lm"
+  zlib_cflags=-I$root/usr/include
+  zlib_libs="-L$root/usr/lib -lz"
+fi
+
+if ! done_with openconnect; then
+  unpack openconnect
+  # The program may not ask the system for these, and does not need them.
+  export ac_cv_func_epoll_create1=no
+  # All text here is UTF-8, and the tables for other alphabets are files.
+  export am_cv_func_iconv=no
+  ./configure ${host:+--host=$host} --prefix="$root/usr" --disable-shared --enable-static --disable-nls \
+    --without-gnutls --without-libproxy --without-stoken --without-libpcsclite --without-libpskc \
+    --without-gssapi --without-lz4 --with-builtin-json --with-vpnc-script=/usr/bin/false \
+    --disable-vhost-net --disable-dependency-tracking --disable-flask-tests \
+    CFLAGS="$flags" LDFLAGS="$link" PKG_CONFIG="$root/pkg-config" \
+    OPENSSL_CFLAGS="-I$root/usr/include" OPENSSL_LIBS="-L$root/usr/lib -lssl -lcrypto" \
+    LIBXML2_CFLAGS="$xml_cflags" LIBXML2_LIBS="$xml_libs" \
+    ZLIB_CFLAGS="$zlib_cflags" ZLIB_LIBS="$zlib_libs" > "$root/openconnect.log" 2>&1 ||
+    { tail -30 "$root/openconnect.log"; exit 1; }
+  make -j"$jobs" libopenconnect.la >> "$root/openconnect.log" 2>&1 || { tail -30 "$root/openconnect.log"; exit 1; }
+  finished openconnect
+fi
+
+source=$(echo "$root"/openconnect-*/openconnect-internal.h)
+source=${source%/*}
+# shellcheck disable=SC2086
+${CC:-cc} $flags $link -std=gnu11 -Wall -Wextra -Wno-unused-parameter -isystem "$source" -isystem "$source/json" -I"$root/usr/include" $xml_cflags \
+  -o "$root/tunnelrow-openconnect" "$here/tunnelrow-openconnect.c" "$source/.libs/libopenconnect.a" \
+  -L"$root/usr/lib" -lssl -lcrypto $xml_libs $zlib_libs -lpthread
+if [ -n "${HOSTILE:-}" ]; then
+  # For the tests: the same program, which does what it must not be able to once the cage is closed, and one that does
+  # not put on its filters and says nothing about it.
+  for kind in tries careless; do
+    # shellcheck disable=SC2086
+    ${CC:-cc} $flags $link -std=gnu11 -Wall -Wno-unused-function -DHOSTILE="\"$kind\"" -isystem "$source" -isystem "$source/json" -I"$root/usr/include" $xml_cflags \
+      -o "$root/tunnelrow-openconnect-$kind" "$here/tunnelrow-openconnect.c" "$source/.libs/libopenconnect.a" \
+      -L"$root/usr/lib" -lssl -lcrypto $xml_libs $zlib_libs -lpthread
+  done
+fi
+
+{
+  echo 'tunnelrow-openconnect is a separate program next to tunnelrow. It contains the software below.'
+  echo 'libopenconnect is under the GNU Lesser General Public License, version 2.1. You may change it and build this'
+  echo 'program again: its complete source is attached to the same release as openconnect-source, with the script.'
+  sed 's|^[0-9a-f]* ||' "$here/sources" | sed -E 's|.*/([a-z0-9]+)-([0-9.]+)\.tar\..*|\1 \2|' | while read -r name version; do
+    case "$name" in
+      openssl) texts=LICENSE.txt ;;
+      zlib) texts=LICENSE ;;
+      libxml2) texts=Copyright ;;
+      openconnect) texts='COPYING.LGPL json/LICENSE' ;;
+    esac
+    # On macOS two of them belong to the system and are not in the program.
+    if [ -d "$root/$name-$version" ]; then
+      for text in $texts; do
+        printf '\n%s\n%s %s, %s\n\n' "$(printf '=%.0s' $(seq 80))" "$name" "$version" "$text"
+        cat "$root/$name-$version/$text"
+      done
+    fi
+  done
+  if [ "$system" = Linux ]; then
+    # The library of the system that is inside, from musl 1.2.6.
+    printf '\n%s\nmusl, COPYRIGHT\n\n' "$(printf '=%.0s' $(seq 80))"
+    cat "$here/musl-COPYRIGHT"
+  fi
+} > "$root/NOTICES-openconnect"
+if [ -n "${SOURCE:-}" ]; then
+  rm -rf "$work/openconnect-source"
+  mkdir -p "$work/openconnect-source/archives"
+  cp "$here/build" "$here/sources" "$here/tunnelrow-openconnect.c" "$here/hostile.c" "$here/musl-COPYRIGHT" "$here/README.md" "$work/openconnect-source/"
+  while read -r _ url; do cp "$work/archives/${url##*/}" "$work/openconnect-source/archives/"; done < "$here/sources"
+  # Without the name of whoever packs it.
+  if tar --version 2> /dev/null | grep -q GNU; then
+    nameless='--owner=0 --group=0 --numeric-owner'
+  else
+    nameless='--uid 0 --gid 0 --uname root --gname root'
+  fi
+  # shellcheck disable=SC2086
+  tar -cf "$work/openconnect-source.tar" $nameless -C "$work" openconnect-source
+fi
+echo "$root/tunnelrow-openconnect"

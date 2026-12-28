@@ -1,0 +1,27 @@
+[package]
+name = "tunnelrow-openconnect"
+description = "Starts the program that speaks SSL VPNs, and talks to it"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+ipnet.workspace = true
+tunnelrow-core.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+socket2.workspace = true
+tunnelrow-system.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+proptest.workspace = true
+tunnelrow-lab.workspace = true

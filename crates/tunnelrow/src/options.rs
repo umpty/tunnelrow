@@ -3,6 +3,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use ipnet::IpNet;
 use std::net::IpAddr;
+use std::path::PathBuf;
 use tunnelrow_core::text::{Domain, Name};
 
 /// One manager for every VPN
@@ -117,6 +118,35 @@ pub(crate) enum Command {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum AddKind {
+    #[command(about = "The SSL VPN of a FortiGate")]
+    Fortigate {
+        name: Name,
+        /// Its name or address, with :port when that is not 443
+        #[arg(long)]
+        server: String,
+        #[arg(long, required_unless_present = "browser")]
+        user: Option<String>,
+        #[arg(long)]
+        realm: Option<String>,
+        /// Sign in with the browser (SAML)
+        #[arg(long, conflicts_with = "user")]
+        browser: bool,
+        /// A domain whose names are asked inside, for a server that does not say so
+        #[arg(long, value_name = "DOMAIN")]
+        domain: Vec<Domain>,
+        /// The certificate of this client, a PEM file
+        #[arg(long, requires = "key")]
+        certificate: Option<PathBuf>,
+        /// Its private key, a PEM file
+        #[arg(long, requires = "certificate")]
+        key: Option<PathBuf>,
+        /// The service that it belongs to
+        #[arg(long)]
+        group: Option<Name>,
+        /// Replace a VPN that has this name
+        #[arg(long)]
+        replace: bool,
+    },
     #[command(about = "L2TP over IPsec with a shared secret, a user name and a password")]
     L2tp {
         name: Name,
@@ -189,7 +219,7 @@ pub(crate) enum ChainOrder {
     Remove { name: Name },
 }
 
-#[derive(Debug, Clone, Copy, Subcommand)]
+#[derive(Debug, Clone, Subcommand)]
 pub(crate) enum ServiceOrder {
     /// Install and start the service, or replace it by this version
     Install {
@@ -210,6 +240,13 @@ pub(crate) enum ServiceOrder {
     Speak {
         #[arg(long)]
         user: u32,
+    },
+    /// Becomes another program in the cage of such a process. The service does this
+    #[command(hide = true)]
+    Enter {
+        #[arg(long)]
+        user: u32,
+        program: PathBuf,
     },
     /// Ends what is left of such a process. The service does this
     #[command(hide = true)]

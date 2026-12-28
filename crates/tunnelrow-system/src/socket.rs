@@ -4,6 +4,7 @@ use nix::unistd::Uid;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
+use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
@@ -17,23 +18,48 @@ pub fn is_ipsec_taken() -> bool {
 
 /// A socket that talks to one server over the network of this machine, whatever the routes say.
 pub fn outside(server: SocketAddr, interface: &str) -> io::Result<UdpSocket> {
-    let six = server.is_ipv6();
-    let socket = Socket::new(
-        if six { Domain::IPV6 } else { Domain::IPV4 },
-        Type::DGRAM,
-        Some(Protocol::UDP),
-    )?;
-    around(&socket, interface, six)?;
+    let socket = datagrams(server)?;
+    around(&socket, interface, server.is_ipv6())?;
+    anywhere(socket, server)
+}
+
+/// The same for our own interface and nothing else.
+pub fn inside(server: SocketAddr, interface: &str) -> io::Result<UdpSocket> {
+    let socket = datagrams(server)?;
+    within(&socket, interface, server.is_ipv6())?;
+    anywhere(socket, server)
+}
+
+fn datagrams(server: SocketAddr) -> io::Result<Socket> {
+    let domain = if server.is_ipv6() {
+        Domain::IPV6
+    } else {
+        Domain::IPV4
+    };
+    Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))
+}
+
+fn anywhere(socket: Socket, server: SocketAddr) -> io::Result<UdpSocket> {
     // Smaller buffers only cost speed.
     let _ = socket.set_recv_buffer_size(BUFFER);
     let _ = socket.set_send_buffer_size(BUFFER);
-    let any: SocketAddr = if six {
+    let any: SocketAddr = if server.is_ipv6() {
         (Ipv6Addr::UNSPECIFIED, 0).into()
     } else {
         (Ipv4Addr::UNSPECIFIED, 0).into()
     };
     socket.bind(&any.into())?;
     Ok(socket.into())
+}
+
+fn within(socket: &Socket, interface: &str, six: bool) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = six;
+        socket.bind_device(Some(interface.as_bytes()))
+    }
+    #[cfg(target_os = "macos")]
+    around(socket, interface, six)
 }
 
 #[cfg(target_os = "macos")]
@@ -52,18 +78,50 @@ fn around(socket: &Socket, _: &str, _: bool) -> io::Result<()> {
     socket.set_mark(crate::firewall::MARK)
 }
 
-/// A connection to one server over the network of this machine, whatever the routes say.
-pub fn connect(server: SocketAddr, interface: &str, patience: Duration) -> io::Result<TcpStream> {
-    let six = server.is_ipv6();
-    let socket = Socket::new(
-        if six { Domain::IPV6 } else { Domain::IPV4 },
-        Type::STREAM,
-        Some(Protocol::TCP),
-    )?;
-    around(&socket, interface, six)?;
+/// A socket for one server over the network of this machine, whatever the routes say. It is not connected yet.
+pub fn prepare(server: SocketAddr, interface: &str) -> io::Result<OwnedFd> {
+    let socket = stream(server)?;
+    around(&socket, interface, server.is_ipv6())?;
+    Ok(socket.into())
+}
+
+fn stream(server: SocketAddr) -> io::Result<Socket> {
+    let domain = if server.is_ipv6() {
+        Domain::IPV6
+    } else {
+        Domain::IPV4
+    };
+    Socket::new(domain, Type::STREAM, Some(Protocol::TCP))
+}
+
+/// Connects what was prepared.
+pub fn finish(socket: OwnedFd, server: SocketAddr, patience: Duration) -> io::Result<TcpStream> {
+    let socket = Socket::from(socket);
     socket.connect_timeout(&server.into(), patience)?;
     socket.set_tcp_nodelay(true)?;
     Ok(socket.into())
+}
+
+/// A connection to one server over the network of this machine, whatever the routes say.
+pub fn connect(server: SocketAddr, interface: &str, patience: Duration) -> io::Result<TcpStream> {
+    finish(prepare(server, interface)?, server, patience)
+}
+
+/// A socket that goes into our own interface and nowhere else, also when that is gone. It is for a server that nobody
+/// outside may see. It is not connected yet.
+pub fn prepare_inward(server: SocketAddr, interface: &str) -> io::Result<OwnedFd> {
+    let socket = stream(server)?;
+    within(&socket, interface, server.is_ipv6())?;
+    Ok(socket.into())
+}
+
+/// The same, connected.
+pub fn connect_inward(
+    server: SocketAddr,
+    interface: &str,
+    patience: Duration,
+) -> io::Result<TcpStream> {
+    finish(prepare_inward(server, interface)?, server, patience)
 }
 
 /// The user who holds the other end of a local socket.

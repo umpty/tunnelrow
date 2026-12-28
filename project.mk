@@ -1,4 +1,4 @@
-UNCOVERED := crates.tunnelrow-lab.src.|crates.tunnelrow-app.src.|crates.tunnelrow-system.src.(cage|device|linux|macos|socket)\.rs|crates.tunnelrow-client.src.(bring|service)\.rs|crates.tunnelrow.src.(answer|install|main|print|threads|service.*)\.rs
+UNCOVERED := crates.tunnelrow-lab.src.|crates.tunnelrow-app.src.|crates.tunnelrow-system.src.(cage|device|handed|linux|macos|socket)\.rs|crates.tunnelrow-openconnect.src.(driver|process)\.rs|crates.tunnelrow-client.src.(bring|service)\.rs|crates.tunnelrow.src.(answer|install|main|print|threads|service.*)\.rs
 
 .PHONY: check-interface bundle bundle-linux bundle-macos
 
@@ -53,3 +53,11 @@ bundle-macos: notices
 	codesign --verify --strict target/bundle/tunnelrow.app
 	ln -s /Applications target/bundle/Applications
 	hdiutil create -quiet -ov -volname tunnelrow -srcfolder target/bundle -format ULFO "dist/tunnelrow-v$(VERSION)-macos-universal.dmg"
+
+.PHONY: openconnect fortigate
+
+openconnect:
+	openconnect/build target/openconnect
+
+fortigate: openconnect
+	TUNNELROW_OPENCONNECT=$$(openconnect/build $(CURDIR)/target/openconnect) cargo test --locked --package tunnelrow-openconnect -- --include-ignored --test-threads 1

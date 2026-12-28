@@ -33,8 +33,9 @@ The parts that talk to the system need root and a network of their own, so `make
 `live/window-macos <dmg> <internet> <out>` and `live/window-linux <deb> <out>` install a package and use the window and the menu as a person does. They take over the screen, so they are only for a virtual machine or a worker.
 
 The interface is in `ui/`. `make -C ui check` runs its checks. The tests put a stand-in for the service behind it.
+`make fortigate` builds `tunnelrow-openconnect` and tests it against a server of the lab, without root. `sudo live/fortigate-linux target/release/tunnelrow target/release/internet` tests the whole service with it, alone, next to WireGuard and behind it. `tunnelrow-openconnect` has to lie next to `tunnelrow`: `openconnect/pack` puts it there. `live/fortigate-macos` does that on a virtual Mac.
 
 ## Deviations
 
 - `project.mk` names files in `UNCOVERED`. They talk to the system or to the service, and the live tests use them. The lab is part of the tests.
-- `ci.yml`, `release.yml` and `dependabot.yml` belong to the project, because of the live tests, the packages and the interface.
+- `ci.yml`, `release.yml` and `dependabot.yml` belong to the project, because of the live tests, the packages, the interface and `tunnelrow-openconnect`.

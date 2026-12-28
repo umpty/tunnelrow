@@ -120,6 +120,11 @@ pub enum Question {
     /// under these domains may be looked up at the server, and whether these networks may go directly from now on.
     Change {
         domains: Vec<Domain>,
+        /// Networks that another VPN for everything carries, and that this server wants for itself. The first of them.
+        #[serde(default)]
+        wants: Vec<IpNet>,
+        #[serde(default)]
+        wants_in_all: usize,
         /// The first of them. `in_all` says how many there are.
         networks: Vec<IpNet>,
         in_all: usize,
@@ -215,6 +220,8 @@ pub enum News {
     Refused(Purpose),
     /// The server refused this text, which worked before. It stays kept, and is only used again when the user wants that.
     Doubted(Purpose),
+    /// The server took this text. Whatever was known against it is over.
+    Worked(Purpose),
     /// The server proved that it knows the password too. It has to do that every time from now on.
     Mutual,
     /// It is over, and nothing more comes from this driver. Only the user starts it again.
@@ -260,6 +267,13 @@ impl Teller {
 pub trait Outside: Send + Sync {
     fn udp(&self, server: SocketAddr) -> std::io::Result<UdpSocket>;
     fn tcp(&self, server: SocketAddr, patience: Duration) -> std::io::Result<TcpStream>;
+    /// A socket that goes the same way as `tcp` and is not connected yet, for a last word after this let go. The server
+    /// has to be one that was opened before.
+    #[cfg(unix)]
+    fn later(&self, server: SocketAddr) -> std::io::Result<std::os::fd::OwnedFd>;
+    /// Writes down that this text goes out now, and comes back once that is done. After a new start the text is not used
+    /// by itself, unless [`News::Worked`] came. When this fails, it must not go out.
+    fn sending(&self, purpose: Purpose) -> std::io::Result<()>;
     /// Looks up a name in the network of this machine. For a server that sends on to another one.
     fn look_up(&self, name: &Domain) -> std::io::Result<Vec<IpAddr>>;
 }
@@ -269,6 +283,7 @@ pub struct Start {
     pub profile: Profile,
     /// The texts that were kept. `None` when nothing is.
     pub secrets: Option<Secrets>,
+    pub known: Known,
     /// The servers of the profile, looked up, in its order.
     pub servers: Vec<SocketAddr>,
     /// The largest packet of the network that this machine is in.

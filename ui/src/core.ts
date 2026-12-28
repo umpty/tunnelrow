@@ -37,6 +37,8 @@ const question = z.union([
   z.object({
     change: z.object({
       domains: z.array(z.string()),
+      wants: z.array(z.string()),
+      wants_in_all: z.number(),
       networks: z.array(z.string()),
       in_all: z.number(),
       gone: z.array(z.string()),

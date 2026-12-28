@@ -28,6 +28,8 @@ pub enum Reason {
     Local,
     /// The router of this network, which has to stay out of a VPN.
     Router,
+    /// The server of this VPN, which runs through another one.
+    Server(Name),
     Otherwise,
 }
 
@@ -168,6 +170,30 @@ fn upwards(network: IpNet) -> impl Iterator<Item = IpNet> {
 }
 
 impl Table {
+    /// Leads servers into the VPN that comes before the one they belong to. Nothing else decides about them. Each is an
+    /// address, the VPN that it is led into, and the one whose server it is.
+    #[must_use]
+    pub fn lead(self, servers: impl IntoIterator<Item = (IpAddr, Name, Name)>) -> Self {
+        let mut servers = servers.into_iter().peekable();
+        if servers.peek().is_none() {
+            return self;
+        }
+        let entries = self.entries.into_iter();
+        let mut draft = Draft {
+            entries: entries.map(|entry| (entry.network, entry)).collect(),
+            ..Draft::default()
+        };
+        for (server, through, of) in servers {
+            draft.paint(Entry {
+                network: server.into(),
+                way: Way::Through(through),
+                reason: Reason::Server(of),
+                guarded: true,
+            });
+        }
+        draft.into()
+    }
+
     /// The longest networks first.
     pub fn entries(&self) -> &[Entry] {
         &self.entries
@@ -526,6 +552,25 @@ mod tests {
             let local: Vec<IpNet> = local.iter().map(|text| text.parse().unwrap()).collect();
             plan(settings, &active, &local)
         }
+    }
+
+    #[test]
+    fn a_server_behind_a_vpn_is_led_there_whatever_the_rules_say() {
+        let settings = Settings {
+            rules: vec![rule("203.0.113.0/24", Target::Direct, Guard::Never)],
+            ..Settings::default()
+        };
+        let on = On(vec![
+            (name("inner"), offer(&["0.0.0.0/0"]), false),
+            (name("first"), offer(&["10.0.0.0/8"]), false),
+        ]);
+        let table = on.plan(&settings, &[]);
+        let server = "203.0.113.9".parse().unwrap();
+        assert_eq!(at(&table, "203.0.113.9"), "direct");
+        let table = table.lead([(server, name("first"), name("inner"))]);
+        assert_eq!(at(&table, "203.0.113.9"), "first!");
+        assert_eq!(at(&table, "203.0.113.8"), "direct");
+        assert_eq!(at(&table, "8.8.8.8"), "inner!");
     }
 
     #[test]

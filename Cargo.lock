@@ -4490,6 +4490,7 @@ dependencies = [
  "tunnelrow-client",
  "tunnelrow-core",
  "tunnelrow-lab",
+ "tunnelrow-openconnect",
  "tunnelrow-openvpn",
  "tunnelrow-system",
  "zeroize",
@@ -4583,12 +4584,30 @@ dependencies = [
  "ipnet",
  "libc",
  "proptest",
+ "rcgen",
+ "ring",
+ "rustls",
  "serde_json",
  "smoltcp",
  "tunnelrow-core",
  "tunnelrow-ipsec",
  "tunnelrow-l2tp",
  "tunnelrow-openvpn",
+]
+
+[[package]]
+name = "tunnelrow-openconnect"
+version = "0.1.0"
+dependencies = [
+ "ipnet",
+ "nix 0.31.4",
+ "proptest",
+ "socket2",
+ "tempfile",
+ "tunnelrow-core",
+ "tunnelrow-lab",
+ "tunnelrow-system",
+ "zeroize",
 ]
 
 [[package]]

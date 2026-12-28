@@ -2,23 +2,27 @@
 
 use super::apart::{Apart as Process, Beginning, Leaving, Stream};
 use super::{
-    Arc, AtomicBool, Event, Id, Instant, IpAddr, Kind, Name, Ordering, Out as Way, Secrets,
-    Service, SocketAddr, State, SyncSender, WireGuard, socket, threads, wireguard_index,
+    Arc, AtomicBool, DNS_PORT, Event, Id, Instant, IpAddr, Kind, Name, Ordering, Out as Way,
+    Secrets, Service, SocketAddr, State, SyncSender, WireGuard, socket, threads, wireguard_index,
 };
 use ipnet::IpNet;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::{TcpStream, UdpSocket};
+use std::os::fd::OwnedFd;
 use std::sync::mpsc::{RecvTimeoutError, TrySendError, sync_channel};
 use std::time::Duration;
+use tunnelrow_client::places;
 use tunnelrow_core::adapter::{Action, Adapter};
 use tunnelrow_core::apart::{About, Apart, Order, Reply};
 use tunnelrow_core::kind::{
-    Answer, Driver, Known, News, Outside, Protocol, Question, Remote, Server, Start, Teller,
+    Answer, Driver, Known, News, Outside, Protocol, Purpose, Question, Remote, Server, Start,
+    Teller,
 };
 use tunnelrow_core::plan::private;
 use tunnelrow_core::profile::{Offer, Profile};
 use tunnelrow_core::text::Domain;
+use tunnelrow_openconnect::OpenConnect;
 
 const FULL: Duration = Duration::from_millis(1);
 const PATIENCE: Duration = Duration::from_millis(100);
@@ -28,13 +32,11 @@ const MOST_OTHERS: usize = 2;
 pub(super) enum Speaker {
     /// The router itself. For protocols that are only datagrams to servers, which also run through another VPN.
     Adapter(Box<dyn Adapter>),
-    #[cfg_attr(
-        not(feature = "made-up"),
-        expect(dead_code, reason = "no kind has a driver so far")
-    )]
     Driver(Box<dyn Driver>),
     /// An adapter like the first, in a process without rights. For everything that is not `WireGuard`.
-    Apart { secrets: Secrets },
+    Apart {
+        secrets: Secrets,
+    },
 }
 
 /// The hands of one start of a driver. They let go when `alive` is false, so the loop never waits for a driver
@@ -81,7 +83,7 @@ impl Hands {
         });
         while sent && self.alive.load(Ordering::Relaxed) {
             match answer.recv_timeout(PATIENCE) {
-                Ok(way) if way.interface.is_empty() => {
+                Ok(way) if way.is_closed() => {
                     return Err(io::ErrorKind::NetworkUnreachable.into());
                 }
                 Ok(way) => return Ok(way),
@@ -100,16 +102,45 @@ impl Outside for Hands {
         let protocol = Protocol::Udp;
         let address = server;
         let way = self.way(Some(Server { address, protocol }))?;
-        let socket = socket::outside(server, &way.interface)?;
-        socket.connect(server)?;
-        Ok(socket)
+        way.toward(server)
     }
 
     fn tcp(&self, server: SocketAddr, patience: Duration) -> io::Result<TcpStream> {
         let protocol = Protocol::Tcp;
         let address = server;
         let way = self.way(Some(Server { address, protocol }))?;
+        if way.inside {
+            return socket::connect_inward(server, &way.interface, patience);
+        }
         socket::connect(server, &way.interface, patience)
+    }
+
+    fn later(&self, server: SocketAddr) -> io::Result<OwnedFd> {
+        let protocol = Protocol::Tcp;
+        let address = server;
+        let way = self.way(Some(Server { address, protocol }))?;
+        if way.inside {
+            return socket::prepare_inward(server, &way.interface);
+        }
+        socket::prepare(server, &way.interface)
+    }
+
+    fn sending(&self, purpose: Purpose) -> io::Result<()> {
+        let (reply, answer) = sync_channel(1);
+        let turn = self.turn;
+        let mut waits = self.send(Event::Sending {
+            turn,
+            purpose,
+            reply,
+        });
+        while waits && self.is_alive() {
+            match answer.recv_timeout(PATIENCE) {
+                Ok(()) => return Ok(()),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => waits = false,
+            }
+        }
+        Err(io::ErrorKind::ConnectionAborted.into())
     }
 
     fn look_up(&self, name: &Domain) -> io::Result<Vec<IpAddr>> {
@@ -169,6 +200,16 @@ impl Service {
             (Kind::L2tp(_), secrets) => Ok(Speaker::Apart {
                 secrets: secrets.unwrap_or_else(|| Secrets::Texts(BTreeMap::new())),
             }),
+            (Kind::FortiGate(_), _) => {
+                let program = places::openconnect().ok_or(
+                    "the program tunnelrow-openconnect is not there. It belongs next to tunnelrow",
+                )?;
+                let name = name.clone();
+                Ok(Speaker::Driver(Box::new(OpenConnect::new(
+                    program,
+                    move |line| threads::log(&format!("{name}: {line}")),
+                ))))
+            }
             (Kind::WireGuard(_) | Kind::OpenVpn(_), _) => {
                 Err("its keys are gone. Import it again".to_owned())
             }
@@ -361,16 +402,24 @@ impl Service {
         let Some(node) = self.nodes.get_mut(name) else {
             return Ok(());
         };
-        if node.via.is_some() {
-            return Err("this kind of VPN cannot run through another one yet".to_owned());
-        }
-        if self.link.interface.is_none() {
+        let via = node.via.clone();
+        if via.is_none() && self.link.interface.is_none() {
             return Err("this machine has no network".to_owned());
         }
+        let outer = via.as_ref().and_then(|via| self.nodes.get(via)?.id);
+        let outer = outer.and_then(|id| self.engine.mtu(id));
+        let mtu = if via.is_some() {
+            outer.ok_or("the VPN before it is not there")?
+        } else {
+            self.link.mtu
+        };
+        let Some(node) = self.nodes.get_mut(name) else {
+            return Ok(());
+        };
         let offer = self.store.offer(name).cloned().unwrap_or_default();
         let id = self
             .engine
-            .add(Box::new(Remote::default()), offer, None, self.link.mtu)
+            .add(Box::new(Remote::default()), offer, None, mtu)
             .map_err(|error| error.to_string())?;
         self.turn += 1;
         node.let_go();
@@ -388,8 +437,9 @@ impl Service {
         let start = Start {
             profile,
             secrets,
+            known: self.store.known(name),
             servers,
-            mtu: self.link.mtu,
+            mtu,
             outside: Arc::new(hands(node)),
             news: Teller::new(move |news| teller.send(Event::News { turn, news })),
         };
@@ -412,12 +462,32 @@ impl Service {
         let Some(name) = self.turned(turn) else {
             return;
         };
-        if let Some(node) = self.nodes.get_mut(&name)
+        let via = self.nodes.get(&name).and_then(|node| node.via.clone());
+        let way = self.way(via.as_ref());
+        if !way.inside
+            && let Some(node) = self.nodes.get_mut(&name)
             && node.asking != server.is_none()
         {
             // Its own question for the DNS may only leave while it has one.
             node.asking = server.is_none();
             self.report(Self::arrange);
+        }
+        // To look up a name behind another VPN, its DNS servers have to be led there too. They are no hole in the guard,
+        // and still no more than others may be opened.
+        if way.inside && server.is_none() {
+            for address in way.resolvers.iter().take(MOST_OTHERS) {
+                let server = Server {
+                    address: SocketAddr::new(*address, DNS_PORT),
+                    protocol: Protocol::Udp,
+                };
+                if let Some(node) = self.nodes.get_mut(&name)
+                    && node.opened.insert(server)
+                    && let Err(problem) = self.arrange()
+                {
+                    self.log(&problem);
+                    return;
+                }
+            }
         }
         if let (Some(server), Some(node)) = (server, self.nodes.get_mut(&name)) {
             if !may_open(&node.servers, &node.opened, server) {
@@ -431,11 +501,25 @@ impl Service {
                 return;
             }
         }
-        let _ = reply.send(self.way());
+        // Our own interface may only be there since a moment ago.
+        let _ = reply.send(self.way(via.as_ref()));
     }
 
-    pub(super) fn way(&self) -> Way {
+    /// How a VPN reaches its servers: `via` is the VPN before it.
+    pub(super) fn way(&self, via: Option<&Name>) -> Way {
+        if let Some(via) = via {
+            let offer = self.store.offer(via);
+            return Way {
+                interface: self
+                    .device
+                    .as_ref()
+                    .map_or_default(|device| device.name().to_owned()),
+                resolvers: offer.map_or_default(|offer| offer.dns.clone()),
+                inside: true,
+            };
+        }
         Way {
+            inside: false,
             interface: self.link.interface.clone().unwrap_or_default(),
             resolvers: self.link.resolvers.clone(),
         }
@@ -554,8 +638,25 @@ impl Service {
                     known.refused.insert(purpose);
                 });
             }
+            News::Worked(purpose) => self.learn(name, |known| {
+                known.refused.remove(&purpose);
+            }),
             News::Mutual => self.learn(name, |known| known.mutual = true),
             News::Ended { reason } => self.end(name, &reason),
+        }
+    }
+
+    /// Writes down that a text goes out. Without an answer the driver hears that this was not possible.
+    pub(super) fn sending(&mut self, turn: u64, purpose: Purpose, reply: &SyncSender<()>) {
+        let Some(name) = self.turned(turn) else {
+            return;
+        };
+        match self
+            .store
+            .learn(&name, |known| known.refused.extend([purpose]))
+        {
+            Ok(()) => drop(reply.send(())),
+            Err(error) => self.log(&error.to_string()),
         }
     }
 
@@ -604,7 +705,11 @@ impl Service {
 
     pub(super) fn offered(&mut self, name: &Name, raw: Offer) -> Result<(), String> {
         raw.check().map_err(|error| error.to_string())?;
-        let before = self.store.offer(name).cloned().unwrap_or_default();
+        let mut before = self.store.offer(name).cloned().unwrap_or_default();
+        if let Some(wants) = self.claimed.get(name) {
+            // It never carried these, so giving them up is no loss.
+            before.networks.retain(|network| !wants.contains(network));
+        }
         let waiting = self.wanted.get(name).map_or(&[][..], Vec::as_slice);
         let (offer, opens) = super::agree::keep(&before, &raw, waiting);
         offer.check().map_err(|error| error.to_string())?;
@@ -628,9 +733,12 @@ impl Service {
             if !same {
                 // Those inside it talk from an address that is gone.
                 for other in self.nodes.values_mut() {
-                    if other.via.as_ref() == Some(name)
-                        && let Some(id) = other.id.take()
-                    {
+                    if other.via.as_ref() != Some(name) {
+                        continue;
+                    }
+                    if let Some(running) = other.running.as_mut() {
+                        running.renew();
+                    } else if let Some(id) = other.id.take() {
                         self.engine.remove(id);
                     }
                 }

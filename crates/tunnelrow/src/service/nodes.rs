@@ -184,6 +184,14 @@ impl Service {
                 if let Err(problem) = self.arrange() {
                     self.log(&problem);
                 }
+                // A driver behind it goes on. Its connections are from before.
+                for node in self.nodes.values_mut() {
+                    if node.via.as_ref() == Some(name)
+                        && let Some(running) = node.running.as_mut()
+                    {
+                        running.renew();
+                    }
+                }
                 true
             }
             Err(problem) => {
@@ -317,7 +325,7 @@ impl Service {
                 continue;
             }
             let Some(via) = &via else {
-                let way = self.way();
+                let way = self.way(None);
                 threads::look_up(
                     Lookup {
                         vpn: name.clone(),

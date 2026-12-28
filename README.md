@@ -124,6 +124,38 @@ Traffic goes to the server of `nl-1` first and leaves at that of `se-2`. The net
 
 A VPN can be in several chains when it has the same VPN before it in each of them. Each step leaves less room in a packet: with IPv6 inside, four steps may not fit, and tunnelrow says so.
 
+### The SSL VPN of a FortiGate
+
+```sh
+tunnelrow add fortigate work --server vpn.example.com --user eva
+tunnelrow on work
+```
+
+`on` asks for what it needs: whether an unknown certificate is right, the password, a code. From a script, `tunnelrow answer work` takes one answer from standard input. An unknown certificate is shown with its SHA-256 before anything is sent, and one that changed is asked about again. On macOS the system judges it, with the authorities that you or your company added. On Linux the list of the system does, and a server that forgets to send a certificate in between is asked about too. A password and a code are sent once. When the server refuses the password it is asked for again; after a refused code, and when the session of the server runs out, only `tunnelrow on work` starts again.
+
+| Option of `add fortigate` | |
+|---|---|
+| `--server vpn.example.com:10443` | The port is 443 without it |
+| `--realm staff` | |
+| `--certificate me.pem --key me.key` | A client certificate. The key may have a passphrase |
+| `--browser` | Sign in with the browser (SAML), in place of `--user`. When a server offers both, this is your choice. The server has to send it back to port 8020, as it does when nobody changed that |
+| `--domain corp.example` | Names that are asked inside, for a server that hands out DNS servers and does not say for what |
+
+It works with rules, next to other VPNs and behind one, like a VPN from a file.
+
+- It was tested against a server of our own that speaks this protocol, and not against a real FortiGate yet.
+- FortiOS 7.6.3 and newer have no such VPN any more, only IPsec.
+- A server that wants FortiClient to check the machine first is not possible. tunnelrow says so and does not claim to have passed a check.
+- The connection is TLS over TCP. DTLS, which is faster on a bad line, is not there yet.
+- Behind another VPN it is not signed out when it is switched off, because that would show its server. Nor is it when the service is killed. The server ends such a session by itself after a while.
+- A server can also name domains whose names are asked inside. One that stands for a whole top-level domain, such as `com`, is not taken, unless it comes from `--domain`.
+- What belongs in the VPN is known once the server has said it. Before the first connection nothing is held back.
+- Whether a certificate was revoked is not asked on Linux. On macOS that is up to the system.
+- A connection that breaks before the password is tried again for some minutes. One that breaks right after it ends the VPN, because the password is not sent twice.
+- On Linux, names of single domains are only asked inside where systemd-resolved runs.
+
+A program of its own, `tunnelrow-openconnect`, speaks the protocol. It runs as a user of its own that may do nothing but talk to the service, belongs next to `tunnelrow`, and is there in every package. See [openconnect/README.md](openconnect/README.md), and [what is checked, and by which test](docs/fortigate-conformance.md).
+
 ### When a VPN drops
 
 What belongs in a VPN that is on does not leave in another way. That holds when its server disappears, when the service crashes, stops or is updated, for IPv6 and for the DNS. The traffic waits until the VPN is back, or until you switch it off. Your own local network stays reachable. On Linux and macOS a test captures the packets on the wire for each of these.
@@ -170,4 +202,4 @@ Keys are in one file that only root can read. They are never shown again, also n
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). `tunnelrow-openconnect` contains [openconnect](https://www.infradead.org/openconnect/) under the LGPL 2.1 and OpenSSL under the Apache License 2.0. Its licenses are in `NOTICES-openconnect`, and its complete source is attached to each release.

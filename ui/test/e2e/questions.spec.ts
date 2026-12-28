@@ -73,6 +73,8 @@ test('names the place that the browser goes to', async ({ page }) => {
 test('shows what a server wants to change, and agrees to nothing by itself', async ({ page }) => {
   const change = {
     domains: ['example.org'],
+    wants: ['198.51.100.7/32'],
+    wants_in_all: 1,
     networks: Array.from({ length: 50 }, (_, at) => `10.${at}.0.0/16`),
     in_all: 60,
     gone: ['corp.example'],
@@ -82,6 +84,7 @@ test('shows what a server wants to change, and agrees to nothing by itself', asy
   const dialog = page.getByRole('dialog');
   await expect(dialog).toContainText('The server of office wants a change');
   await expect(dialog).toContainText('example.org');
+  await expect(dialog).toContainText('198.51.100.7/32');
   await expect(dialog).toContainText('10.7.0.0/16 and 52 more, 60 in all');
   await expect(dialog).toContainText('corp.example');
   await expect(dialog).toContainText('Looked up in the open');

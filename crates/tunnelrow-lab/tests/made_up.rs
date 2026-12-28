@@ -10,7 +10,7 @@ mod made_up {
     use tunnelrow_core::adapter::{Action, Adapter, Health, State};
     use tunnelrow_core::engine::{Engine, NEAR4, Output};
     use tunnelrow_core::kind::{
-        Answer, Driver, News, Outside, Purpose, Question, Remote, Running, Start, Teller,
+        Answer, Driver, Known, News, Outside, Purpose, Question, Remote, Running, Start, Teller,
     };
     use tunnelrow_core::packet;
     use tunnelrow_core::plan::{Active, plan};
@@ -27,6 +27,13 @@ mod made_up {
         fn tcp(&self, _: SocketAddr, _: Duration) -> Result<TcpStream> {
             Err(Error::from(ErrorKind::Unsupported))
         }
+        #[cfg(unix)]
+        fn later(&self, _: SocketAddr) -> Result<std::os::fd::OwnedFd> {
+            Err(Error::from(ErrorKind::Unsupported))
+        }
+        fn sending(&self, _: Purpose) -> Result<()> {
+            Ok(())
+        }
         fn look_up(&self, _: &Domain) -> Result<Vec<IpAddr>> {
             Err(Error::from(ErrorKind::Unsupported))
         }
@@ -39,6 +46,7 @@ mod made_up {
         let profile = Profile::new("work".parse().unwrap(), None, Offer::default(), kind).unwrap();
         let (sender, news) = channel();
         let start = Start {
+            known: Known::default(),
             profile,
             secrets: None,
             servers: Vec::new(),

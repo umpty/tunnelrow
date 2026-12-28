@@ -73,7 +73,8 @@ function dialog(name: string, question: Question): Promise<Reply | undefined> {
     });
   }
   if ('change' in question) {
-    const { domains, networks, in_all: inAll, gone, names } = question.change;
+    const { domains, wants, wants_in_all: wantsInAll, networks, in_all: inAll, gone, names } =
+      question.change;
     const list = (all: readonly string[], count = all.length): string => {
       const first = all.slice(0, MOST);
       const more = count > first.length ? ` and ${count - first.length} more, ${count} in all` : '';
@@ -90,6 +91,7 @@ function dialog(name: string, question: Question): Promise<Reply | undefined> {
           'dl',
           { class: 'facts' },
           ...row('Look up all names under', domains.length > 0, list(domains)),
+          ...row('Takes from another VPN', wants.length > 0, list(wants, wantsInAll)),
           ...row('Goes directly', networks.length > 0, list(networks, inAll)),
           ...row('No longer looks up names under', gone.length > 0, list(gone)),
           ...row('Names', names, 'Looked up in the open'),
