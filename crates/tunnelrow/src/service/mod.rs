@@ -477,8 +477,13 @@ impl Service {
                 }
                 service.send(output);
             }),
-            Event::Broken { turn } => {
-                if let Some((_, apart)) = self.apart(turn) {
+            Event::Broken { turn, connection } => {
+                let mut nodes = self.nodes.values().filter(|node| node.turn == turn);
+                let is_now = nodes
+                    .next()
+                    .and_then(|node| node.stream.as_ref())
+                    .is_some_and(|stream| stream.is_now(connection));
+                if let Some((_, apart)) = self.apart(turn).filter(|_| is_now) {
                     apart.order(Order::Broken);
                 }
             }

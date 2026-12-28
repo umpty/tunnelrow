@@ -10,15 +10,16 @@ use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::time::{Duration, Instant};
-use tunnelrow_core::adapter::Adapter;
+use tunnelrow_core::adapter::{Adapter, State};
 use tunnelrow_core::apart::{About, Order, Reply, read_value, write_value};
 use tunnelrow_core::kind::{News, Outside};
 #[cfg(feature = "made-up")]
 use tunnelrow_core::profile::Kind;
 use tunnelrow_core::profile::{Profile, Secrets};
-use tunnelrow_system::cage::{self, Caged, Needs, User};
+use tunnelrow_system::cage::{self, Caged, User};
 
 const TICK: Duration = Duration::from_millis(200);
 const GOODBYE: Duration = Duration::from_millis(300);
@@ -52,7 +53,7 @@ pub(super) struct Apart {
     rest: Backlog,
     goodbye: Receiver<Vec<(SocketAddr, Vec<u8>)>>,
     ours: UnixStream,
-    _process: Caged,
+    _process: Option<Caged>,
 }
 
 /// How often a process may say something that makes the service look at the whole: some at once, then two a second.
@@ -109,6 +110,16 @@ impl Apart {
         let (ours, theirs) = UnixStream::pair()?;
         ours.set_write_timeout(Some(PATIENCE))?;
         let process = caged(theirs)?;
+        Self::over(ours, Some(process), beginning, hands)
+    }
+
+    /// Talks with the process at the other end of this socket.
+    fn over(
+        ours: UnixStream,
+        process: Option<Caged>,
+        beginning: Beginning,
+        hands: Hands,
+    ) -> io::Result<Self> {
         let (ready, is_ready) = sync_channel::<()>(1);
         let (orders, heard) = channel::<(Order, Place)>();
         let out = ours.try_clone()?;
@@ -244,12 +255,12 @@ fn listen_to(
 pub(crate) fn speak(user: u32) -> anyhow::Result<()> {
     // On macOS the sandbox is around the program from its start, so it starts twice: the second time without rights.
     if nix::unistd::geteuid().is_root() {
-        cage::confine(user, Needs::Nothing)?;
+        cage::confine(user)?;
         #[cfg(target_os = "macos")]
         {
             use std::os::unix::process::CommandExt;
             let program = std::env::current_exe()?;
-            let error = cage::sandboxed(&program, Needs::Nothing)?
+            let error = cage::sandboxed(&program)?
                 .args(["service", "speak", "--user", &user.to_string()])
                 .exec();
             return Err(error.into());
@@ -310,12 +321,17 @@ fn talk() -> anyhow::Result<()> {
             adapter.tick(ticked, &mut actions);
         }
         let about = About::of(adapter.as_ref(), Instant::now());
-        // Before the news, because an offer is looked at together with the room that is needed.
-        if about.is_news(&said) {
-            said = about;
-            Reply::About(about).write(&mut out)?;
-        }
-        for reply in actions.into_iter().filter_map(Reply::from_action) {
+        let news = about.is_news(&said).then_some(Reply::About(about));
+        said = about;
+        // Before the news, because an offer is looked at together with the room that is needed. But the reason for an
+        // end comes before the end.
+        let (first, last) = if about.state == State::Ended {
+            (None, news)
+        } else {
+            (news, None)
+        };
+        let told = actions.into_iter().filter_map(Reply::from_action);
+        for reply in first.into_iter().chain(told).chain(last) {
             reply.write(&mut out)?;
         }
         if !going {
@@ -341,14 +357,32 @@ type Message = Option<(SocketAddr, Vec<u8>, Place)>;
 pub(super) struct Stream {
     messages: Sender<Message>,
     backlog: Backlog,
+    count: Arc<AtomicU64>,
 }
 
 impl Stream {
     pub(super) fn start(hands: Hands) -> io::Result<Self> {
+        Self::with(Arc::new(hands), |hands, server| hands.tcp(server, PATIENCE))
+    }
+
+    fn with(
+        hands: Arc<Hands>,
+        connect: impl Fn(&Hands, SocketAddr) -> io::Result<TcpStream> + Send + 'static,
+    ) -> io::Result<Self> {
         let (messages, heard) = channel();
-        threads::spawn("stream", move || carry(&Arc::new(hands), &heard))?;
+        let count = Arc::new(AtomicU64::new(0));
+        let line = Line {
+            hands,
+            count: Arc::clone(&count),
+            told: Arc::new(AtomicU64::new(0)),
+        };
+        threads::spawn("stream", move || carry(&line, &heard, &connect))?;
         let backlog = Backlog::new(MOST_WAITING);
-        Ok(Self { messages, backlog })
+        Ok(Self {
+            messages,
+            backlog,
+            count,
+        })
     }
 
     /// Drops it when the server takes nothing any more.
@@ -356,6 +390,11 @@ impl Stream {
         if let Some(place) = self.backlog.take(data.len() + COST) {
             let _ = self.messages.send(Some((to, data, place)));
         }
+    }
+
+    /// Whether this is the connection of now. The end of an earlier one says nothing.
+    pub(super) fn is_now(&self, connection: u64) -> bool {
+        self.count.load(Ordering::Relaxed) == connection
     }
 }
 
@@ -365,9 +404,36 @@ impl Drop for Stream {
     }
 }
 
-fn carry(hands: &Arc<Hands>, heard: &Receiver<Message>) {
+/// What the threads of a stream share.
+#[derive(Clone)]
+struct Line {
+    hands: Arc<Hands>,
+    /// The number of the connection of now.
+    count: Arc<AtomicU64>,
+    /// The last one whose end was told.
+    told: Arc<AtomicU64>,
+}
+
+impl Line {
+    fn broken(&self, connection: u64) {
+        let is_now = self.count.load(Ordering::Relaxed) == connection;
+        if is_now && self.told.swap(connection, Ordering::Relaxed) != connection {
+            self.hands.send(Event::Broken {
+                turn: self.hands.turn,
+                connection,
+            });
+        }
+    }
+}
+
+fn carry(
+    line: &Line,
+    heard: &Receiver<Message>,
+    connect: &impl Fn(&Hands, SocketAddr) -> io::Result<TcpStream>,
+) {
     let mut open: Option<(SocketAddr, TcpStream)> = None;
     let mut refused: Option<Instant> = None;
+    let mut number = 0;
     let hang_up = |open: &mut Option<(SocketAddr, TcpStream)>| {
         if let Some((_, stream)) = open.take() {
             let _ = stream.shutdown(Shutdown::Both);
@@ -380,11 +446,16 @@ fn carry(hands: &Arc<Hands>, heard: &Receiver<Message>) {
         }
         let result = (|| {
             if open.as_ref().is_none_or(|(server, _)| *server != to) {
+                number += 1;
+                line.count.store(number, Ordering::Relaxed);
                 hang_up(&mut open);
-                let stream = hands.tcp(to, PATIENCE)?;
+                let stream = connect(&line.hands, to)?;
                 stream.set_write_timeout(Some(PATIENCE))?;
-                let (reader, hands) = (stream.try_clone()?, Arc::clone(hands));
-                threads::spawn("stream-in", move || listen(reader, to, &hands))?;
+                let (reader, line) = (stream.try_clone()?, line.clone());
+                threads::spawn("stream-in", move || {
+                    listen(reader, to, &line.hands);
+                    line.broken(number);
+                })?;
                 open = Some((to, stream));
             }
             let length = u16::try_from(data.len()).map_err(io::Error::other)?;
@@ -394,16 +465,13 @@ fn carry(hands: &Arc<Hands>, heard: &Receiver<Message>) {
         if result.is_err() {
             hang_up(&mut open);
             refused = Some(Instant::now());
-            broken(hands);
+            line.broken(number);
         }
     }
     hang_up(&mut open);
 }
 
-fn broken(hands: &Hands) {
-    hands.send(Event::Broken { turn: hands.turn });
-}
-
+/// Until the connection ends.
 fn listen(mut stream: TcpStream, from: SocketAddr, hands: &Hands) {
     use io::Read;
     let backlog = Backlog::new(MOST_SAID);
@@ -412,7 +480,7 @@ fn listen(mut stream: TcpStream, from: SocketAddr, hands: &Hands) {
         let mut data = vec![0; usize::from(u16::from_be_bytes(head))];
         let turn = hands.turn;
         if stream.read_exact(&mut data).is_err() {
-            break;
+            return;
         }
         // What waits here also waits at the server.
         let place = loop {
@@ -431,15 +499,108 @@ fn listen(mut stream: TcpStream, from: SocketAddr, hands: &Hands) {
             _place: place,
         };
         if !hands.send(came) {
-            break;
+            return;
         }
     }
-    broken(hands);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
+    use std::net::TcpListener;
+    use tunnelrow_core::kind::Purpose;
+    use tunnelrow_core::profile::SecretText;
+
+    const SECRET: &str = "nobody may see this";
+
+    /// A VPN with a password, and what plays its process.
+    fn pair() -> (Apart, UnixStream, Receiver<Event>) {
+        let key = "Q".repeat(43) + "=";
+        let file = format!(
+            "[Interface]\nPrivateKey = {key}\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = {key}\nEndpoint = 203.0.113.1:1\nAllowedIPs = 0.0.0.0/0\n"
+        );
+        let read = tunnelrow_core::import::wireguard("a".parse().unwrap(), None, file.as_bytes());
+        let text = SecretText::new(SECRET.to_owned());
+        let beginning = Beginning {
+            profile: read.unwrap().profile,
+            secrets: Secrets::Texts([(Purpose::Password, text)].into()),
+            servers: Vec::new(),
+            local: None,
+        };
+        let (events, asked) = sync_channel(1000);
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let patience = Some(Duration::from_millis(300));
+        theirs.set_read_timeout(patience).unwrap();
+        let apart = Apart::over(ours, None, beginning, Hands::new(1, &events)).unwrap();
+        (apart, theirs, asked)
+    }
+
+    #[test]
+    fn secrets_wait_until_the_process_has_no_rights() {
+        for first in [None, Some(Reply::Bye), Some(Reply::Tell(News::Connecting))] {
+            let (apart, mut theirs, _asked) = pair();
+            apart.order(Order::Renew);
+            if let Some(first) = first {
+                first.write(&mut theirs).unwrap();
+            }
+            let mut heard = Vec::new();
+            let _ = (&theirs).read_to_end(&mut heard);
+            assert!(heard.is_empty(), "{} bytes", heard.len());
+        }
+        let (_apart, mut theirs, _asked) = pair();
+        Reply::Ready.write(&mut theirs).unwrap();
+        let beginning: Beginning = read_value(&mut theirs).unwrap();
+        let Secrets::Texts(texts) = beginning.secrets else {
+            panic!("texts")
+        };
+        assert_eq!(texts[&Purpose::Password].text(), SECRET);
+    }
+
+    #[test]
+    fn a_flood_of_news_reaches_the_service_slowly() {
+        let (_apart, mut theirs, asked) = pair();
+        Reply::Ready.write(&mut theirs).unwrap();
+        for _ in 0..500 {
+            Reply::Tell(News::Connecting).write(&mut theirs).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(700));
+        let count = asked.try_iter().count();
+        assert!((30..=40).contains(&count), "{count}");
+    }
+
+    #[test]
+    fn the_end_of_an_earlier_connection_says_nothing() {
+        let servers = [(), ()].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+        let [one, two] = servers
+            .each_ref()
+            .map(|server| server.local_addr().unwrap());
+        let (events, asked) = sync_channel(100);
+        let hands = Arc::new(Hands::new(1, &events));
+        let stream = Stream::with(hands, |_, server| TcpStream::connect(server)).unwrap();
+        let mut held = Vec::new();
+        for (server, to) in servers.iter().zip([one, two]) {
+            stream.send(to, vec![1, 2, 3]);
+            let (mut other, _) = server.accept().unwrap();
+            let mut message = [0; 5];
+            other.read_exact(&mut message).unwrap();
+            assert_eq!(message, [0, 3, 1, 2, 3]);
+            held.push(other);
+        }
+        let wait = Duration::from_millis(300);
+        assert!(asked.recv_timeout(wait).is_err());
+        assert!(!stream.is_now(1) && stream.is_now(2));
+        // The one of now does count, and once.
+        held.pop();
+        assert!(matches!(
+            asked.recv_timeout(wait),
+            Ok(Event::Broken {
+                turn: 1,
+                connection: 2
+            })
+        ));
+        assert!(asked.recv_timeout(wait).is_err());
+    }
 
     #[test]
     fn a_server_that_takes_nothing_costs_little() {

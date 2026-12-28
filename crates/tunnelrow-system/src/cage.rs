@@ -1,6 +1,6 @@
 #![expect(
     unsafe_code,
-    reason = "the groups of a process can only be changed through system calls"
+    reason = "the groups and the priority of a process can only be changed through system calls"
 )]
 //! A process that reads what strangers say: it owns nothing, sees no network, starts nothing and has little memory.
 //!
@@ -25,16 +25,6 @@ const FIRST: u32 = 1_952_000_000;
 const USERS: u32 = 64;
 
 static TAKEN: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
-
-/// What a process needs besides the sockets that it is started with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Needs {
-    /// Nothing. For our own readers.
-    Nothing,
-    /// Libraries, certificates and other files of the system, and a small directory of its own for files. For a
-    /// program of others.
-    Files,
-}
 
 pub fn is_ours(user: u32) -> bool {
     (FIRST..FIRST + USERS).contains(&user)
@@ -81,14 +71,15 @@ impl Caged {
     /// Starts a process. `command` has to be this program with the words that lead to [`confine`] for this user.
     pub fn start(command: &mut Command, user: User) -> io::Result<Self> {
         let program = command.get_program().into();
-        let child = Arc::new(Mutex::new(Some(spawn(command)?)));
-        #[cfg(target_os = "macos")]
-        watch(Arc::clone(&child));
-        Ok(Self {
-            child,
+        let caged = Self {
+            child: Arc::new(Mutex::new(Some(spawn(command)?))),
             user: Some(user),
             program,
-        })
+        };
+        // Without somebody who watches there is no process.
+        #[cfg(target_os = "macos")]
+        watch(Arc::clone(&caged.child))?;
+        Ok(caged)
     }
 
     /// True once it is gone by itself.
@@ -104,46 +95,74 @@ impl Caged {
     }
 }
 
+/// The first, one that listens, and room for what a library starts.
+const MOST_THREADS: u64 = 8;
+
 /// More than any reader needs. On Linux the system itself keeps to such a limit.
 #[cfg(target_os = "macos")]
 const MOST_MEMORY: u64 = 512 << 20;
 
-/// Bytes that a process really has. `None` when it is gone.
+/// Whether a process takes more than it may. `None` when it is gone.
 #[cfg(target_os = "macos")]
-fn memory(process: libc::pid_t) -> Option<u64> {
+fn takes_too_much(process: libc::pid_t) -> Option<bool> {
     let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v2>::zeroed();
     // SAFETY: for this flavor the system writes one rusage_info_v2, which `usage` has room for. All its fields are
     // numbers, for which zero is a value.
-    unsafe {
+    let memory = unsafe {
         let place = usage.as_mut_ptr().cast();
         (libc::proc_pid_rusage(process, libc::RUSAGE_INFO_V2, place) == 0)
             .then(|| usage.assume_init().ri_phys_footprint)
+    }?;
+    let mut task = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
+    let size = libc::c_int::try_from(size_of::<libc::proc_taskinfo>()).ok()?;
+    // SAFETY: the system writes at most `size` bytes, which is what `task` has room for. All its fields are numbers,
+    // for which zero is a value.
+    let threads = unsafe {
+        let place = task.as_mut_ptr().cast();
+        (libc::proc_pidinfo(process, libc::PROC_PIDTASKINFO, 0, place, size) == size)
+            .then(|| task.assume_init().pti_threadnum)
+    }?;
+    Some(memory > MOST_MEMORY || u64::try_from(threads).is_ok_and(|threads| threads > MOST_THREADS))
+}
+
+/// Puts this thread before all that share their time, so that it also gets its turn when a thousand others are busy.
+#[cfg(target_os = "macos")]
+fn go_first() {
+    // SAFETY: the structure holds only numbers, for which zero is a value. The call reads it and nothing else.
+    unsafe {
+        let mut how: libc::sched_param = std::mem::zeroed();
+        how.sched_priority = libc::sched_get_priority_max(libc::SCHED_RR);
+        libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_RR, &raw const how);
     }
 }
 
-/// Ends a process that takes too much. macOS has limits for memory and does not keep to them.
+/// Ends a process that takes too much. macOS has limits for memory and threads and does not keep to them.
 #[cfg(target_os = "macos")]
-fn watch(child: Arc<Mutex<Option<Child>>>) {
+fn watch(child: Arc<Mutex<Option<Child>>>) -> io::Result<()> {
     let look = move || {
         let mut child = child.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(running) = child.as_mut() else {
             return false;
         };
-        let Some(memory) = libc::pid_t::try_from(running.id()).ok().and_then(memory) else {
-            return false;
-        };
-        if memory > MOST_MEMORY {
-            let _ = running.kill();
+        let process = libc::pid_t::try_from(running.id()).ok();
+        match process.and_then(takes_too_much) {
+            Some(false) => true,
+            Some(true) => {
+                let _ = running.kill();
+                false
+            }
+            None => false,
         }
-        memory <= MOST_MEMORY
     };
-    let _ = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("watch".to_owned())
         .spawn(move || {
+            go_first();
             while look() {
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(50));
             }
-        });
+        })
+        .map(drop)
 }
 
 impl Drop for Caged {
@@ -248,74 +267,35 @@ pub fn end_all(user: u32) -> io::Result<()> {
 }
 
 /// Puts this very process in the cage. Only for a process with one thread that runs as root.
-pub fn confine(user: u32, needs: Needs) -> io::Result<()> {
+pub fn confine(user: u32) -> io::Result<()> {
     if !is_ours(user) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let (file, files) = match needs {
-        Needs::Nothing => (0, 16),
-        Needs::Files => (1 << 20, 32),
-    };
-    #[cfg(target_os = "linux")]
-    let (memory, threads) = match needs {
-        Needs::Nothing => (256 << 20, 8),
-        Needs::Files => (512 << 20, 16),
-    };
     for (what, most) in [
         (Resource::RLIMIT_CORE, 0),
-        (Resource::RLIMIT_FSIZE, file),
-        (Resource::RLIMIT_NOFILE, files),
+        (Resource::RLIMIT_FSIZE, 0),
+        (Resource::RLIMIT_NOFILE, 16),
         // macOS knows this one and does not keep to it.
         #[cfg(target_os = "linux")]
-        (Resource::RLIMIT_DATA, memory),
+        (Resource::RLIMIT_DATA, 256 << 20),
         #[cfg(target_os = "linux")]
-        (Resource::RLIMIT_NPROC, threads),
+        (Resource::RLIMIT_NPROC, MOST_THREADS),
     ] {
         setrlimit(what, most, most)
             .map_err(|error| io::Error::other(format!("{what:?}: {error}")))?;
     }
-    #[cfg(target_os = "linux")]
-    linux::leave(user, needs)?;
+    // The service and all other VPNs go first when the processor is busy.
+    // SAFETY: this takes one number and changes nothing in memory.
+    let _ = unsafe { libc::nice(19) };
     become_user(user)?;
     #[cfg(target_os = "linux")]
-    linux::close_down(needs)?;
+    linux::close_down()?;
     Ok(())
 }
 
-/// The command that starts a program of others in the cage as this user, with its rights to files of the system. It
-/// starts this program first, which goes in the cage with [`enter`] and becomes the other one.
-pub fn command(program: &Path, user: &User) -> io::Result<Command> {
-    let mut command = Command::new(std::env::current_exe()?);
-    command
-        .args(["service", "enter", "--user", &user.number().to_string()])
-        .arg(program)
-        .env_clear()
-        .current_dir("/");
-    Ok(command)
-}
-
-/// Goes in the cage and becomes this program. Only comes back when that fails.
-pub fn enter(user: u32, program: &Path) -> io::Error {
-    use std::os::unix::process::CommandExt;
-    if let Err(error) = confine(user, Needs::Files) {
-        return error;
-    }
-    #[cfg(target_os = "macos")]
-    let command = sandboxed(program, Needs::Files);
-    #[cfg(not(target_os = "macos"))]
-    let command = Ok::<_, io::Error>(Command::new(program));
-    match command {
-        Ok(mut command) => {
-            let error = command.env_clear().exec();
-            io::Error::other(format!("{}: {error}", program.display()))
-        }
-        Err(error) => error,
-    }
-}
-
-/// The words that put a program in the sandbox of macOS. It runs with the rights that this process has by then.
+/// The command that starts this program again in the sandbox of macOS. It runs with the rights that this process has by then.
 #[cfg(target_os = "macos")]
-pub fn sandboxed(program: &Path, needs: Needs) -> io::Result<Command> {
+pub fn sandboxed(program: &Path) -> io::Result<Command> {
     let tool = find("sandbox-exec").ok_or(io::ErrorKind::NotFound)?;
     let program = program.canonicalize().map_err(|error| {
         io::Error::other(format!(
@@ -323,14 +303,10 @@ pub fn sandboxed(program: &Path, needs: Needs) -> io::Result<Command> {
             program.display()
         ))
     })?;
-    let mut profile = String::from(PROFILE);
-    if needs == Needs::Files {
-        profile.push_str(FILES);
-    }
     let mut command = Command::new(tool);
     let mut told = std::ffi::OsString::from("program=");
     told.push(&program);
-    command.args(["-p", &profile, "-D"]).arg(told).arg(program);
+    command.args(["-p", PROFILE, "-D"]).arg(told).arg(program);
     Ok(command)
 }
 
@@ -345,18 +321,8 @@ const PROFILE: &str = r#"(version 1)
 (allow sysctl-read)
 "#;
 
-/// Judging certificates is done by a service of the system.
-#[cfg(target_os = "macos")]
-const FILES: &str = r#"(allow file-read* (subpath "/usr/share") (subpath "/private/etc/ssl") (subpath "/private/var/db/mds") (subpath "/Library/Keychains"))
-(allow file-read-metadata (literal "/etc") (literal "/var") (literal "/private") (literal "/private/etc"))
-(allow mach-lookup (global-name "com.apple.trustd") (global-name "com.apple.trustd.agent") (global-name "com.apple.SecurityServer"))
-"#;
-
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::Needs;
-    use nix::mount::{MsFlags, mount};
-    use nix::sched::{CloneFlags, unshare};
     use nix::sys::signal::Signal;
     use seccompiler::{
         BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
@@ -365,33 +331,13 @@ mod linux {
     use std::collections::BTreeMap;
     use std::io;
 
-    /// Leaves the network and the other things that all programs share. A container can forbid that. The filter below
-    /// then still stops every new connection.
-    pub(super) fn leave(user: u32, needs: Needs) -> io::Result<()> {
-        let shared = CloneFlags::CLONE_NEWNET | CloneFlags::CLONE_NEWIPC | CloneFlags::CLONE_NEWUTS;
-        let _ = unshare(shared);
-        let named = |what: &str, error: nix::Error| io::Error::other(format!("{what}: {error}"));
-        if needs == Needs::Files {
-            let none = None::<&str>;
-            unshare(CloneFlags::CLONE_NEWNS)
-                .map_err(|error| named("a view of its own on files", error))?;
-            mount(none, "/", none, MsFlags::MS_REC | MsFlags::MS_PRIVATE, none)
-                .map_err(|error| named("a view of its own on files", error))?;
-            let options = format!("size=1m,mode=700,uid={user},gid={user}");
-            let flags = MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC;
-            mount(none, "/tmp", Some("tmpfs"), flags, Some(options.as_str()))
-                .map_err(|error| named("a /tmp of its own", error))?;
-        }
-        Ok(())
-    }
-
     /// No new rights, no look from outside, an end together with the service, and only the calls that are needed.
-    pub(super) fn close_down(needs: Needs) -> io::Result<()> {
+    pub(super) fn close_down() -> io::Result<()> {
         nix::sys::prctl::set_no_new_privs()?;
         nix::sys::prctl::set_dumpable(false)?;
         nix::sys::prctl::set_pdeathsig(Signal::SIGKILL)?;
         let failed = |error: &dyn std::fmt::Display| io::Error::other(error.to_string());
-        for filter in filters(needs).map_err(|error| failed(&error))? {
+        for filter in filters().map_err(|error| failed(&error))? {
             apply_filter(&filter).map_err(|error| failed(&error))?;
         }
         Ok(())
@@ -449,96 +395,36 @@ mod linux {
         libc::SYS_time,
     ];
 
-    const FILES: &[i64] = &[
-        libc::SYS_execve,
-        libc::SYS_mmap,
-        libc::SYS_mprotect,
-        libc::SYS_openat,
-        libc::SYS_unlinkat,
-        libc::SYS_mkdirat,
-        libc::SYS_pread64,
-        libc::SYS_lseek,
-        libc::SYS_newfstatat,
-        libc::SYS_statx,
-        libc::SYS_statfs,
-        libc::SYS_fstatfs,
-        libc::SYS_readlinkat,
-        libc::SYS_faccessat,
-        libc::SYS_faccessat2,
-        libc::SYS_getdents64,
-        libc::SYS_getcwd,
-        libc::SYS_uname,
-        libc::SYS_sysinfo,
-        libc::SYS_umask,
-        libc::SYS_getgid,
-        libc::SYS_getegid,
-        libc::SYS_getppid,
-        libc::SYS_prlimit64,
-        libc::SYS_getrusage,
-        libc::SYS_pipe2,
-        libc::SYS_dup3,
-        libc::SYS_pselect6,
-        libc::SYS_eventfd2,
-        libc::SYS_epoll_create1,
-        libc::SYS_epoll_ctl,
-        libc::SYS_epoll_pwait,
-        libc::SYS_getsockname,
-        libc::SYS_getpeername,
-        libc::SYS_ioctl,
-        libc::SYS_prctl,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_open,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_stat,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_lstat,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_access,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_readlink,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_unlink,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_mkdir,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_rmdir,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_select,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_epoll_wait,
-        #[cfg(target_arch = "x86_64")]
-        libc::SYS_arch_prctl,
-    ];
-
     type Found<T> = Result<T, seccompiler::BackendError>;
 
     /// True when the bits of `mask` in an argument are exactly `value`.
-    fn bits(argument: u8, mask: u64, value: u64) -> Found<Vec<SeccompRule>> {
+    fn bits(argument: u8, mask: u64, value: u64) -> Found<SeccompCondition> {
         let compare = SeccompCmpOp::MaskedEq(mask);
-        let is = SeccompCondition::new(argument, SeccompCmpArgLen::Qword, compare, value)?;
-        Ok(vec![SeccompRule::new(vec![is])?])
+        SeccompCondition::new(argument, SeccompCmpArgLen::Qword, compare, value)
     }
 
-    pub(super) fn filters(needs: Needs) -> Found<Vec<BpfProgram>> {
+    pub(super) fn filters() -> Found<Vec<BpfProgram>> {
         let arch = std::env::consts::ARCH.try_into()?;
         let mut calls: BTreeMap<i64, Vec<SeccompRule>> =
             WORDS.iter().map(|call| (*call, Vec::new())).collect();
-        let thread = u64::from(libc::CLONE_THREAD.cast_unsigned());
-        let runs = u64::from(libc::PROT_EXEC.cast_unsigned());
+        let number = |bits: libc::c_int| u64::from(bits.cast_unsigned());
+        let rule = |all: Vec<SeccompCondition>| SeccompRule::new(all);
         // Threads, but no processes.
-        calls.insert(libc::SYS_clone, bits(0, thread, thread)?);
-        match needs {
-            Needs::Nothing => {
-                // Memory that cannot be run.
-                calls.insert(libc::SYS_mmap, bits(2, runs, 0)?);
-                calls.insert(libc::SYS_mprotect, bits(2, runs, 0)?);
-                // Naming a thread or a piece of memory.
-                let mut named = bits(0, u64::MAX, 15)?;
-                named.extend(bits(0, u64::MAX, 0x5356_4d41)?);
-                calls.insert(libc::SYS_prctl, named);
-            }
-            Needs::Files => calls.extend(FILES.iter().map(|call| (*call, Vec::new()))),
-        }
+        let thread = number(libc::CLONE_THREAD);
+        calls.insert(libc::SYS_clone, vec![rule(vec![bits(0, thread, thread)?])?]);
+        // Memory that cannot be run, and only of the kind that the limit counts: not shared with others, not growing
+        // like a stack, not in huge pages.
+        let runs = number(libc::PROT_EXEC);
+        let kinds = number(libc::MAP_TYPE | libc::MAP_GROWSDOWN | libc::MAP_HUGETLB);
+        let private = bits(3, kinds, number(libc::MAP_PRIVATE))?;
+        calls.insert(
+            libc::SYS_mmap,
+            vec![rule(vec![bits(2, runs, 0)?, private])?],
+        );
+        calls.insert(libc::SYS_mprotect, vec![rule(vec![bits(2, runs, 0)?])?]);
+        // Naming a thread or a piece of memory.
+        let named = |what| rule(vec![bits(0, u64::MAX, what)?]);
+        calls.insert(libc::SYS_prctl, vec![named(15)?, named(0x5356_4d41)?]);
         let refuse = |code: i32| SeccompAction::Errno(code.cast_unsigned());
         let first = SeccompFilter::new(calls, refuse(libc::EPERM), SeccompAction::Allow, arch)?;
         let newer = BTreeMap::from([(libc::SYS_clone3, Vec::new())]);
@@ -553,9 +439,7 @@ mod linux {
 
         #[test]
         fn the_filters_can_be_made() {
-            for needs in [Needs::Nothing, Needs::Files] {
-                assert_eq!(filters(needs).unwrap().len(), 2);
-            }
+            assert_eq!(filters().unwrap().len(), 2);
         }
     }
 }
@@ -579,7 +463,7 @@ mod tests {
     #[test]
     fn no_other_user_is_touched() {
         for user in [0, 501, 1000, FIRST - 1, FIRST + USERS] {
-            confine(user, Needs::Nothing).unwrap_err();
+            confine(user).unwrap_err();
             end_all(user).unwrap_err();
         }
         if !geteuid().is_root() {

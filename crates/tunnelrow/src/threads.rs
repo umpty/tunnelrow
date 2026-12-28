@@ -71,6 +71,7 @@ pub(crate) enum Event {
     /// The connection over TCP is gone.
     Broken {
         turn: u64,
+        connection: u64,
     },
     /// A driver wants to talk to a server, or only wants to know what the network is.
     Open {

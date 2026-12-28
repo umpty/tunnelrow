@@ -48,12 +48,14 @@ The process is in a cage from `cage.rs` before it gets a secret or a byte of the
 | | Linux | macOS |
 |---|---|---|
 | User | One of 64 numbers from 1952000000, for one process at a time | The same |
-| Network | An empty namespace, and no call that opens a socket | Sandbox |
+| Network | No call that opens a socket | Sandbox |
 | Files, other programs | No call that opens or starts one | Sandbox: only libraries of the system, and only itself |
-| Memory | 256 MB by the system | 512 MB, looked at ten times a second |
-| Its end | With the service, and everything of its user | The next service ends what is left |
+| Memory | 256 MB by the system, and no memory that can be shared | 512 MB, looked at twenty times a second |
+| Threads | 8 by the system | 8, looked at just as often by a thread that goes before all others |
+| Processor | After everything else | The same |
+| Its end | With the service, and everything of its user | The next service, `repair` or `uninstall` ends what is left |
 
-A program of others, such as a library for one kind, uses `cage::command`: it can also read files of the system and has a small `/tmp` of its own on Linux.
+The cage is only for readers of our own. A program of others needs more, such as files, and has no cage yet.
 
 ## Data
 

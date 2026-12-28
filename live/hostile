@@ -57,7 +57,7 @@ rm -rf "$state"
 start
 python3 - "$run/control" << 'END'
 import json, socket, sys
-names = {"work": "eva"} | {f"h-{what}": f"hostile {what}" for what in "probe numbers offers news packets garbage deaf memory".split()}
+names = {"work": "eva"} | {f"h-{what}": f"hostile {what}" for what in "probe numbers offers news packets garbage deaf memory shared threads end".split()}
 for name, user in names.items():
     s = socket.socket(socket.AF_UNIX)
     s.connect(sys.argv[1])
@@ -74,13 +74,13 @@ until_it_is h-probe ended "a process that was taken over ends"
 is "there is nothing that it could do" "it could: " "$(line h-probe problem)"
 tr off h-probe
 
-for what in numbers offers news packets garbage deaf memory; do
+for what in numbers offers news packets garbage deaf memory shared threads end; do
   before=$(memory "$service")
   tr on "h-$what" --no-wait > /dev/null 2>&1
   sleep 1
   case $what in
     # These are over at once, and it is said why.
-    garbage | numbers | memory) ;;
+    garbage | numbers | memory | shared | threads | end) ;;
     *) is "$what: it is at work" yes "$([ -n "$(readers)" ] && echo yes)" ;;
   esac
   sleep 5
@@ -95,16 +95,39 @@ for _ in range(60000):
   is "$what: the other VPN goes on" hello "$(back 10.66.200.1)"
   after=$(memory "$service")
   is "$what: it does not grow" yes "$([ $((after - before)) -lt 60000 ] && echo yes || echo "$before to $after kB")"
-  [ "$what" != memory ] || is "memory: it had an end" ended "$(line h-memory condition)"
+  case $what in
+    memory | shared)
+      is "$what: it had an end" ended "$(line "h-$what" condition)"
+      # Linux gives no more. On macOS the service ends a process that takes more.
+      took=$(line "h-$what" problem)
+      if [ "$(uname)" = Linux ]; then
+        is "$what: it got no more than it may" yes "$([ "${took% MB}" -le 256 ] && echo yes || echo "$took")"
+      else
+        is "$what: it was ended" "the part that speaks with the server stopped" "$took"
+      fi
+      ;;
+    threads)
+      if [ "$(uname)" = Linux ]; then
+        reader=$(readers)
+        is "threads: there are no more than it may have" 8 "$(awk '/^Threads/ { print $2 }' "/proc/$reader/status")"
+        is "threads: and they go last" 19 "$(ps -o ni= -p "$reader" | xargs)"
+      else
+        is "threads: it was ended" ended "$(line h-threads condition)"
+      fi
+      ;;
+    end)
+      is "end: it is over" ended "$(line h-end condition)"
+      is "end: and its process is gone" "" "$(readers)"
+      tr on h-end --no-wait > /dev/null 2>&1
+      sleep 1
+      is "end: it can be started again" ended "$(line h-end condition)"
+      ;;
+  esac
   is "$what: it can be switched off" yes "$(quick off "h-$what")"
   is "$what: and is off" off "$(line "h-$what" condition)"
 done
 sleep 1
 is "nothing of them is left" "" "$(readers)"
-
-echo "== a program of others"
-is "it runs as the user that it was given" 1952000010 "$("$program" service enter --user 1952000010 "$(command -v id)" 2>&1 | sed 's/^uid=\([0-9]*\).*/\1/')"
-is "it is never another user of the machine" 1 "$("$program" service enter --user 0 "$(command -v id)" 2>&1 | grep -c tunnelrow:)"
 
 echo "== one process and another"
 tr on h-deaf h-news --no-wait > /dev/null 2>&1
@@ -154,8 +177,6 @@ if [ "$(uname)" = Linux ]; then
   reader=${pids%% *}
   is "it has no new rights and a filter for calls" "1 2" "$(awk '/^(NoNewPrivs|Seccomp):/ { print $2 }' "/proc/$reader/status" | xargs)"
   is "and no capability" 0000000000000000 "$(awk '/^CapEff/ { print $2 }' "/proc/$reader/status")"
-  # A container forbids looking into the network of another process.
-  ! nsenter --net="/proc/$reader/ns/net" true 2> /dev/null || is "its network is empty" lo "$(nsenter --net="/proc/$reader/ns/net" ip -o link | awk -F': ' '{ print $2 }' | xargs)"
 fi
 kill -9 "$service"
 wait "$service" 2> /dev/null
@@ -163,14 +184,21 @@ sleep 1
 # On macOS one that does not listen stays until the next service comes.
 [ "$(uname)" != Linux ] || is "they end with the service" "" "$(readers)"
 # One that stayed, as after a crash of the service.
-python3 -c 'import os, time
+leave_one() { python3 -c 'import os, time
 if os.fork() == 0:
-    os.setsid(); os.setgid(1952000003); os.setuid(1952000003); time.sleep(600)'
+    os.setsid(); os.setgid(1952000003); os.setuid(1952000003); time.sleep(600)'; }
+leave_one
 is "one is left behind" yes "$([ -n "$(readers)" ] && echo yes)"
 start
 sleep 1
 tr off --all
 sleep 1
 is "the next service ends it" "" "$(readers)"
+kill -9 "$service"
+wait "$service" 2> /dev/null
+leave_one
+is "one is left behind" yes "$([ -n "$(readers)" ] && echo yes)"
+"$program" service uninstall
+is "uninstall ends it" "" "$(readers)"
 is "no error of ours" 0 "$(grep -c panicked "$work/log")"
 exit "$failed"
