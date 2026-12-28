@@ -47,7 +47,7 @@ jobs:
           node-version-file: ui/.node-version
           package-manager-cache: false
       - run: make bundle
-      - run: xvfb-run --auto-servernum dbus-run-session -- sh -c 'openbox & exec live/window-linux dist/*.deb "$0"' "$RUNNER_TEMP/window"
+      - run: xvfb-run --auto-servernum dbus-run-session -- live/window-linux dist/*.deb "$RUNNER_TEMP/window"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:

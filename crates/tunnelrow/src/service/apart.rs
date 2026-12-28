@@ -583,9 +583,12 @@ mod tests {
     fn a_flood_of_news_reaches_the_service_slowly() {
         let (_apart, mut theirs, asked) = pair();
         Reply::Ready.write(&mut theirs).unwrap();
-        for _ in 0..500 {
-            Reply::Tell(News::Connecting).write(&mut theirs).unwrap();
-        }
+        // It has to wait itself when the socket is full, and ends with the other side.
+        std::thread::spawn(
+            move || {
+                while Reply::Tell(News::Connecting).write(&mut theirs).is_ok() {}
+            },
+        );
         std::thread::sleep(Duration::from_millis(700));
         let count = asked.try_iter().count();
         assert!((30..=40).contains(&count), "{count}");
