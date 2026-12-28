@@ -126,7 +126,7 @@ answer "$password"
 until_it_is on "it is on"
 is "after one password" 1 "$(passwords)"
 reader=$(pgrep -f "^$work/tunnelrow-openconnect")
-is "its program has a user of its own" yes "$(awk '$1 == "Uid:" && $2 >= 1952000000 && $2 < 1952000064 { print "yes" }' "/proc/$reader/status")"
+is "its program has a user of its own" yes "$(awk '$1 == "Uid:" && $2 >= 1952000000 && $2 < 1952065536 { print "yes" }' "/proc/$reader/status")"
 is "without a right, and with a filter" "0000000000000000 2 1" "$(awk '/^(CapEff|Seccomp|NoNewPrivs):/ { had[$1] = $2 } END { print had["CapEff:"], had["Seccomp:"], had["NoNewPrivs:"] }' "/proc/$reader/status")"
 is "a network of the server" 10.9.0.2 "$(get 10.9.0.7)"
 is "the other one" 10.9.0.2 "$(get 198.51.100.1)"

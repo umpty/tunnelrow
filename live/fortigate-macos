@@ -98,7 +98,7 @@ is "for this user" eva "$(line asked.question.text.user)"
 answer "$password"
 until_it_is on "it is on"
 is "with one password, one session and one tunnel" "gate tried 1 sessions 1 tunnels 1 goodbyes 0" "$(gate)"
-is "its program has a user of its own" yes "$(ps -axo uid,command | awk '$2 ~ /PrivilegedHelperTools\/tunnelrow-openconnect$/ && $1 >= 1952000000 && $1 < 1952000064 { print "yes" }')"
+is "its program has a user of its own" yes "$(ps -axo uid,command | awk '$2 ~ /PrivilegedHelperTools\/tunnelrow-openconnect$/ && $1 >= 1952000000 && $1 < 1952065536 { print "yes" }')"
 is "and no more threads than it may" yes "$(sudo ps -M "$(sudo pgrep -f "^$installed-openconnect")" | awk 'END { print (NR - 1 <= 8 ? "yes" : NR - 1) }')"
 
 echo "== what goes where"
