@@ -4,7 +4,7 @@
 
 Runs several VPNs at the same time, each for its own part of the traffic, also one through another.
 
-**Not ready for use.** It is not released, and the protection against leaks still has [known gaps](https://github.com/umpty/tunnelrow/issues). See the [roadmap](docs/roadmap.md). Today it runs WireGuard files from the command line, on Linux and macOS. A window comes next.
+**Not ready for use.** It is not released, and the protection against leaks still has [known gaps](https://github.com/umpty/tunnelrow/issues). See the [roadmap](docs/roadmap.md). Today it runs WireGuard and OpenVPN files from the command line, on Linux and macOS. A window comes next.
 
 ## Install and update
 
@@ -28,7 +28,7 @@ tunnelrow status
 tunnelrow off nl-1
 ```
 
-`import` also takes a folder or a zip with files, and `-` for standard input. Nothing in a file is ever run: scripts such as `PostUp` are shown and left out.
+`import` takes `.conf` and `.ovpn` files, a folder or a zip with them, and `-` for standard input. Nothing in a file is ever run: scripts such as `PostUp` are shown and left out.
 
 | Command | |
 |---|---|
@@ -39,6 +39,16 @@ tunnelrow off nl-1
 | `remove <name>` | Removes a VPN and its keys |
 
 `--json` writes one document. Exit codes: 0 done, 1 not done, 2 wrong usage, 3 switched on and not connected yet.
+
+### OpenVPN
+
+A file for OpenVPN works with servers of 2.4 and newer, over UDP and TCP. Keys and certificates can be in the file, or next to it in files with an ending such as `.crt`, `.key` or `.pem`. Name, password, a code and the passphrase of a key are asked when they are needed, and kept only when you say so.
+
+What belongs in the VPN is often only known once it is connected. Before the very first connection nothing can be held back for it, and `status` says so.
+
+A setting that this program does not know is named and left out. When it matters for safety, the file is refused: `tap`, a static key, compression that is not known, or a check of the server that cannot be done. Ciphers are AES in GCM or CBC and ChaCha20. TLS is 1.2 or newer, and certificates need RSA with 2048 bits or a curve, and SHA-256.
+
+What an OpenVPN server says is read by a process without rights, as the user `nobody`.
 
 ### Rules
 

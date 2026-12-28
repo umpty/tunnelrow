@@ -4,7 +4,7 @@
 
 tunnelrow talks to:
 
-- VPN servers, over UDP;
+- VPN servers, over UDP or TCP;
 - the network of the machine: one interface, routes, a firewall and the DNS setting, through the tools of the system;
 - the user, by a command line;
 - a public DNS server, only when somebody asks for the exit address of a VPN.
@@ -22,6 +22,8 @@ It connects to nothing else.
 | `adapter`, `wireguard` | What the router needs of a VPN, and the first kind | `boringtun` |
 | `kind` | What a kind with a protocol of its own has to do, and what it can ask | `profile` |
 | `engine` | The router between the interface and all VPNs | All of the above |
+| `apart` | What the service and the process of an adapter say to each other | `adapter`, `kind` |
+| `crates/tunnelrow-openvpn` | OpenVPN from the side of the client, and its files. No files, sockets or threads | The core, `rustls`, `ring` |
 | `crates/tunnelrow-system` | The interface, routes, firewall, DNS, sockets around our own routes, and the journal | The core |
 | `crates/tunnelrow-client` | Finding files, and talking to the service | The core |
 | `crates/tunnelrow` | The command line and the service in one program | All of the above |
@@ -32,6 +34,8 @@ It connects to nothing else.
 ## Concurrency
 
 The service is one loop that owns everything. What waits has a thread and tells the loop through one bounded channel: one for the interface, one for each socket, one for each request, one for changes of the network, one for signals. Nothing is shared and nothing is locked. When the loop is behind, packets wait in the queues of the system and are dropped there, as on any network.
+
+Protocols other than WireGuard run in a process of their own for each VPN: `tunnelrow service speak`, as `nobody`, with one socket to the service and nothing else. The service sends it datagrams and packets and gets the same back. It takes nothing on trust: an address to send to has to be a server of the profile, an offer is checked, and a packet has to fit a known flow. When the process dies the VPN ends, and its traffic stays stopped.
 
 ## Data
 
