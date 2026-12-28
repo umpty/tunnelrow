@@ -3,3 +3,8 @@
 9ddeb0402210df3d8425a80b997527cf4575317a:crates/tunnelrow-openvpn/tests/locked-aes256.pem:private-key:1
 9ddeb0402210df3d8425a80b997527cf4575317a:crates/tunnelrow-openvpn/tests/locked-des3.pem:private-key:1
 9ddeb0402210df3d8425a80b997527cf4575317a:crates/tunnelrow-openvpn/tests/locked-new.pem:private-key:1
+a8d3dfbaf04eba9797f3ff6f57072ce973c9b2c7:crates/tunnelrow-openvpn/tests/locked-aes128.pem:private-key:1
+a8d3dfbaf04eba9797f3ff6f57072ce973c9b2c7:crates/tunnelrow-openvpn/tests/locked-aes192.pem:private-key:1
+a8d3dfbaf04eba9797f3ff6f57072ce973c9b2c7:crates/tunnelrow-openvpn/tests/locked-aes256.pem:private-key:1
+a8d3dfbaf04eba9797f3ff6f57072ce973c9b2c7:crates/tunnelrow-openvpn/tests/locked-des3.pem:private-key:1
+a8d3dfbaf04eba9797f3ff6f57072ce973c9b2c7:crates/tunnelrow-openvpn/tests/locked-new.pem:private-key:1
