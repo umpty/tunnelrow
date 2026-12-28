@@ -75,7 +75,8 @@ const line = z.object({
   asked: asked.optional(),
   /** How its server called itself when it proved who it is. */
   proved: z.string().optional(),
-  warnings: z.array(z.enum(['weak', 'unproven'])).default([]),
+  /** Words of the service. A newer one can have more of them. */
+  warnings: z.array(z.string()).default([]),
   problem: z.string().optional(),
 });
 export type Line = z.infer<typeof line>;

@@ -104,8 +104,16 @@ test('says what is not as safe as it could be', async ({ page }) => {
   const main = page.getByRole('main');
   await expect(main).toContainText('Weak ciphers');
   await expect(main).toContainText('Server not proven');
+  await expect(main).toContainText('Another program uses IPsec');
+  await expect(main).toContainText('later');
   await expect(main).toContainText('vpn-3.example.net');
   await accessible(page);
+  // They come and go while it is on.
+  await page.evaluate(() => Object(window).warn(['same-port']));
+  await expect(main).toContainText('Shares its port with another program');
+  await expect(main).not.toContainText('Weak ciphers');
+  await page.evaluate(() => Object(window).warn([]));
+  await expect(main).not.toContainText('Shares its port');
 });
 
 for (const scheme of ['light', 'dark'] as const) {

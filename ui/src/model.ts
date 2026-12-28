@@ -118,10 +118,16 @@ export function networks(text: string): readonly string[] | undefined {
   );
 }
 
-/** What is not as safe as it could be. */
+const warned = new Map([
+  ['weak', 'Weak ciphers'],
+  ['unproven', 'Server not proven'],
+  ['beside', 'Another program uses IPsec'],
+  ['same-port', 'Shares its port with another program'],
+]);
+
+/** What is not as safe as it could be. One that this window does not know is shown as the service calls it. */
 export function warnings(line: Line): readonly string[] {
-  const words = { weak: 'Weak ciphers', unproven: 'Server not proven' } as const;
-  return line.warnings.map((warning) => words[warning]);
+  return line.warnings.map((warning) => warned.get(warning) ?? warning);
 }
 
 export function moved<T>(list: readonly T[], from: number, to: number): T[] {

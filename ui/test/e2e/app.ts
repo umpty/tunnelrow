@@ -26,7 +26,7 @@ function door({ kind, question }: { kind: string; question: unknown }): void {
             networks: ['10.9.0.0/16'],
             networks_in_all: 1,
             ...(kind === 'weak'
-              ? { warnings: ['weak', 'unproven'], proved: 'vpn-3.example.net' }
+              ? { warnings: ['weak', 'unproven', 'beside', 'later'], proved: 'vpn-3.example.net' }
               : {}),
             received: 48_200_000,
             sent: 3_100_000,
@@ -68,6 +68,9 @@ function door({ kind, question }: { kind: string; question: unknown }): void {
       asked.push([name, input]);
     }
     const { names, address, settings } = Object(input);
+    Object.assign(window, {
+      warn: (warnings: string[]) => Object.assign(lines[0] ?? {}, { warnings }),
+    });
     switch (name) {
       case 'news':
         return {
