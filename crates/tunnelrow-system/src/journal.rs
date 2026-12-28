@@ -67,10 +67,11 @@ pub fn write_whole(path: &Path, text: &[u8]) -> io::Result<()> {
     }
     let mut file = match options.open(&new) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
-            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-            builder.create(directory)?;
+            std::os::unix::fs::DirBuilderExt::mode(&mut fs::DirBuilder::new(), 0o700)
+                .create(directory)?;
+            #[cfg(not(unix))]
+            fs::create_dir(directory)?;
             options.open(&new)?
         }
         file => file?,
