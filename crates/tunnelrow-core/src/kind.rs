@@ -346,5 +346,19 @@ mod tests {
             panic!("a code")
         };
         assert_eq!(text.len(), LONGEST_TEXT);
+        let long = "x".repeat(LONGEST_REASON * 2);
+        let lost = News::Lost {
+            reason: Some(long.clone()),
+        };
+        for news in [lost, News::Ended { reason: long }] {
+            match news.checked() {
+                News::Lost {
+                    reason: Some(reason),
+                }
+                | News::Ended { reason } => assert_eq!(reason.len(), LONGEST_REASON),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(News::Connecting.checked(), News::Connecting);
     }
 }
