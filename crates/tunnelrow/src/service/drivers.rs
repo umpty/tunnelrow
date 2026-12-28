@@ -267,6 +267,13 @@ impl Service {
         let Some(name) = self.turned(turn) else {
             return;
         };
+        if let Some(node) = self.nodes.get_mut(&name)
+            && node.asking != server.is_none()
+        {
+            // Its own question for the DNS may only leave while it has one.
+            node.asking = server.is_none();
+            self.report(Self::arrange);
+        }
         if let (Some(server), Some(node)) = (server, self.nodes.get_mut(&name)) {
             if !may_open(&node.servers, &node.opened, server) {
                 // Without an answer the driver hears that it may not.

@@ -10,12 +10,14 @@ use tunnelrow_core::settings::Settings;
 use zeroize::Zeroizing;
 
 #[derive(Debug, thiserror::Error)]
-#[error("the service of tunnelrow does not run. Install it with: sudo tunnelrow service install")]
+#[error(
+    "the service of tunnelrow does not run. Install it with: sudo tunnelrow service install. If this machine has no internet, traffic may still be stopped. Give the network back with: sudo tunnelrow service repair"
+)]
 struct NotThere;
 
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "the service of tunnelrow does not run and holds the internet closed. Start it with: sudo tunnelrow service install, or open it with: sudo tunnelrow service open"
+    "the service of tunnelrow does not run and holds the internet closed. Start it with: sudo tunnelrow service install, or give the network back with: sudo tunnelrow service repair"
 )]
 struct Held;
 
@@ -78,13 +80,15 @@ pub fn ask(request: &Request) -> anyhow::Result<Reply> {
     let mut stream = connect()?;
     let mut line = Zeroizing::new(serde_json::to_vec(request)?);
     line.push(b'\n');
-    stream.write_all(&line)?;
+    // One that refuses at once does not read the question, and still says why.
+    let sent = stream.write_all(&line);
     let mut answer = Vec::new();
-    BufReader::new(stream)
+    let heard = BufReader::new(stream)
         .take(LONGEST_LINE)
-        .read_until(b'\n', &mut answer)
-        .context("the service of tunnelrow does not answer")?;
+        .read_until(b'\n', &mut answer);
     if answer.is_empty() {
+        sent.and(heard)
+            .context("the service of tunnelrow does not answer")?;
         bail!(
             "the service of tunnelrow did not answer. It serves the user who installed it, and root"
         );

@@ -30,6 +30,17 @@ pub struct Arrangement {
     pub dns: Option<Dns>,
 }
 
+/// What a look at the system shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holds {
+    All,
+    /// Nothing was taken away, but it has to be made again: the network named its own DNS servers, as every network does
+    /// when it comes, or the owner changed what was in the way.
+    Again,
+    /// Another program took something away that stops or leads traffic.
+    Less(&'static str),
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SystemError {
     #[error(transparent)]
@@ -38,4 +49,6 @@ pub enum SystemError {
     File(&'static str, std::io::Error),
     #[error("{0}")]
     Unable(String),
+    #[error("still there: {}", .0.join("; "))]
+    Left(Vec<String>),
 }
