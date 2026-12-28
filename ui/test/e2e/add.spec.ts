@@ -111,7 +111,7 @@ test('says what is not as safe as it could be', async ({ page }) => {
 for (const scheme of ['light', 'dark'] as const) {
   for (const [width, height] of [
     [390, 360],
-    [860, 600],
+    [860, 568],
   ] as const) {
     test(`the form fits ${width} pixels in ${scheme}`, async ({ page, browserName }, info) => {
       // In WebKit a picture needs a style that the policy of the page refuses.
@@ -132,6 +132,10 @@ for (const scheme of ['light', 'dark'] as const) {
       expect(box?.height).toBeLessThanOrEqual(height);
       expect(await dialog.evaluate((element) => element.scrollWidth - element.clientWidth)).toBe(0);
       await shot('form');
+      if (width > 640) {
+        // As the window opens, all of it can be seen.
+        expect(await dialog.evaluate((one) => one.scrollHeight - one.clientHeight)).toBe(0);
+      }
       await page.keyboard.press('Enter');
       await expect(dialog.getByRole('alert')).toHaveText('Name is missing');
       await expect(dialog.getByRole('alert')).toBeInViewport();

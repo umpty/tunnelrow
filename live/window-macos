@@ -52,6 +52,8 @@ sleep 3
 osascript -e 'tell application "System Events" to tell process "UserNotificationCenter" to click button "Allow" of window 1' > /dev/null || true
 open "$app"
 sleep 8
+# What the system itself says lies over the window.
+launchctl bootout "gui/$(id -u)/com.apple.notificationcenterui.agent" 2> /dev/null || true
 picture empty
 is "a window is there without the service" 1 "$(ask 'count windows')"
 sudo "$app/Contents/MacOS/tunnelrow" service install

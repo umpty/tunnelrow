@@ -33,13 +33,11 @@ function office(): Form {
   const plain = check('Send the password unprotected');
   return {
     body: [
-      field('Server', server),
-      field('User name', user),
+      el('div', { class: 'pair' }, field('Server', server), field('User name', user)),
       field('Carries', carries),
       some,
       field('Domains', domains),
-      old.element,
-      plain.element,
+      el('div', {}, old.element, plain.element),
     ],
     says: () => {
       const inside = carries.value === 'all' ? ['0.0.0.0/0'] : networks(where.value);
