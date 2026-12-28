@@ -56,6 +56,16 @@ fn has_six(interface: &str) -> bool {
     fs::read_to_string(off).is_ok_and(|off| off.trim() == "0")
 }
 
+/// Whether the system checks senders strictly. The highest value of the two counts.
+fn is_strict(interface: &str) -> bool {
+    let read = |name: &str| {
+        let file = format!("/proc/sys/net/ipv4/conf/{name}/rp_filter");
+        let text = fs::read_to_string(file).ok()?;
+        text.trim().parse::<u8>().ok()
+    };
+    read("all").max(read(interface)) == Some(1)
+}
+
 /// More of them take too long to make.
 const MOST_ROUTES: usize = 50_000;
 
@@ -82,6 +92,7 @@ pub fn link(own: Option<&str>) -> Link {
         .find_map(|route| text(route, "dev"))
         .map(str::to_owned);
     let mut link = Link {
+        strict: interface.as_deref().is_some_and(is_strict),
         gateway4: gateway(&four),
         gateway6: gateway(&six),
         mtu: USUAL_MTU,
@@ -181,8 +192,8 @@ fn file_counts() -> bool {
 
 /// The routes in our table. A network that goes directly is thrown back to the other tables.
 ///
-/// So is the gateway itself, whatever its network does. With a strict check of senders the system otherwise takes a
-/// question of the gateway about who has our address for a false one, stays silent, and is soon not reached any more.
+/// So is the gateway of IPv4 itself when the system checks senders strictly. It otherwise takes a question of the
+/// gateway about who has our address for a false one, stays silent, and is soon not reached any more.
 /// The firewall still stops what programs send to it.
 fn routes(arrangement: &Arrangement, interface: &str, six: bool, link: &Link) -> BTreeSet<String> {
     let table = &arrangement.table;
@@ -198,16 +209,10 @@ fn routes(arrangement: &Arrangement, interface: &str, six: bool, link: &Link) ->
             routes.insert(format!("throw {}", entry.network));
         }
     }
-    let gateways = [link.gateway4, link.gateway6.filter(|_| six)];
-    for gateway in gateways.into_iter().flatten() {
-        if table
-            .find(gateway)
-            .is_some_and(|entry| entry.way != Way::Direct)
-        {
-            let network = IpNet::from(gateway);
-            routes.remove(&format!("{network} dev {interface}"));
-            routes.insert(format!("throw {network}"));
-        }
+    if let Some((gateway, _)) = link.router_in(table) {
+        let network = IpNet::from(gateway);
+        routes.remove(&format!("{network} dev {interface}"));
+        routes.insert(format!("throw {network}"));
     }
     routes
 }
@@ -471,13 +476,10 @@ impl System {
 
     /// False when another program wrote its own DNS servers over ours, as one for a new network does.
     fn holds_resolv(&self) -> bool {
-        let ours = self
-            .journal
-            .changes
-            .resolv
-            .as_ref()
-            .map(|resolv| &resolv.ours);
-        ours.is_none_or(|ours| fs::read_to_string(RESOLV).is_ok_and(|now| now == *ours))
+        match &self.journal.changes.resolv {
+            Some(resolv) => fs::read_to_string(RESOLV).is_ok_and(|now| now == resolv.ours),
+            None => !is_ours(),
+        }
     }
 
     fn take_resolv(&mut self, dns: &Dns) -> Result<(), SystemError> {
@@ -602,25 +604,63 @@ fn ours(dns: &Dns, before: Option<&str>) -> String {
     ours
 }
 
-/// The text of the owner: what is there now when that is not ours, otherwise what ours or the journal remembers.
+/// A line that sends questions to us, whoever wrote it.
+fn names_us(line: &str) -> bool {
+    line.trim()
+        .strip_prefix("nameserver")
+        .and_then(|address| address.trim().parse().ok())
+        .is_some_and(tunnelrow_core::engine::is_dns)
+}
+
+/// Whether this is our text, or somebody else's with ours in it. Programs save this file and put it back later, and
+/// write lines of their own above or below.
+fn has_ours(text: &str) -> bool {
+    text.lines()
+        .any(|line| line == HEAD.trim_end() || names_us(line))
+}
+
+/// The text of the owner: what is there now when nothing of ours is in it. Otherwise what ours or the journal remembers,
+/// after the lines that others added since.
 fn earlier(now: &str, resolv: Option<&Resolv>) -> Option<String> {
-    if !now.starts_with(HEAD) {
+    if !has_ours(now) {
         return Some(now.to_owned());
     }
     let kept: Vec<&str> = now
         .split('\n')
         .filter_map(|line| line.strip_prefix(KEPT))
         .collect();
-    if !kept.is_empty() {
-        return Some(kept.join("\n"));
+    let before = if kept.is_empty() {
+        resolv
+            .map(|resolv| resolv.before.clone())
+            .filter(|before| !has_ours(before))
+    } else {
+        Some(kept.join("\n"))
+    };
+    let known: BTreeSet<&str> = before.iter().flat_map(|before| before.lines()).collect();
+    let added: Vec<&str> = now
+        .lines()
+        .filter(|line| *line != HEAD.trim_end() && !line.starts_with(KEPT) && !names_us(line))
+        .filter(|line| !known.contains(line))
+        .collect();
+    let answers = added
+        .iter()
+        .any(|line| line.trim_start().starts_with("nameserver"));
+    if before.is_none() && !answers {
+        return None;
     }
-    resolv
-        .map(|resolv| resolv.before.clone())
-        .filter(|before| !before.starts_with(HEAD))
+    let added = added.iter().map(|line| format!("{line}\n"));
+    Some(added.chain(before).collect())
 }
 
+/// Also when it holds letters that are none. The files of systemd-resolved are left to that.
 fn is_ours() -> bool {
-    fs::read_to_string(RESOLV).is_ok_and(|now| now.starts_with(HEAD))
+    let theirs = fs::canonicalize(RESOLV).is_ok_and(|path| path.starts_with("/run/systemd"));
+    !theirs && fs::read(RESOLV).is_ok_and(|now| has_ours(&String::from_utf8_lossy(&now)))
+}
+
+/// True when questions still go to us, which has to be only while a VPN wants them.
+pub fn is_asked() -> bool {
+    is_ours()
 }
 
 /// Writes into the file itself: it can be a link, or the one file that a container has. A disk without room can always
@@ -636,7 +676,7 @@ fn overwrite(text: &str) -> std::io::Result<()> {
 fn give_back_resolv(journal: &mut Journal) -> Result<(), SystemError> {
     // When it is not ours, another program wrote its own servers since. Those are newer than what we remember.
     if let Ok(now) = fs::read_to_string(RESOLV)
-        && now.starts_with(HEAD)
+        && is_ours()
         && let Some(before) = earlier(&now, journal.changes.resolv.as_ref())
     {
         overwrite(&before).map_err(|error| SystemError::File(RESOLV, error))?;
@@ -797,6 +837,27 @@ mod tests {
             let again = ours(&dns, earlier(&first, None).as_deref());
             assert_eq!(again, first);
         }
+        let first = ours(&dns, Some("nameserver 9.9.9.9\n"));
+        for (text, expected) in [
+            // Another program writes above, below or between our lines.
+            (
+                format!("# x\nnameserver 7.7.7.7\n{first}"),
+                Some("# x\nnameserver 7.7.7.7\nnameserver 9.9.9.9\n"),
+            ),
+            (
+                first.replace("53.53\n", "53.53\nnameserver 7.7.7.7\n"),
+                Some("nameserver 7.7.7.7\nnameserver 9.9.9.9\n"),
+            ),
+            // Without our remarks.
+            (
+                "search home\nnameserver 198.18.53.53\nnameserver 7.7.7.7\n".to_owned(),
+                Some("search home\nnameserver 7.7.7.7\n"),
+            ),
+            ("search home\nnameserver 198.18.53.53\n".to_owned(), None),
+        ] {
+            assert!(has_ours(&text));
+            assert_eq!(earlier(&text, None).as_deref(), expected, "{text}");
+        }
         let old = format!("{HEAD}nameserver 198.18.53.53\n");
         let resolv = |before: &str| Resolv {
             before: before.to_owned(),
@@ -808,6 +869,33 @@ mod tests {
         );
         assert_eq!(earlier(&old, Some(&resolv(&old))), None);
         assert_eq!(earlier(&old, None), None);
+    }
+
+    #[test]
+    fn the_router_only_stays_out_when_senders_are_checked_strictly() {
+        let name = "work".parse().unwrap();
+        let offer = tunnelrow_core::profile::Offer {
+            networks: vec!["192.168.0.0/16".parse().unwrap()],
+            ..Default::default()
+        };
+        let work = tunnelrow_core::plan::Active {
+            name: &name,
+            offer: &offer,
+            lost: false,
+            on: true,
+        };
+        let arrangement = Arrangement {
+            table: tunnelrow_core::plan::plan(&Default::default(), &[work], &[]),
+            ..Arrangement::default()
+        };
+        let mut link = Link {
+            gateway4: "192.168.7.1".parse().ok(),
+            ..Link::default()
+        };
+        let throw = "throw 192.168.7.1/32";
+        assert!(!routes(&arrangement, "t0", true, &link).contains(throw));
+        link.strict = true;
+        assert!(routes(&arrangement, "t0", true, &link).contains(throw));
     }
 
     #[test]

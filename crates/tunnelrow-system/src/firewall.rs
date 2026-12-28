@@ -117,15 +117,16 @@ pub fn nft(arrangement: &Arrangement, interface: &str) -> String {
     for server in &arrangement.servers {
         let (address, port) = (server.address.ip(), server.address.port());
         let family = if address.is_ipv6() { "ip6" } else { "ip" };
+        // The mark alone is not enough: small tools that everybody may start can set one.
         match server.protocol {
             Protocol::Udp => add(format_args!(
-                "meta mark {MARK} {family} daddr {address} udp dport {port} accept"
+                "meta skuid 0 meta mark {MARK} {family} daddr {address} udp dport {port} accept"
             )),
             Protocol::Tcp => add(format_args!(
-                "meta mark {MARK} {family} daddr {address} tcp dport {port} accept"
+                "meta skuid 0 meta mark {MARK} {family} daddr {address} tcp dport {port} accept"
             )),
             Protocol::Esp => add(format_args!(
-                "{family} daddr {address} meta l4proto esp accept"
+                "meta skuid 0 {family} daddr {address} meta l4proto esp accept"
             )),
         }
     }
@@ -134,7 +135,7 @@ pub fn nft(arrangement: &Arrangement, interface: &str) -> String {
     add(format_args!("icmpv6 type {{ 133, 135, 136 }} accept"));
     if takes_all_questions(arrangement) {
         add(format_args!(
-            "meta mark != {MARK} meta l4proto {{ tcp, udp }} th dport {{ 53, 853 }} reject with icmpx admin-prohibited"
+            "meta l4proto {{ tcp, udp }} th dport {{ 53, 853 }} reject with icmpx admin-prohibited"
         ));
     }
     for entry in entries(arrangement) {
@@ -221,7 +222,9 @@ mod tests {
         let text = nft(&arrangement(Guard::WhileOn), "tunnelrow0");
         assert!(
             text.contains("ip6 daddr ::/0 reject")
-                && text.contains("meta mark 29810 ip daddr 203.0.113.1 udp dport 51820 accept")
+                && text.contains(
+                    "meta skuid 0 meta mark 29810 ip daddr 203.0.113.1 udp dport 51820 accept"
+                )
         );
     }
 
@@ -250,8 +253,8 @@ mod tests {
         }
         let text = nft(&arrangement, "tunnelrow0");
         for line in [
-            "meta mark 29810 ip daddr 203.0.113.2 tcp dport 443 accept",
-            "ip daddr 203.0.113.3 meta l4proto esp accept",
+            "meta skuid 0 meta mark 29810 ip daddr 203.0.113.2 tcp dport 443 accept",
+            "meta skuid 0 ip daddr 203.0.113.3 meta l4proto esp accept",
         ] {
             assert!(text.contains(line), "{line}");
         }

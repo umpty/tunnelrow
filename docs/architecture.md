@@ -87,7 +87,7 @@ The socket is `/run/tunnelrow/control` or `/var/run/tunnelrow/control`. One line
 | Firewall | The table `inet tunnelrow`, or the anchor `com.apple/tunnelrow` |
 | Rules for routing on Linux | Priority 5280 or 5290 with exactly our words |
 | Routes that stay without the interface | On Linux in table 5290, on macOS the flags 1 and 2 |
-| `/etc/resolv.conf` | Its first line. The earlier text is in it as remarks, and in the journal |
+| `/etc/resolv.conf` | Our head line or our DNS address, anywhere in it. The earlier text is in it as remarks, and in the journal |
 
 **What is known.** `state.json` exists from the first start. When it is gone while the journal, the firewall or a key says that there was something, that counts as damaged.
 
@@ -122,7 +122,7 @@ A private network that the machine is in does not win from the same network of a
 | The machine | The socket of the service | User to root | Orders from another user, floods | The owner only, asked of the system. 16 connections, and 8 more for root, 8 MB per line, a time limit. Typed requests, no command, no path |
 | Traffic | The network | Outside to inside | A hostile access point names local networks, routes or DNS servers | The firewall follows our table and not the routes. Public networks are never local |
 | Traffic | A drop, a crash, a stop or an update | Inside to outside | Packets leave in the open | The firewall, see above. Whatever is not known counts as "stopped" |
-| The name of a server | A file that names it so | Inside to outside | The network sees which VPN is used | Known and said. Only the service may ask, for that name, while that VPN connects: by the mark on Linux, by the group 5290 on macOS |
+| The name of a server | A file that names it so | Inside to outside | The network sees which VPN is used | Known and said. Only the service may ask, for that name, while that VPN connects: by user 0 with the mark on Linux, because the mark alone can be set by small tools of every user, and by root with the group 5290 on macOS |
 | Traffic | Another VPN, whose server says what it does not carry | Server to machine | It opens a hole for what the first one carries | What one leaves out goes to the next one that carries it |
 | Traffic | Another program, or a rule of the owner | Beside the service | The firewall is flushed or passed by | It is looked at every few seconds and put back. A VPN is refused when a rule before ours lets traffic pass. When that rule comes later, it is said, and the routes still lead into the VPN |
 | Traffic | A server that sends on to other servers | Server to machine | Holes in the firewall for any address | Two public addresses besides those of the profile, never for the DNS, and only for the service |

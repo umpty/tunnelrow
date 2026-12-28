@@ -26,6 +26,8 @@ pub enum Reason {
     Own(Name),
     /// A private network that this machine is connected to.
     Local,
+    /// The router of this network, which has to stay out of a VPN.
+    Router,
     Otherwise,
 }
 
@@ -261,7 +263,8 @@ impl Draft {
         self.entries.insert(entry.network, entry);
     }
 
-    fn own(&mut self, active: &[Active<'_>], settings: &Settings) {
+    /// `rest` is true when everything else is guarded by the choice of the user.
+    fn own(&mut self, active: &[Active<'_>], settings: &Settings, rest: bool) {
         let guard = |vpn: &Active<'_>| {
             settings
                 .otherwise
@@ -300,7 +303,12 @@ impl Draft {
                                 Way::Block
                             },
                             reason: Reason::Own(other.vpn.name.clone()),
-                            guarded: guard(other.vpn) != Guard::Never,
+                            // One that may go directly does not open what another one holds as well.
+                            guarded: rest
+                                || says.iter().any(|also| {
+                                    guard(also.vpn) != Guard::Never
+                                        && also.carries(network).is_some()
+                                }),
                         }
                     }
                     // Without a VPN around it there is nothing that it could be left out of.
@@ -411,7 +419,7 @@ pub fn plan(settings: &Settings, active: &[Active<'_>], local: &[IpNet]) -> Tabl
         }
     }
     if target.is_none() {
-        table.own(active, settings);
+        table.own(active, settings, false);
     } else {
         // Small networks of a VPN still go through it: only the rest was decided by hand.
         let small: Vec<(&Active<'_>, Offer)> = active
@@ -436,7 +444,8 @@ pub fn plan(settings: &Settings, active: &[Active<'_>], local: &[IpNet]) -> Tabl
                 on: vpn.on,
             })
             .collect();
-        table.own(&small, settings);
+        let rest = chosen.as_ref().is_some_and(|(_, guarded)| *guarded);
+        table.own(&small, settings, rest);
     }
     table.local(local);
     for (at, rule) in settings.rules.iter().enumerate().rev() {
@@ -732,6 +741,28 @@ mod tests {
         assert_eq!(at(&table, "198.51.100.7"), "block!");
         let table = plan(&Settings::default(), &[vpn(&b, &sly, true)], &[]);
         assert_eq!(at(&table, "198.51.100.200"), "direct");
+    }
+
+    #[test]
+    fn one_that_may_go_directly_opens_nothing_of_another() {
+        let (everything, some) = (offer(&["0.0.0.0/0"]), offer(&["198.51.100.0/24"]));
+        let (one, part) = (name("one"), name("part"));
+        let vpn = |name, offer, lost| Active {
+            name,
+            offer,
+            lost,
+            on: true,
+        };
+        let mut settings = Settings::default();
+        settings.guards.insert(part.clone(), Guard::Never);
+        let both = [vpn(&one, &everything, false), vpn(&part, &some, false)];
+        assert_eq!(at(&plan(&settings, &both, &[]), "198.51.100.1"), "part!");
+        assert_eq!(
+            at(&plan(&settings, &both[1..], &[]), "198.51.100.1"),
+            "part"
+        );
+        let lost = [vpn(&one, &everything, false), vpn(&part, &some, true)];
+        assert_eq!(at(&plan(&settings, &lost, &[]), "198.51.100.1"), "one!");
     }
 
     #[test]
