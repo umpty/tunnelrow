@@ -45,6 +45,7 @@ finish() {
     ip netns pids "tr-$name" 2> /dev/null | xargs --no-run-if-empty kill -9 || true
     ip netns del "tr-$name" 2> /dev/null || true
   done
+  umount /run/tunnelrow /var/lib/tunnelrow 2> /dev/null || true
   rm -rf "$work" /etc/netns/tr-home /run/tunnelrow /var/lib/tunnelrow
 }
 trap finish EXIT
@@ -488,10 +489,106 @@ tr off --all
 
 echo "== servers by name"
 tr chain add named one-name two-name
+questions() {
+  ip netns exec tr-net tcpdump --immediate-mode -lni home "inbound and port 53" > "$work/questions" 2> "$work/tcpdump" &
+  watcher=$!
+  until grep -q listening "$work/tcpdump"; do sleep 0.05; done
+}
+# The one question that may leave in the open: from the service, for the name of its own server, to the DNS server of
+# this network. The program below asks the same from port 7777.
+question='^[0-9:.]+ IP 192\.0\.2\.2\.[0-9]+ > 198\.51\.100\.53\.53: [0-9]+\+ (A|AAAA)\? one\.example\.com\. \([0-9]+\)$'
+others() { sleep 0.3; kill "$watcher"; wait "$watcher" 2> /dev/null || true; { grep -Ev "^\$|$question" "$work/questions" || true; } | tee /dev/stderr | wc -l; }
+ip netns exec tr-home python3 - << 'END' &
+import socket, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, 25, b"eth0")
+s.bind(("", 7777))
+while True:
+    try: s.sendto(b"\0\1\1\0\0\1\0\0\0\0\0\0\3one\7example\3com\0\0\1\0\1", ("198.51.100.53", 53))
+    except OSError: pass
+    time.sleep(0.005)
+END
+asker=$!
+questions
+sleep 0.5
+is "the watcher sees another program ask" yes "$(kill "$watcher"; grep -q '2\.7777 >' "$work/questions" && echo yes)"
+ip -n tr-one link set wg0 down
+questions
+tr on named --no-wait || true
+sleep 3
+is "the service asks for the name of its server" yes "$(grep -Ev '2\.7777 >' "$work/questions" | grep -Eq "$question" && echo yes)"
+kill "$watcher"
+is "the same question of another program does not leave meanwhile" 0 "$(awk '/2\.[0-9]+ > .*one.example/ && !/2\.7777 >/ { on = 1 } on && /2\.7777 >/' "$work/questions" | wc -l)"
+ip -n tr-one link set wg0 up
 watch_wire
-tr on named
+for _ in {1..80}; do [ "$(get 198.51.100.1 1)" = nothing ] || break; sleep 0.1; done
 is "goes out at the last" 203.0.114.1 "$(get 198.51.100.1)"
-is "only the first name is asked outside" 0 "$(leaked '> 203.0.113.1.51820: UDP|A\+? one.example.com|> 198.51.100.53.53: UDP')"
+is "nothing leaked" 0 "$(leaked '> 203.0.113.1.51820: UDP|> 198.51.100.53.53: UDP')"
+questions
+sleep 1
+is "nobody asks outside once it is connected" 0 "$(cat "$work/questions" | wc -l)"
+is "and there is no way for it" 0 "$(home nft list table inet tunnelrow | grep -c 'dport 53 accept' || true)"
+kill "$asker" "$watcher"
+tr off --all
+questions
+tr on two-name
+is "another name would count" yes "$([ "$(others)" -gt 0 ] && echo yes)"
+tr off --all
+questions
+tr on named
+is "only the first name is asked outside" 0 "$(others)"
+
+echo "== no room, no interface, no place"
+tr off --all
+network > "$work/before"
+tr on one
+send_all_the_time
+crash
+for place in /var/lib/tunnelrow /run/tunnelrow; do
+  cp -a "$place" "$work/place"
+  mount -t tmpfs -o size=2m none "$place"
+  cp -a "$work/place/." "$place/"
+  rm -r "$work/place"
+  cat /dev/zero > "$place/full" 2> /dev/null || true
+done
+home nft delete table inet tunnelrow
+start
+watch_wire
+sleep 1
+is "nothing gets out when the disk is full" 0 "$(leaked "$servers")"
+is "the VPN works all the same" 203.0.113.1 "$(get 198.51.100.1)"
+crash
+is "a repair works without room" 0 "$(tr service repair > /dev/null 2>&1; echo $?)"
+same "and the network is as before"
+umount /run/tunnelrow /var/lib/tunnelrow
+start
+crash
+home nft flush ruleset
+ip netns exec tr-home sh -c 'mount --bind /dev/null /dev/net/tun && exec "$0" service run --owner 0' "$program" 2>> "$work/log" &
+service=$!
+for _ in {1..100}; do ! tr status > /dev/null 2>&1 || break; sleep 0.05; done
+sleep 0.5
+watch_wire
+sleep 1
+is "nothing gets out without an interface" 0 "$(leaked "$servers")"
+is "and it says why" 1 "$(tr status 2>&1 | grep -c "no network interface could be made")"
+crash
+stop_sending
+start
+for _ in {1..50}; do [ "$(get 198.51.100.1 1)" != 203.0.113.1 ] || break; sleep 0.1; done
+is "all is well afterwards" 203.0.113.1 "$(get 198.51.100.1)"
+home python3 -c 'import socket, time
+held = [socket.socket(socket.AF_UNIX) for _ in range(8)]
+for s in held: s.connect("/run/tunnelrow/control")
+time.sleep(3)' &
+sleep 1
+is "one program too many is told so" 1 "$(tr status 2>&1 | grep -c "too many programs ask at the same time")"
+wait $!
+tr off --all
+crash
+is "without the service it names the way back" 1 "$(tr status 2>&1 | grep -c "sudo tunnelrow service repair")"
+start
+tr on named
 
 echo "== another network"
 ip -n tr-home address del 192.0.2.2/24 dev eth0
