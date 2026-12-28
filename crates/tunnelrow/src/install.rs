@@ -5,7 +5,7 @@ use crate::threads::only_one;
 use anyhow::{Context, bail, ensure};
 use std::fs;
 use std::io::ErrorKind;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tunnelrow_client::places;
@@ -128,10 +128,11 @@ fn copy_program() -> anyhow::Result<Option<PathBuf>> {
     let bytes = fs::read(&from)?;
     let next = beside(places::PROGRAM, "next");
     if let Some(directory) = next.parent() {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o755)
-            .create(directory)?;
+        if !directory.exists() {
+            fs::create_dir_all(directory)?;
+            // Whatever the mask of the user is: a part of this program runs without rights and has to get here.
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o755))?;
+        }
         let meta = fs::metadata(directory)?;
         ensure!(
             meta.mode() & 0o001 != 0,
