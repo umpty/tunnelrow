@@ -887,7 +887,7 @@ mod tests {
             ),
             probes in proptest::collection::vec(any::<u32>(), 1..40),
         ) {
-            let net = |(address, length): &(u32, u8)| IpNet::new(std::net::Ipv4Addr::from(*address).into(), *length).unwrap().trunc();
+            let net = |(address, length): &(u32, u8)| IpNet::new(Ipv4Addr::from(*address).into(), *length).unwrap().trunc();
             let offers: Vec<Offer> = offers.iter().map(|(networks, excluded)| Offer {
                 networks: networks.iter().map(net).collect(),
                 excluded: excluded.iter().map(net).collect(),
@@ -897,7 +897,7 @@ mod tests {
             let active: Vec<Active<'_>> = names.iter().zip(&offers).map(|(name, offer)| Active { name, offer, lost: false, on: true }).collect();
             let all = plan(&Settings::default(), &active, &[]);
             let edges = offers.iter().flat_map(|offer| offer.networks.iter().chain(&offer.excluded)).flat_map(|network| [network.addr(), network.broadcast()]);
-            let probes: Vec<IpAddr> = probes.iter().map(|bits| std::net::Ipv4Addr::from(*bits).into()).chain(edges).collect();
+            let probes: Vec<IpAddr> = probes.iter().map(|bits| Ipv4Addr::from(*bits).into()).chain(edges).collect();
             for one in &active {
                 let alone = plan(&Settings::default(), std::slice::from_ref(one), &[]);
                 for probe in &probes {
