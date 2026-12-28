@@ -225,7 +225,7 @@ fn as_root(arguments: &[&str], why: &str, failed: &str) -> anyhow::Result<()> {
     let program = companion()?;
     #[cfg(target_os = "macos")]
     let output = {
-        const SCRIPT: &str = "on run argv\nset line to \"\"\nrepeat with part in rest of argv\nset line to line & quoted form of (contents of part) & \" \"\nend repeat\ndo shell script line with prompt \"tunnelrow wants to \" & (item 1 of argv) & \".\" with administrator privileges\nend run";
+        const SCRIPT: &str = "on run argv\nset wish to \"\"\nrepeat with part in rest of argv\nset wish to wish & quoted form of (contents of part) & \" \"\nend repeat\ndo shell script wish with prompt \"tunnelrow wants to \" & (item 1 of argv) & \".\" with administrator privileges\nend run";
         Command::new("/usr/bin/osascript")
             .args(["-e", SCRIPT, why])
             .arg(program)
