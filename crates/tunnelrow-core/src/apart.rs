@@ -460,6 +460,122 @@ mod tests {
         );
     }
 
+    /// Says what was asked of it.
+    #[derive(Default)]
+    struct Echo(Vec<&'static str>);
+
+    impl Adapter for Echo {
+        fn outbound(
+            &mut self,
+            packet: &[u8],
+            _: IpAddr,
+            _: Instant,
+            out: &mut Vec<Action>,
+        ) -> bool {
+            out.push(Action::Receive(packet.to_vec()));
+            true
+        }
+        fn inbound(&mut self, data: &[u8], to: SocketAddr, _: Instant, out: &mut Vec<Action>) {
+            let data = data.to_vec();
+            out.push(Action::Send { to, data });
+        }
+        fn tick(&mut self, _: Instant, _: &mut Vec<Action>) {}
+        fn renew(&mut self) {
+            self.0.push("renew");
+        }
+        fn overhead(&self) -> u16 {
+            7
+        }
+        fn step(&self) -> u16 {
+            4
+        }
+        fn health(&self, _: Instant) -> Health {
+            Health {
+                state: State::Up,
+                agreed: Some(Duration::from_secs(3)),
+            }
+        }
+        fn servers(&self) -> Vec<SocketAddr> {
+            Vec::new()
+        }
+        fn answer(&mut self, _: Answer, _: Instant, _: &mut Vec<Action>) {
+            self.0.push("answer");
+        }
+        fn broken(&mut self, _: Instant, _: &mut Vec<Action>) {
+            self.0.push("broken");
+        }
+        fn close(&mut self, _: Instant, out: &mut Vec<Action>) {
+            out.push(Action::Hand(Vec::new()));
+            self.0.push("close");
+        }
+    }
+
+    #[test]
+    fn what_the_router_asks_reaches_the_adapter_in_the_other_process() {
+        let now = Instant::now();
+        let server: SocketAddr = "203.0.113.1:1194".parse().unwrap();
+        let other: SocketAddr = "203.0.113.2:1194".parse().unwrap();
+        let mut packet = vec![0; 20];
+        (packet[0], packet[3]) = (0x45, 20);
+        packet[16..20].copy_from_slice(&[10, 9, 0, 1]);
+        let mut near = Apart::new(vec![server], now);
+        let mut far = Echo::default();
+        let mut asked = Vec::new();
+        // Nothing goes over before it is connected.
+        near.outbound(&packet, server.ip(), now, &mut asked);
+        assert!(asked.is_empty() && near.health(now).state == State::Connecting);
+        near.learn(About::of(&far, now), now);
+        assert_eq!((near.overhead(), near.step()), (7, 4));
+        assert_eq!(near.health(now).agreed, Some(Duration::from_secs(3)));
+        near.outbound(&packet, server.ip(), now, &mut asked);
+        near.inbound(&[1, 2], server, now, &mut asked);
+        near.answer(Answer::Trust {}, now, &mut asked);
+        let orders = asked.into_iter().map(|action| match action {
+            Action::Order(order) => order,
+            other => panic!("{other:?}"),
+        });
+        let mut done = Vec::new();
+        for order in orders.chain([Order::Renew, Order::Broken]) {
+            assert!(order.cost() >= COST && order.act(&mut far, now, &mut done));
+        }
+        assert!(!Order::Close.act(&mut far, now, &mut done));
+        assert_eq!(far.0, ["answer", "renew", "broken", "close"]);
+        let replies: Vec<Reply> = done.into_iter().filter_map(Reply::from_action).collect();
+        let to = server;
+        let sent = Reply::Send {
+            to,
+            data: vec![1, 2],
+        };
+        assert_eq!(replies, [Reply::Receive(packet), sent]);
+        assert!(
+            replies
+                .iter()
+                .all(|reply| !reply.is_heavy() && reply.cost() > COST)
+        );
+        // Whatever the other process wants, it only talks to the servers of the profile.
+        assert!(near.allows(server) && !near.allows(other) && near.servers() == [server]);
+    }
+
+    #[test]
+    fn seconds_that_pass_are_no_news() {
+        let about = |agreed, overhead| About {
+            state: State::Up,
+            agreed,
+            overhead,
+            step: 1,
+        };
+        let before = about(Some(10), 0);
+        for (now, is_news) in [
+            (about(Some(11), 0), false),
+            (about(Some(1), 0), true),
+            (about(None, 0), true),
+            (about(Some(10), 9), true),
+        ] {
+            assert_eq!(now.is_news(&before), is_news, "{now:?}");
+        }
+        assert!(Reply::About(before).is_heavy() && Reply::Tell(News::Connecting).is_heavy());
+    }
+
     #[test]
     fn numbers_that_cannot_be_do_no_harm() {
         let now = Instant::now();

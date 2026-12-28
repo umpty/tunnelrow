@@ -12,7 +12,7 @@ use std::net::{TcpStream, UdpSocket};
 use std::sync::mpsc::{RecvTimeoutError, TrySendError, sync_channel};
 use std::time::Duration;
 use tunnelrow_core::adapter::{Action, Adapter};
-use tunnelrow_core::apart::{Apart, Order, Reply};
+use tunnelrow_core::apart::{About, Apart, Order, Reply};
 use tunnelrow_core::kind::{
     Answer, Driver, News, Outside, Protocol, Question, Remote, Server, Start, Teller,
 };
@@ -272,6 +272,14 @@ impl Service {
             Reply::Receive(packet) => self.engine.handed(id, packet, now, &mut output),
             Reply::Tell(News::Packet(_)) | Reply::Ready | Reply::Bye => {}
             Reply::Tell(news) => self.heard(&name, news),
+            // One that only says this would keep running, and nobody could start it again.
+            Reply::About(About {
+                state: State::Ended,
+                ..
+            }) => self.end(
+                &name,
+                "the part that speaks with the server says that it is over",
+            ),
             Reply::About(about) => {
                 self.engine.learn(id, about, now);
                 self.look();

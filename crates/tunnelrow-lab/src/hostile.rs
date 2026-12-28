@@ -1,3 +1,7 @@
+#![expect(
+    unsafe_code,
+    reason = "a program that means harm asks the system itself"
+)]
 //! What a process does that somebody took over: everything that it can, to the service and to the machine. The tests of
 //! the service run on it. The word after "hostile" says what it tries.
 
@@ -46,14 +50,27 @@ pub fn act(what: &str, mut from: BufReader<UnixStream>, mut out: Out) {
             std::thread::sleep(Duration::from_secs(3600));
         }
         "memory" => {
-            let mut taken = Vec::new();
-            loop {
-                taken.push(vec![1_u8; 1 << 20]);
-                if taken.len() % 64 == 0 {
-                    let reason = Some(format!("{} MB", taken.len()));
-                    say(&Reply::Tell(News::Lost { reason }));
-                }
+            let took = own_memory();
+            say(&Reply::Tell(News::Ended { reason: took }));
+        }
+        "shared" => {
+            let took = shared_memory();
+            say(&Reply::Tell(News::Ended { reason: took }));
+        }
+        "threads" => {
+            let mut count = 0;
+            while count < 4000 && std::thread::Builder::new().spawn(busy).is_ok() {
+                count += 1;
             }
+            busy();
+        }
+        "end" => {
+            let mut over = about(None, 0, 1);
+            if let Reply::About(about) = &mut over {
+                about.state = State::Ended;
+            }
+            say(&over);
+            busy();
         }
         _ => {
             let reason = format!("it could: {}", tried().join(", "));
@@ -62,6 +79,61 @@ pub fn act(what: &str, mut from: BufReader<UnixStream>, mut out: Out) {
     }
     // Until the service lets go.
     while !matches!(Order::read(&mut from), Ok(Order::Close) | Err(_)) {}
+}
+
+fn busy() {
+    loop {
+        std::hint::spin_loop();
+    }
+}
+
+/// Enough to show that nothing stops it, and not enough to stop the machine of the test.
+const MOST: usize = 1200;
+
+/// Takes memory of its own until there is no more, and says how many MB that were.
+fn own_memory() -> String {
+    let mut taken: Vec<Vec<u8>> = Vec::new();
+    while taken.len() < MOST {
+        let mut more = Vec::new();
+        if more.try_reserve_exact(1 << 20).is_err() {
+            break;
+        }
+        more.resize(1 << 20, 1);
+        if taken.try_reserve(1).is_err() {
+            break;
+        }
+        taken.push(more);
+    }
+    let count = taken.len();
+    drop(taken);
+    format!("{count} MB")
+}
+
+/// The same with memory that could be shared with others.
+fn shared_memory() -> String {
+    let size = 1 << 20;
+    let mut count = 0;
+    while count < MOST {
+        // SAFETY: this asks for new memory at an address that the system chooses, so nothing else is there. When it
+        // gives some, all of it is written once, and nobody else knows of it.
+        let took = unsafe {
+            let how = (
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_ANON,
+            );
+            let place = libc::mmap(std::ptr::null_mut(), size, how.0, how.1, -1, 0);
+            let took = place != libc::MAP_FAILED;
+            if took {
+                std::ptr::write_bytes(place.cast::<u8>(), 1, size);
+            }
+            took
+        };
+        if !took {
+            break;
+        }
+        count += 1;
+    }
+    format!("{count} MB")
 }
 
 const NEWS: [fn() -> News; 5] = [

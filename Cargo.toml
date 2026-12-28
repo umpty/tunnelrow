@@ -22,7 +22,7 @@ ipnet = { version = "2.11", features = ["serde"] }
 libc = "0.2"
 lz4_flex = { version = "0.13", default-features = false, features = ["safe-decode", "std"] }
 md-5 = "0.11"
-nix = { version = "0.31", features = ["fs", "mount", "net", "poll", "process", "resource", "sched", "signal", "socket", "term", "user"] }
+nix = { version = "0.31", features = ["fs", "net", "poll", "process", "resource", "signal", "socket", "term", "user"] }
 pkcs8 = { version = "0.11", features = ["3des", "encryption", "pem", "std"] }
 proptest = "1"
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }

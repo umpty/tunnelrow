@@ -19,5 +19,5 @@ smoltcp.workspace = true
 tunnelrow-openvpn = { workspace = true, features = ["lab"] }
 tunnelrow-core = { workspace = true, features = ["made-up"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 libc.workspace = true
