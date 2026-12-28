@@ -876,7 +876,7 @@ mod tests {
         let name = "work".parse().unwrap();
         let offer = tunnelrow_core::profile::Offer {
             networks: vec!["192.168.0.0/16".parse().unwrap()],
-            ..Default::default()
+            ..tunnelrow_core::profile::Offer::default()
         };
         let work = tunnelrow_core::plan::Active {
             name: &name,
@@ -885,7 +885,11 @@ mod tests {
             on: true,
         };
         let arrangement = Arrangement {
-            table: tunnelrow_core::plan::plan(&Default::default(), &[work], &[]),
+            table: tunnelrow_core::plan::plan(
+                &tunnelrow_core::settings::Settings::default(),
+                &[work],
+                &[],
+            ),
             ..Arrangement::default()
         };
         let mut link = Link {
