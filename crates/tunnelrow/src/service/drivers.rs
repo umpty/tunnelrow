@@ -47,6 +47,15 @@ pub(super) struct Hands {
 }
 
 impl Hands {
+    #[cfg(test)]
+    pub(super) fn new(turn: u64, events: &SyncSender<Event>) -> Self {
+        Self {
+            turn,
+            alive: Arc::new(AtomicBool::new(true)),
+            events: events.clone(),
+        }
+    }
+
     pub(super) fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Relaxed)
     }

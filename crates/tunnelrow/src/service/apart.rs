@@ -616,6 +616,19 @@ mod tests {
     }
 
     #[test]
+    fn a_server_that_takes_nothing_costs_little() {
+        // Nobody answers the question for a connection, so nothing goes on to the server.
+        let (events, _asked) = sync_channel(4);
+        let stream = Stream::start(Hands::new(1, &events)).unwrap();
+        let to = "203.0.113.1:443".parse().unwrap();
+        for _ in 0..1000 {
+            stream.send(to, vec![0; 60_000]);
+        }
+        assert!(stream.backlog.take(60_000).is_none());
+        assert!((MOST_WAITING - 200_000..=MOST_WAITING).contains(&stream.backlog.used()));
+    }
+
+    #[test]
     fn heavy_news_has_a_pace() {
         let start = Instant::now();
         let mut pace = Pace::new(start);

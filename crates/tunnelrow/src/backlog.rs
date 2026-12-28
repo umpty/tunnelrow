@@ -25,6 +25,11 @@ impl Backlog {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn used(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
+
     /// `None` when there is no room.
     pub(crate) fn take(&self, cost: usize) -> Option<Place> {
         let more = |used: usize| used.checked_add(cost).filter(|sum| *sum <= self.most);

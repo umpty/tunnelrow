@@ -138,6 +138,9 @@ function why({ reason, network }: Answer): string {
   if (reason === 'otherwise') {
     return 'everything else';
   }
+  if (reason === 'router') {
+    return 'the router of this network';
+  }
   if (reason === 'local') {
     return `own network ${network}`;
   }

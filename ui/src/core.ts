@@ -121,6 +121,7 @@ const answer = z.object({
     z.object({ rule: z.number() }),
     z.object({ own: z.string() }),
     z.literal('local'),
+    z.literal('router'),
     z.literal('otherwise'),
   ]),
 });
