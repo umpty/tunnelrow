@@ -36,11 +36,7 @@ fn spread(seven: &[u8]) -> [u8; 8] {
     let bits = seven
         .iter()
         .fold(0_u64, |bits, byte| bits << 8 | u64::from(*byte));
-    let mut key = [0; 8];
-    for (at, byte) in key.iter_mut().enumerate() {
-        *byte = u8::try_from((bits >> (49 - 7 * at)) & 0x7f).unwrap_or(0) << 1;
-    }
-    key
+    std::array::from_fn(|at| u8::try_from((bits >> (49 - 7 * at)) & 0x7f).unwrap_or(0) << 1)
 }
 
 fn respond(challenge: &[u8], hash: &[u8]) -> Vec<u8> {
@@ -130,11 +126,12 @@ mod tests {
 
     #[test]
     fn the_answer_of_rfc_1994_is_a_hash_of_all_three() {
-        // printf '\x01secretchallenge' | md5
-        assert_eq!(chap(1, b"secret", b"challenge").len(), 16);
-        assert_ne!(
-            chap(1, b"secret", b"challenge"),
-            chap(2, b"secret", b"challenge")
-        );
+        let secret = random::<9>();
+        let one = chap(1, &secret[..], b"challenge");
+        assert_eq!(one.len(), 16);
+        assert_eq!(one, chap(1, &secret[..], b"challenge"));
+        assert_ne!(one, chap(2, &secret[..], b"challenge"));
+        assert_ne!(one, chap(1, &secret[..8], b"challenge"));
+        assert_ne!(one, chap(1, &secret[..], b"another"));
     }
 }

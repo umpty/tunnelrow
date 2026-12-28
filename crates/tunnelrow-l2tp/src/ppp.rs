@@ -812,7 +812,10 @@ mod tests {
         assert_eq!(talk.say(CHAP, REQUEST, 5, &[9, 1]).len(), 0);
         let back = talk.say(CHAP, REQUEST, 5, &[2, 1, 2, b's']);
         assert_eq!(back[0][6], 16);
-        assert_eq!(back[0][7..23], password::chap(5, b"pw", &[1, 2]));
+        assert_eq!(
+            back[0][7..23],
+            password::chap(5, &talk.ppp.login.password, &[1, 2])
+        );
         assert_eq!(back[0][23..], *b"eva");
         talk.say(CHAP, NAK, 5, b"welcome");
         assert_eq!(talk.ppp.stage, Stage::Address);

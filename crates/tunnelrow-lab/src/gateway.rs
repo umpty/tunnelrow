@@ -3,14 +3,16 @@
 //! `live/l2tp`.
 
 use std::net::Ipv4Addr;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use tunnelrow_ipsec::esp::{Pair, Suite};
 use tunnelrow_ipsec::suite::{Cipher, Group, Half, Hash, Key, Secret, random};
 use tunnelrow_ipsec::wire::{self, Header, Proposal};
 
-pub const SECRET: &str = "a-shared-secret";
+/// From the environment, for tests outside of this program, or else new each time.
+pub static SECRET: LazyLock<String> = LazyLock::new(|| given("SECRET"));
 pub const USER: &str = "eva";
-pub const PASSWORD: &str = "a-password";
+pub static PASSWORD: LazyLock<String> = LazyLock::new(|| given("PASSWORD"));
 
 const HASH: Hash = Hash::Sha1;
 const UDP: u8 = 17;
@@ -25,6 +27,10 @@ const ALIVE: [u8; 16] = [
     0xaf, 0xca, 0xd7, 0x13, 0x68, 0xa1, 0xf1, 0xc9, 0x6b, 0x86, 0x96, 0xfc, 0x77, 0x57, 0x01, 0x00,
 ];
 const DOMAIN: [u8; 4] = [0, 0, 0, 1];
+
+fn given(name: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| format!("{:x}", u64::from_be_bytes(*random::<8>())))
+}
 
 #[derive(Default)]
 struct Keys {
@@ -54,6 +60,17 @@ struct Call {
     signed_in: bool,
 }
 
+/// Which ciphers a server knows. The old ones are those of long ago.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Knows {
+    New,
+    Old,
+    /// And it says nothing when none of them is offered.
+    OldInSilence,
+    /// It takes an old one whenever that is offered.
+    Both,
+}
+
 pub struct Gateway {
     /// What it hands out.
     pub address: Ipv4Addr,
@@ -76,8 +93,13 @@ pub struct Gateway {
     pub life: Option<u32>,
     /// Only takes the usual port of the client.
     pub strict: bool,
-    /// Only knows what was usual long ago.
-    pub old: bool,
+    knows: Knows,
+    /// It uses old ciphers.
+    old: bool,
+    /// How often old ciphers were offered to it.
+    pub offers_of_old: usize,
+    /// So many messages get no answer.
+    pub sleeps: u32,
     /// Answers the first message with this refusal.
     pub refuses: Option<u16>,
     /// How the client calls itself.
@@ -132,7 +154,10 @@ impl Gateway {
             draft: false,
             life: None,
             strict: false,
+            knows: Knows::New,
             old: false,
+            offers_of_old: 0,
+            sleeps: 0,
             refuses: None,
             identity: Vec::new(),
             questions: 0,
@@ -184,6 +209,11 @@ impl Gateway {
     fn cookies(&self) -> Vec<u8> {
         let header = self.agreed.expect("it is connected");
         [header.ours, header.theirs].concat()
+    }
+
+    pub fn knows(&mut self, knows: Knows) {
+        self.knows = knows;
+        self.old = matches!(knows, Knows::Old | Knows::OldInSilence);
     }
 
     /// Forgets the tunnel that was closed.
@@ -346,35 +376,48 @@ impl Gateway {
         said
     }
 
+    /// Answers the first message.
+    fn choice(&mut self, mut header: Header, offer: Vec<u8>) -> Option<Vec<u8>> {
+        self.offer = offer;
+        let has_old = choose(&self.offer, 1, &[(1, 5), (4, 2)]).is_some();
+        self.offers_of_old += usize::from(has_old);
+        if self.knows == Knows::Both {
+            self.old = has_old;
+        }
+        let wanted = if self.old {
+            vec![(1, 5), (2, 2), (4, 2), (3, 1)]
+        } else {
+            vec![(1, 7), (14, 256), (2, 2), (4, 14), (3, 1)]
+        };
+        let chosen = choose(&self.offer, 1, &wanted);
+        if let Some(code) = self.refuses.or(chosen.is_none().then_some(14)) {
+            let [high, low] = code.to_be_bytes();
+            (header.exchange, header.next) = (5, 11);
+            let said = [&DOMAIN[..], &[1, 0, high, low]].concat();
+            let refusal = header.message(&wire::build(&[(11, said)]));
+            return (self.knows != Knows::OldInSilence).then_some(refusal);
+        }
+        header.theirs = *random::<8>();
+        header.next = 1;
+        let payloads = [
+            (1, wire::write_proposal(&chosen?)),
+            (13, if self.draft { DRAFT } else { NAT }.to_vec()),
+            (13, ALIVE.to_vec()),
+        ];
+        Some(header.message(&wire::build(&payloads)))
+    }
+
     fn agree(&mut self, data: &[u8], now: Instant) -> Option<Vec<u8>> {
         let (mut header, rest) = wire::open(data)?;
+        if self.sleeps > 0 {
+            self.sleeps -= 1;
+            return None;
+        }
         match (header.exchange, header.flags & 1) {
             (2, 0) => {
                 let payloads = wire::chain(header.next, rest)?;
                 if let Some(offer) = body(&payloads, 1) {
-                    self.offer = offer;
-                    let wanted = if self.old {
-                        vec![(1, 5), (2, 2), (4, 2), (3, 1)]
-                    } else {
-                        vec![(1, 7), (14, 256), (2, 2), (4, 14), (3, 1)]
-                    };
-                    let chosen = choose(&self.offer, 1, &wanted);
-                    let refused = self.refuses.or(chosen.is_none().then_some(14));
-                    if let Some(code) = refused {
-                        let [high, low] = code.to_be_bytes();
-                        header.exchange = 5;
-                        header.next = 11;
-                        let said = [&DOMAIN[..], &[1, 0, high, low]].concat();
-                        return Some(header.message(&wire::build(&[(11, said)])));
-                    }
-                    header.theirs = *random::<8>();
-                    header.next = 1;
-                    let payloads = [
-                        (1, wire::write_proposal(&chosen?)),
-                        (13, if self.draft { DRAFT } else { NAT }.to_vec()),
-                        (13, ALIVE.to_vec()),
-                    ];
-                    return Some(header.message(&wire::build(&payloads)));
+                    return self.choice(header, offer);
                 }
                 let (theirs, nonce) = (body(&payloads, 4)?, body(&payloads, 10)?);
                 let group = if self.old {
@@ -481,9 +524,17 @@ impl Gateway {
             return Some(self.inform(&[(11, refused)])[4..].to_vec());
         }
         let (offer, nonce) = (body(&payloads, 1)?, body(&payloads, 10)?);
+        self.offers_of_old += usize::from(choose(&offer, 3, &[]).is_some());
         let mut chosen = {
             let (id, wanted) = self.wanted();
-            choose(&offer, id, &wanted)?
+            match choose(&offer, id, &wanted) {
+                Some(chosen) => chosen,
+                None if self.knows == Knows::OldInSilence => return None,
+                None => {
+                    let refused = [&DOMAIN[..], &[3, 0, 0, 14]].concat();
+                    return Some(self.inform(&[(11, refused)])[4..].to_vec());
+                }
+            }
         };
         let (ours, spi) = (random::<32>(), *random::<4>());
         let theirs = std::mem::replace(&mut chosen.spi, spi.to_vec());
@@ -625,7 +676,7 @@ impl Gateway {
                     let length = u8::try_from(text.len()).expect("a short text");
                     [&[length], text.as_bytes()].concat()
                 };
-                let right = [short(USER), short(PASSWORD)].concat();
+                let right = [short(USER), short(&PASSWORD)].concat();
                 self.call.signed_in = rest == right && self.busy == 0;
                 self.busy = self.busy.saturating_sub(1);
                 let code = if self.call.signed_in { 2 } else { 3 };

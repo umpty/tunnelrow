@@ -11,7 +11,8 @@ if [ "$kind" = accel ]; then kind=strongswan accel=yes; fi
 work=$(mktemp -d)
 failed=0
 server=203.0.113.1
-export SECRET=a-shared-secret PASSWORD=a-password
+SECRET=$(openssl rand -hex 8) PASSWORD=$(openssl rand -hex 8)
+export SECRET PASSWORD
 
 on() { local at=$1; shift; ip netns exec "tl-$at" "$@"; }
 try() { on home timeout 90 "$probe" "$server" "$@" 2>&1; }
@@ -349,4 +350,9 @@ has "it is refused" "Refused(Ipsec(Ciphers))" "$(try eva seconds=60)"
 got=$(try eva weak ping=10.255.255.0 seconds=8)
 has "it connects when that is allowed" "$up" "$got"
 has "it is called weak" "weak=true" "$got"
+echo "== a server that prefers old ciphers, and knows new ones"
+begin "$old,$middle" "$oldesp,$middleesp" "$v2"
+got=$(try eva weak ping=10.255.255.0 seconds=8)
+has "it connects" "$up" "$got"
+has "with new ones" "weak=false" "$got"
 exit "$failed"

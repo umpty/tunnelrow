@@ -7,6 +7,7 @@ set -uo pipefail
 program=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 internet=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
 work=$(mktemp -d)
+SECRET=$(openssl rand -hex 8) PASSWORD=$(openssl rand -hex 8)
 failed=0
 installed=/Library/PrivilegedHelperTools/tunnelrow
 old=$(route -n get default | awk '$1 == "gateway:" { print $2 }')
@@ -87,7 +88,7 @@ sudo ifconfig feth0 inet 10.77.0.2/24 up
 sudo ifconfig feth0 inet6 2001:db8::2 prefixlen 64
 sudo ifconfig feth1 up
 mkfifo "$work/orders"
-sudo "$internet" feth1 "$work/open.ovpn" < "$work/orders" > "$work/wire" 2>&1 &
+sudo env SECRET="$SECRET" PASSWORD="$PASSWORD" "$internet" feth1 "$work/open.ovpn" < "$work/orders" > "$work/wire" 2>&1 &
 exec 3> "$work/orders"
 sudo route -qn delete default > /dev/null
 sudo route -qn add default 10.77.0.1 > /dev/null
@@ -226,13 +227,13 @@ tr add l2tp three --server three.example.com --user eva --network 0.0.0.0/0
 l2tp_answer() { tr --json status | python3 -c 'import json, sys; print([line["asked"]["question"]["text"]["purpose"] for line in json.load(sys.stdin)["lines"] if line["name"] == "three" and line.get("asked")][0])'; }
 tr on three 2> /dev/null
 is "it asks for the secret" shared-secret "$(l2tp_answer)"
-echo a-shared-secret | tr answer three --keep 2> /dev/null
+echo "$SECRET" | tr answer three --keep 2> /dev/null
 is "it asks for the password" password "$(l2tp_answer)"
 is "nothing goes around it meanwhile" nothing "$(get 198.51.100.1 1)"
 echo wrong | tr answer three --keep 2> /dev/null
 is "a wrong password is asked again" password "$(l2tp_answer)"
 watch_wire
-echo a-password | tr answer three --keep
+echo "$PASSWORD" | tr answer three --keep
 is "goes out at the server" 203.0.116.1 "$(get 198.51.100.1)"
 is "names are looked up inside" 203.0.116.1 "$(get web.example.com)"
 is "a large file comes through" 20000000 "$(size 198.51.100.1/size/20000000)"
@@ -276,13 +277,13 @@ tr add l2tp split --server 203.0.116.1 --user eva --network 198.51.100.2/32
 default() { route -n get default | awk '$1 == "gateway:" || $1 == "interface:" { print $2 }'; scutil --dns; }
 default > "$work/default"
 tr on split 2> /dev/null
-echo a-shared-secret | tr answer split --keep 2> /dev/null
-echo a-password | tr answer split --keep
+echo "$SECRET" | tr answer split --keep 2> /dev/null
+echo "$PASSWORD" | tr answer split --keep
 is "one address goes through it" 203.0.116.1 "$(get 198.51.100.2)"
 is "the rest goes directly" 10.77.0.2 "$(get 198.51.100.1)"
 is "the default route and the DNS stay as they were" "" "$(default | diff "$work/default" -)"
 tr off split
-is "no secret is in the log" 0 "$(grep -c -e a-shared-secret -e a-password /Library/Logs/tunnelrow.log || true)"
+is "no secret is in the log" 0 "$(grep -c -e "$SECRET" -e "$PASSWORD" /Library/Logs/tunnelrow.log || true)"
 
 echo "== OpenVPN"
 tr import "$work/open.ovpn" > "$work/said" 2>&1

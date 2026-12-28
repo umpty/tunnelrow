@@ -58,6 +58,8 @@ const TRIES: u32 = 4;
 /// goodbye, and nobody wants to wait longer than that.
 const STEADY: Duration = Duration::from_secs(2);
 const STEADY_TRIES: u32 = 15;
+/// After so many questions without an answer old ciphers are offered too, when they are allowed.
+const STRONG_TRIES: u32 = 3;
 const IKE_LIFE: Duration = Duration::from_hours(8);
 const ESP_LIFE: Duration = Duration::from_hours(1);
 const LEAST_LIFE: Duration = Duration::from_secs(10);
@@ -92,7 +94,7 @@ pub struct Config {
     /// How this side calls itself. Without a name it is the address.
     pub name: Option<String>,
     pub protect: Protect,
-    /// Also offers 3DES and groups of 1024 and 1536 bits.
+    /// Also offers 3DES and groups of 1024 and 1536 bits, once the server took nothing better.
     pub weak: bool,
 }
 
@@ -136,7 +138,7 @@ fn with(group: Group) -> impl Iterator<Item = Offer> {
     })
 }
 
-/// In the order of preference: a server that follows ours only takes a weak one when it has nothing else.
+/// In the order of preference.
 fn offers(weak: bool) -> Vec<Offer> {
     let mut all: Vec<Offer> = [Group::Modp2048, Group::Modp4096, Group::Modp3072]
         .into_iter()
@@ -375,6 +377,19 @@ struct First {
     meddled: bool,
     /// There is an agreement already, that this one follows.
     again: bool,
+    old: Old,
+}
+
+/// Whether old ciphers are in the offer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Old {
+    No,
+    /// They are, and the server said nothing about the better ones. It may have slept.
+    Perhaps,
+    /// It took one after that, so it has to be asked for better ones again.
+    Doubtful,
+    /// They are, and the server has nothing better.
+    Needed,
 }
 
 /// An agreement that new keys for ESP can be made under.
@@ -396,6 +411,8 @@ struct Quick {
     nonce: Zeroizing<[u8; 32]>,
     spi: u32,
     pending: Pending,
+    /// Old ciphers are in the offer.
+    weak: bool,
 }
 
 /// A question for new keys that came from the server.
@@ -424,6 +441,8 @@ pub struct Session {
     questions: u32,
     number: u32,
     retry: Option<Instant>,
+    /// The server is awake, so silence about the better ciphers means that it has none.
+    awake: bool,
 }
 
 fn find<'a>(payloads: &[Payload<'a>], kind: u8) -> Option<&'a [u8]> {
@@ -615,6 +634,10 @@ impl Agreement {
 
 impl First {
     fn new(config: &Config, again: bool, now: Instant, out: &mut Vec<Output>) -> Self {
+        Self::with(config, again, Old::No, now, out)
+    }
+
+    fn with(config: &Config, again: bool, old: Old, now: Instant, out: &mut Vec<Output>) -> Self {
         let header = Header {
             ours: *random::<8>(),
             theirs: [0; 8],
@@ -624,7 +647,7 @@ impl First {
             flags: 0,
             message: 0,
         };
-        let transforms = offers(config.weak)
+        let transforms = offers(old != Old::No)
             .into_iter()
             .enumerate()
             .map(|(at, offer)| Transform {
@@ -660,10 +683,11 @@ impl First {
             hint: None,
             meddled: false,
             again,
+            old,
         }
     }
 
-    fn choice(&mut self, payloads: &[Payload<'_>], weak: bool) -> Option<Offer> {
+    fn choice(&mut self, payloads: &[Payload<'_>]) -> Option<Offer> {
         let proposals = wire::proposals(find(payloads, SA)?)?;
         let [proposal] = &proposals[..] else {
             return None;
@@ -671,12 +695,16 @@ impl First {
         let [transform] = &proposal.transforms[..] else {
             return None;
         };
-        let offer = offers(weak).into_iter().find(|offer| {
+        let offer = offers(self.old != Old::No).into_iter().find(|offer| {
             offer_attributes(*offer)
                 .iter()
                 .filter(|(kind, _)| *kind < 11 || *kind == 14)
                 .all(|(kind, value)| transform.get(*kind) == Some(*value))
         })?;
+        if offer.weak() && self.old == Old::Perhaps {
+            self.old = Old::Doubtful;
+            return None;
+        }
         self.life = life(&transform.attributes, (11, 12), IKE_LIFE);
         let vendors: Vec<&[u8]> = payloads
             .iter()
@@ -712,7 +740,7 @@ impl First {
                     return None;
                 }
                 let payloads = wire::chain(header.next, body)?;
-                let Some(offer) = self.choice(&payloads, config.weak) else {
+                let Some(offer) = self.choice(&payloads) else {
                     self.hint = Some(Fault::Ciphers);
                     return None;
                 };
@@ -817,6 +845,15 @@ impl First {
         (NOTICE, [&DOMAIN[..], &notice].concat())
     }
 
+    /// True when it is time to offer old ciphers too: the server refused the others, or does not say anything.
+    fn wants_less(&self, now: Instant) -> bool {
+        self.old == Old::No
+            && matches!(self.step, Step::Choice)
+            && now >= self.pending.due
+            && (matches!(self.hint, Some(Fault::Ciphers | Fault::Refused(_)))
+                || self.pending.tries >= STRONG_TRIES)
+    }
+
     /// Why it did not work, once it is clear that it does not.
     fn fault(&self) -> Fault {
         match (&self.hint, &self.step) {
@@ -856,6 +893,7 @@ impl Session {
             questions: 0,
             number: number(),
             retry: None,
+            awake: false,
         }
     }
 
@@ -1032,11 +1070,43 @@ impl Session {
             self.asked.clear();
             // Some servers forget the keys for ESP together with the agreement that they were made under.
             self.ask(now, out);
+        } else if first.old == Old::Doubtful {
+            // It may have slept through the offer without old ciphers, and prefer them for no reason.
+            self.awake = true;
+            self.first = Some(First::new(&self.config, first.again, now, out));
+        }
+    }
+
+    /// Offers old ciphers too. When both sides know better ones, nobody on the way can take those out of this: the
+    /// proof of the secret covers the whole offer.
+    fn offer_less(&mut self, now: Instant, out: &mut Vec<Output>) {
+        if let Some(first) = self
+            .first
+            .as_ref()
+            .filter(|first| self.config.weak && first.wants_less(now))
+        {
+            let old = if self.awake || first.hint.is_some() {
+                Old::Needed
+            } else {
+                Old::Perhaps
+            };
+            self.first = Some(First::with(&self.config, first.again, old, now, out));
+        }
+        if self.config.weak
+            && self.quick.as_ref().is_some_and(|quick| {
+                !quick.weak && quick.pending.tries >= STRONG_TRIES && now >= quick.pending.due
+            })
+        {
+            self.ask_with(true, now, out);
         }
     }
 
     /// Asks for new keys for ESP.
     fn ask(&mut self, now: Instant, out: &mut Vec<Output>) {
+        self.ask_with(false, now, out);
+    }
+
+    fn ask_with(&mut self, weak: bool, now: Instant, out: &mut Vec<Output>) {
         let Some(agreement) = &self.agreement else {
             return;
         };
@@ -1048,7 +1118,7 @@ impl Session {
             theirs,
         } = self.config.protect;
         let nat = agreement.nat;
-        let transforms = suites(self.config.weak)
+        let transforms = suites(weak)
             .into_iter()
             .enumerate()
             .map(|(at, suite)| suite_transform(at, suite, nat.transport()))
@@ -1083,6 +1153,7 @@ impl Session {
             nonce,
             spi,
             pending: Pending::new(to, marked(&data), now, out),
+            weak,
         });
     }
 
@@ -1118,9 +1189,9 @@ impl Session {
     }
 
     /// Finds what the server chose among our offers.
-    fn chosen(&self, offer: &[u8]) -> Option<(Suite, u32, Transform, Proposal)> {
+    fn chosen(&self, offer: &[u8], weak: bool) -> Option<(Suite, u32, Transform, Proposal)> {
         let nat = self.agreement.as_ref()?.nat;
-        let known = suites(self.config.weak);
+        let known = suites(weak);
         for proposal in wire::proposals(offer)? {
             if proposal.protocol != ESP {
                 continue;
@@ -1156,7 +1227,7 @@ impl Session {
         let (plain, mut blocks) = quick.blocks.decrypt(body)?;
         let (payloads, _) = agreement.checked(header, &plain, &quick.nonce[..])?;
         let nonce = find(&payloads, NONCE)?;
-        let (suite, theirs, transform, _) = self.chosen(find(&payloads, SA)?)?;
+        let (suite, theirs, transform, _) = self.chosen(find(&payloads, SA)?, quick.weak)?;
         let nonces: Secret = Zeroizing::new([&quick.nonce[..], nonce].concat());
         let mut lasts = life(&transform.attributes, (1, 2), ESP_LIFE);
         for payload in payloads.iter().filter(|payload| payload.kind == NOTICE) {
@@ -1208,7 +1279,10 @@ impl Session {
             return None;
         }
         let nonce = find(&payloads, NONCE)?;
-        let (suite, theirs, transform, proposal) = self.chosen(find(&payloads, SA)?)?;
+        let offer = find(&payloads, SA)?;
+        let better = self.chosen(offer, false);
+        let (suite, theirs, transform, proposal) =
+            better.or_else(|| self.chosen(offer, self.config.weak))?;
         let (spi, ours) = (number(), random::<32>());
         let nonces: Secret = Zeroizing::new([nonce, &ours[..]].concat());
         let lasts = life(&transform.attributes, (1, 2), ESP_LIFE);
@@ -1297,6 +1371,12 @@ impl Session {
                             self.tell(I_AM, notice.data, now, out);
                         }
                         kind if kind < LAST_ERROR && self.quick.is_some() => {
+                            if self.config.weak
+                                && self.quick.as_ref().is_some_and(|quick| !quick.weak)
+                            {
+                                self.ask_with(true, now, out);
+                                return None;
+                            }
                             self.quick = None;
                             self.retry = Some(now + AGAIN);
                             if self.current().is_none() {
@@ -1378,6 +1458,7 @@ impl Session {
                 .is_none_or(|since| now.duration_since(since) < OVERLAP)
                 && now.duration_since(pair.made) < pair.life
         });
+        self.offer_less(now, out);
         if let Some(first) = &mut self.first {
             // Whoever said no has not proven to be the server, so it gets a second chance to say yes.
             let refused =

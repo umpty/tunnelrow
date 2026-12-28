@@ -369,8 +369,8 @@ mod tests {
             Cipher::Aes256,
             Cipher::TripleDes,
         ] {
-            assert!(Key::new(cipher, &[1; 7]).is_none());
-            let key = Key::new(cipher, &vec![1; cipher.key()]).unwrap();
+            assert!(Key::new(cipher, &random::<7>()[..]).is_none());
+            let key = Key::new(cipher, &random::<32>()[..cipher.key()]).unwrap();
             let start = vec![0; cipher.block()];
             assert!(!key.encrypt(&start, &mut [0; 17]));
             assert!(!key.encrypt(&[0; 3], &mut [0; 16]));
