@@ -289,6 +289,11 @@ impl Engine {
         tunnel.is_some_and(|tunnel| tunnel.adapter.weak())
     }
 
+    pub fn is_usual(&self, id: Id) -> bool {
+        let tunnel = self.tunnels.get(&id);
+        tunnel.is_some_and(|tunnel| tunnel.adapter.is_usual())
+    }
+
     pub fn unproven(&self, id: Id) -> bool {
         let tunnel = self.tunnels.get(&id);
         tunnel.is_some_and(|tunnel| tunnel.adapter.unproven())

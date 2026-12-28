@@ -51,9 +51,14 @@ pub enum Fault {
     )]
     Plain,
     #[error(
-        "the server only takes the port that another VPN program on this machine may use. Switch that one off first"
+        "the server only takes the port that another VPN on this machine may use. Stop that one first, and this one goes on by itself"
     )]
     Taken,
+    /// Some servers have one word for both.
+    #[error(
+        "the server says that it takes none of the ciphers that are allowed for this VPN. If those are right, it only takes the port that another VPN on this machine may use"
+    )]
+    CiphersOrTaken,
     #[error("the server starts over again and again")]
     Restless,
     #[error("the server gives no address")]
@@ -90,7 +95,8 @@ fn said(text: &str) -> String {
     if text.is_empty() {
         String::new()
     } else {
-        format!(" and says \"{text}\"")
+        // One of its own would look like the end of what it says.
+        format!(" and says \"{}\"", text.replace('"', "'"))
     }
 }
 
@@ -160,6 +166,10 @@ mod tests {
             (
                 Fault::LinkEnded(clean("a\u{202e}b \u{9b}2Jc\u{1b}]0;x".as_bytes())),
                 "the server ended the connection (PPP) and says \"a b c]0;x\"",
+            ),
+            (
+                Fault::LinkEnded(clean(b"no\". Go to \"x")),
+                "the server ended the connection (PPP) and says \"no'. Go to 'x\"",
             ),
             (
                 Fault::LinkEnded(clean(&[0; 9])),

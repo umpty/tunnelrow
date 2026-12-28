@@ -3,10 +3,11 @@
 use super::apart::Beginning;
 use super::drivers::Speaker;
 use super::{
-    Arc, AtomicBool, DNS_PORT, Endpoint, Id, Instant, IpAddr, LOOKUP_LIFE, Lookup, Name, Node,
-    Service, SocketAddr, Store, dns, socket, threads,
+    Arc, AtomicBool, DNS_PORT, Endpoint, Id, Instant, IpAddr, Ipsec, LOOKUP_LIFE, Lookup, Name,
+    Node, Order, Service, SocketAddr, Store, dns, socket, threads,
 };
 use tunnelrow_core::adapter::Adapter;
+use tunnelrow_core::control::Warning;
 use tunnelrow_core::kind::Protocol;
 
 impl Service {
@@ -146,18 +147,25 @@ impl Service {
             Ok(Speaker::Adapter(adapter)) => self.connect(name, &servers, outer, adapter),
             Ok(Speaker::Driver(driver)) => self.launch(name, driver.as_ref(), profile, servers),
             Ok(Speaker::Apart { secrets }) => {
-                let beside =
-                    matches!(profile.kind, super::Kind::L2tp(_)) && socket::is_ipsec_taken();
                 if let Some(node) = self.nodes.get_mut(name) {
-                    node.beside = beside;
+                    let is_ipsec = matches!(profile.kind, super::Kind::L2tp(_));
+                    let server = servers.first().filter(|_| is_ipsec);
+                    node.ipsec = server.map(|server| Ipsec {
+                        server: server.ip(),
+                        alone: false,
+                        beside: false,
+                        warned: node.ipsec.as_ref().is_some_and(|before| before.warned),
+                    });
                 }
+                self.look_beside();
+                let ipsec = self.nodes.get(name).and_then(|node| node.ipsec.as_ref());
                 let protocols = endpoints.iter().map(|(_, protocol)| *protocol);
                 let servers = node_servers.into_iter().zip(protocols);
                 let servers: Vec<(SocketAddr, Protocol)> = servers
                     .filter_map(|(server, protocol)| Some((server?, protocol)))
                     .collect();
                 let beginning = Beginning {
-                    alone: !beside,
+                    alone: ipsec.is_some_and(|ipsec| ipsec.alone),
                     known: self.store.known(name),
                     outer: self.engine.outer(outer, self.link.mtu),
                     local: servers
@@ -183,6 +191,37 @@ impl Service {
                     node.problem = Some(problem);
                 }
                 false
+            }
+        }
+    }
+
+    /// Looks whether another program speaks `IPsec` now, and tells ours whether they may use the usual port.
+    pub(super) fn look_beside(&mut self) {
+        self.neighbours = Instant::now();
+        let mut ours: Vec<_> = self
+            .nodes
+            .iter_mut()
+            .filter(|(_, node)| !node.ended)
+            .filter_map(|(name, node)| Some((name, &node.apart, node.ipsec.as_mut()?)))
+            .collect();
+        if ours.is_empty() {
+            return;
+        }
+        let taken = socket::is_ipsec_taken();
+        let had: Vec<_> = ours
+            .iter()
+            .map(|(.., ipsec)| (ipsec.server, ipsec.alone))
+            .collect();
+        for ((name, apart, ipsec), alone) in ours.iter_mut().zip(share(taken, &had)) {
+            ipsec.beside = taken;
+            if taken && !ipsec.warned {
+                ipsec.warned = true;
+                threads::log(&format!("{name}: {}", crate::print::words(Warning::Beside)));
+            }
+            if std::mem::replace(&mut ipsec.alone, alone) != alone
+                && let Some(apart) = apart
+            {
+                apart.order(Order::Alone(alone));
             }
         }
     }
@@ -407,5 +446,34 @@ impl Service {
             }
             self.start_all();
         }
+    }
+}
+
+/// Who may use the usual port: nobody beside another program, and otherwise one for each server. It stays with the one
+/// that had it.
+fn share(taken: bool, ours: &[(IpAddr, bool)]) -> Vec<bool> {
+    let first = |server| {
+        let mut same = ours.iter().enumerate().filter(|(_, one)| one.0 == server);
+        same.clone()
+            .find(|(_, one)| one.1)
+            .or_else(|| same.next())
+            .map(|(place, _)| place)
+    };
+    let places = ours.iter().enumerate();
+    places
+        .map(|(place, one)| !taken && first(one.0) == Some(place))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_at_a_time_has_the_usual_port_of_a_server() {
+        let [here, there]: [IpAddr; 2] = [[192, 0, 2, 1], [192, 0, 2, 2]].map(IpAddr::from);
+        let ours = [(here, false), (here, true), (there, false), (there, false)];
+        assert_eq!(share(false, &ours), [false, true, true, false]);
+        assert_eq!(share(true, &ours), [false; 4]);
     }
 }

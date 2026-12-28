@@ -199,6 +199,7 @@ END
 begin() {
   ip netns pids tl-server | xargs --no-run-if-empty kill -9 2> /dev/null
   sleep 0.3
+  for _ in {1..50}; do [ -n "$(ip netns pids tl-server)" ] || break; sleep 0.1; done
   rm -f /run/charon.pid /var/run/charon.vici
   "$kind" "$1" "$2" "${@:4}"
   if [[ "$3" == accel* ]]; then
@@ -224,6 +225,7 @@ others() {
 # Another program on the same machine: strongSwan and xl2tpd as a client, as the VPN of a system would be.
 other() {
   local at=$work/other
+  rm -rf "$at/run"
   mkdir -p "$at/swanctl" "$at/strongswan.d" "$at/run/xl2tpd"
   cat > "$at/swanctl/swanctl.conf" <<END
 connections { there { version = 1
@@ -441,6 +443,18 @@ if [ "$kind" = strongswan ]; then
     has "the service says that there is one" "another program on this machine uses IPsec too" "$(tr status)"
     has "it is on" "  on  " "$(tr status)"
     has "and the other goes on" 4 "$(lives)"
+    # shellcheck disable=SC2009
+    ps -o pid=,comm= -p "$(ip netns pids tl-home | paste -sd,)" | awk '/charon|xl2tpd|pppd/ { print $1 }' | xargs kill -9
+    on home ip xfrm state flush
+    on home ip xfrm policy flush
+    sleep 7
+    has "nothing is said once that is gone" 0 "$(tr status | grep -c 'uses IPsec too')"
+    other
+    has "it is there again" 4 "$(lives)"
+    sleep 6
+    has "that is noticed while we are connected" "another program on this machine uses IPsec too" "$(tr status)"
+    has "and logged once" 1 "$(grep -c 'office: another program' "$work/service.log")"
+    has "we go on" "  on  " "$(tr status)"
     tr off office
     sleep 2
     has "also when that is off" 4 "$(lives)"

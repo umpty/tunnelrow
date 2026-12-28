@@ -106,6 +106,8 @@ pub enum Warning {
     Unproven,
     /// Another program on this machine speaks `IPsec` as well.
     Beside,
+    /// The same, and this one is connected through the only port that both would use.
+    SamePort,
 }
 
 /// One VPN or one chain.

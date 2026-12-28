@@ -50,6 +50,16 @@ const QUEUE: usize = 4096;
 const DNS_PORT: u16 = 53;
 const LOOKUP_LIFE: Duration = Duration::from_secs(3);
 
+/// What one over `IPsec` shares with others on this machine.
+struct Ipsec {
+    server: IpAddr,
+    /// It may use the usual port.
+    alone: bool,
+    /// Another program speaks `IPsec` too, and whether that was logged.
+    beside: bool,
+    warned: bool,
+}
+
 /// A VPN that runs, or is on its way to.
 struct Node {
     /// The VPN that it runs through.
@@ -62,8 +72,8 @@ struct Node {
     problem: Option<String>,
     /// How its server called itself.
     proved: Option<String>,
-    /// Another program spoke `IPsec` here when it started.
-    beside: bool,
+    /// Only for a kind over `IPsec`.
+    ipsec: Option<Ipsec>,
     looked: Option<Instant>,
     since: Option<Instant>,
     /// Questions inside the VPN before it: the ticket, and which server they are about.
@@ -110,7 +120,7 @@ impl Node {
             ended: ended.is_some(),
             problem: ended,
             proved: None,
-            beside: false,
+            ipsec: None,
             looked: None,
             since: None,
             tickets: BTreeMap::new(),
@@ -199,6 +209,8 @@ pub(crate) struct Service {
     /// Who waits for the exit address of a VPN.
     exits: BTreeMap<u16, exit::Waiting>,
     looked: Instant,
+    /// When somebody last looked for other programs that speak `IPsec`.
+    neighbours: Instant,
     clock: (Instant, SystemTime),
 }
 
@@ -242,6 +254,7 @@ impl Service {
             turn: 0,
             exits: BTreeMap::new(),
             looked: Instant::now(),
+            neighbours: Instant::now(),
             clock: (Instant::now(), SystemTime::now()),
         }
     }
@@ -309,6 +322,9 @@ impl Service {
         }
         self.clock = (now, wall);
         self.look();
+        if now.duration_since(self.neighbours) > AGAIN {
+            self.look_beside();
+        }
         if self
             .failed
             .is_some_and(|failed| now.duration_since(failed) > AGAIN)
