@@ -170,6 +170,8 @@ pub struct Gateway {
     pub sleeps: u32,
     /// Answers the first message with this refusal.
     pub refuses: Option<u16>,
+    /// How often a client started from the beginning.
+    pub starts: usize,
     /// The client said that everything from before is over.
     pub first_contacts: usize,
     /// Every port inside that the client had.
@@ -244,6 +246,7 @@ impl Gateway {
             offers_of_old: 0,
             sleeps: 0,
             refuses: None,
+            starts: 0,
             first_contacts: 0,
             ports: std::collections::BTreeSet::new(),
             loses: 0,
@@ -520,6 +523,7 @@ impl Gateway {
 
     /// Answers the first message.
     fn choice(&mut self, mut header: Header, offer: Vec<u8>) -> Option<Vec<u8>> {
+        self.starts += 1;
         self.offer = offer;
         let has_old = choose(&self.offer, 1, &[(1, 5), (4, 2)]).is_some();
         self.old = matches!(self.knows, Knows::Old | Knows::OldInSilence);

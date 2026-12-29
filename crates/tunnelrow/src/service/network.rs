@@ -376,6 +376,8 @@ impl Service {
 
     /// The machine has another network, or none.
     pub(super) fn moved(&mut self) {
+        // The VPN of the system changes the network when it comes or goes.
+        self.look_beside();
         let mut link = platform::link(self.device.as_ref().map(Device::name));
         if link.resolvers.is_empty()
             && (&link.interface, link.gateway4) == (&self.link.interface, self.link.gateway4)

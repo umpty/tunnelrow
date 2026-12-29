@@ -142,6 +142,39 @@ mod l2tp {
             id
         }
 
+        /// One with another program next to it.
+        fn beside(&mut self) -> Id {
+            let (server, local) = (GATEWAY.parse().unwrap(), MACHINE.parse().unwrap());
+            let texts = known(&SECRET, &PASSWORD);
+            let known = Known::default();
+            let device = Device::new(settings(), everything(), texts, server, local, 1500, known);
+            self.engine
+                .add(Box::new(device.beside()), everything(), None, 1500)
+                .unwrap()
+        }
+
+        /// Another program came, or went.
+        fn neighbour(&mut self, id: Id, is_here: bool) {
+            let order = Order::Alone(!is_here);
+            self.carry(vec![Output::Order { tunnel: id, order }]);
+        }
+
+        /// In a process of its own, as the service has it.
+        fn apart(&mut self) -> Id {
+            let (server, local) = (GATEWAY.parse().unwrap(), MACHINE.parse().unwrap());
+            let texts = known(&SECRET, &PASSWORD);
+            let known = Known::default();
+            let device = Device::new(settings(), everything(), texts, server, local, 1500, known);
+            let end = Apart::new(device.servers(), self.now);
+            let id = self
+                .engine
+                .add(Box::new(end), everything(), None, 1500)
+                .unwrap();
+            self.apart = Some((id, device));
+            self.wait(Duration::from_secs(2));
+            id
+        }
+
         fn wireguard(&mut self, via: Option<Id>) -> Id {
             let file = format!(
                 "[Interface]\nPrivateKey={}\nAddress=10.2.0.2\n[Peer]\nPublicKey={}\nEndpoint={WIREGUARD}:51820\nAllowedIPs=0.0.0.0/0\n",
@@ -632,14 +665,7 @@ mod l2tp {
         for strict in [false, true] {
             let mut lab = Lab::new();
             lab.change(|gateway| gateway.strict = strict);
-            let (server, local) = (GATEWAY.parse().unwrap(), MACHINE.parse().unwrap());
-            let texts = known(&SECRET, &PASSWORD);
-            let known = Known::default();
-            let device = Device::new(settings(), everything(), texts, server, local, 1500, known);
-            let id = lab
-                .engine
-                .add(Box::new(device.beside()), everything(), None, 1500)
-                .unwrap();
+            let id = lab.beside();
             for _ in 0..3 {
                 lab.wait(Duration::from_secs(40));
                 assert_eq!(lab.state(id) == State::Up, !strict);
@@ -647,7 +673,7 @@ mod l2tp {
                 lab.wait(Duration::from_secs(60));
                 lab.world.power(GATEWAY, true);
             }
-            assert_eq!(lab.told("another VPN program on this machine"), strict);
+            assert_eq!(lab.told("another VPN on this machine"), strict);
             lab.change(|gateway| {
                 // The usual port is that of the system.
                 assert!(!gateway.ports.is_empty() && !gateway.ports.contains(&1701));
@@ -1625,6 +1651,110 @@ mod l2tp {
         assert_eq!(lab.state(id), State::Up);
         lab.everything_through(id);
         assert_eq!(lab.ask(b"who").unwrap(), GATEWAY.as_bytes());
+    }
+
+    #[test]
+    fn another_program_can_come_and_go() {
+        let mut lab = Lab::new();
+        lab.change(|gateway| gateway.strict = true);
+        let id = lab.apart();
+        assert_eq!(lab.state(id), State::Up);
+        assert!(lab.engine.is_usual(id));
+        lab.neighbour(id, true);
+        lab.wait(Duration::from_secs(10));
+        // What stands is not given up, and the state says which port it has.
+        assert!(lab.engine.is_usual(id));
+        // Once it breaks, the port belongs to the other one.
+        lab.change(|gateway| gateway.ports.clear());
+        lab.says(id, |gateway| gateway.delete(false));
+        lab.wait(Duration::from_mins(10));
+        assert_eq!(lab.state(id), State::Lost);
+        assert!(!lab.engine.is_usual(id));
+        assert!(lab.told("Stop that one first, and this one goes on by itself"));
+        lab.change(|gateway| assert!(!gateway.ports.contains(&1701)));
+        // It goes on as soon as the other one is gone, however long it waited before.
+        for more in [0, 7, 14, 21] {
+            lab.neighbour(id, false);
+            lab.wait(Duration::from_secs(3));
+            assert_eq!(lab.state(id), State::Up, "{more}");
+            lab.neighbour(id, true);
+            lab.says(id, |gateway| gateway.delete(false));
+            lab.wait(Duration::from_secs(300 + more));
+            assert_eq!(lab.state(id), State::Lost);
+        }
+        lab.neighbour(id, false);
+        lab.wait(Duration::from_secs(3));
+        // The answers went to the other one for a while, and nobody said so.
+        lab.neighbour(id, true);
+        lab.world.power(GATEWAY, false);
+        lab.wait(Duration::from_mins(3));
+        lab.world.power(GATEWAY, true);
+        lab.neighbour(id, false);
+        lab.wait(Duration::from_secs(20));
+        assert_eq!(lab.state(id), State::Up);
+    }
+
+    #[test]
+    fn a_server_that_takes_every_port_keeps_ours_whoever_comes() {
+        let mut lab = Lab::new();
+        let id = lab.apart();
+        for is_here in [true, false, true] {
+            lab.neighbour(id, is_here);
+            lab.wait(Duration::from_secs(30));
+            assert_eq!(lab.state(id), State::Up);
+            assert!(!lab.engine.is_usual(id));
+        }
+        assert!(
+            !lab.news
+                .iter()
+                .any(|news| matches!(news, News::Lost { .. }))
+        );
+        lab.change(|gateway| assert!(!gateway.ports.contains(&1701)));
+    }
+
+    #[test]
+    fn a_server_that_still_holds_the_usual_port_is_asked_slowly() {
+        let mut lab = Lab::new();
+        lab.change(|gateway| gateway.strict = true);
+        let id = lab.apart();
+        assert!(lab.engine.is_usual(id));
+        // It gives everything from there to the tunnel from before, and still refuses other ports.
+        lab.change(|gateway| (gateway.loses, gateway.starts) = (u32::MAX, 0));
+        lab.says(id, |gateway| gateway.delete(false));
+        for _ in 0..600 {
+            lab.wait(Duration::from_secs(1));
+            // Agreeing on keys for that port is not yet a connection.
+            assert!(!lab.engine.is_usual(id));
+        }
+        lab.change(|gateway| assert!((5..=30).contains(&gateway.starts), "{}", gateway.starts));
+        lab.change(|gateway| gateway.loses = 0);
+        lab.wait(Duration::from_secs(40));
+        assert_eq!(lab.state(id), State::Up);
+    }
+
+    #[test]
+    fn a_failure_of_another_kind_does_not_bind_to_the_usual_port() {
+        let mut lab = Lab::new();
+        lab.change(|gateway| gateway.knows_for_esp(Knows::Old));
+        let id = lab.add(known(&SECRET, &PASSWORD), None);
+        lab.wait(Duration::from_mins(1));
+        assert_ne!(lab.state(id), State::Up);
+        lab.change(|gateway| gateway.knows_for_esp(Knows::New));
+        lab.change(|gateway| gateway.ports.clear());
+        lab.wait(Duration::from_mins(3));
+        assert_eq!(lab.state(id), State::Up);
+        assert!(!lab.engine.is_usual(id));
+        lab.change(|gateway| assert!(!gateway.ports.contains(&1701)));
+    }
+
+    #[test]
+    fn old_ciphers_are_the_reason_also_beside_another_program() {
+        let mut lab = Lab::new();
+        lab.change(|gateway| gateway.knows_for_esp(Knows::Old));
+        let id = lab.beside();
+        lab.wait(Duration::from_mins(1));
+        assert_ne!(lab.state(id), State::Up);
+        assert!(lab.told("none of the ciphers"), "{:?}", lab.news);
     }
 
     #[test]

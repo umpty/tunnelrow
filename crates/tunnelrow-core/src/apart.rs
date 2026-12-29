@@ -30,6 +30,8 @@ pub enum Order {
     },
     Answer(Answer),
     Renew,
+    /// Whether nobody else on this machine uses the port that this kind usually has.
+    Alone(bool),
     /// The connection to the server is gone. Only for protocols over TCP.
     Broken,
     /// Says everything at once that a goodbye takes.
@@ -68,6 +70,9 @@ pub struct About {
     /// Connected with a server that did not prove that it knows the password.
     #[serde(default)]
     pub unproven: bool,
+    /// Connected through the port that this kind usually has.
+    #[serde(default)]
+    pub usual: bool,
 }
 
 impl About {
@@ -80,6 +85,7 @@ impl About {
             step: adapter.step(),
             weak: adapter.weak(),
             unproven: adapter.unproven(),
+            usual: adapter.is_usual(),
         }
     }
 
@@ -200,6 +206,7 @@ impl Order {
             Self::Broken => write(out, 5, &[]),
             Self::Close => write(out, 6, &[]),
             Self::Leave => write(out, 7, &[]),
+            Self::Alone(alone) => write(out, 8, &[&[u8::from(*alone)]]),
         }
     }
 
@@ -219,6 +226,7 @@ impl Order {
             5 => Self::Broken,
             6 => Self::Close,
             7 => Self::Leave,
+            8 => Self::Alone(data[..] == [1]),
             _ => return Err(ErrorKind::InvalidData.into()),
         })
     }
@@ -235,6 +243,7 @@ impl Order {
             Self::Far { from, data } => adapter.inbound(&data, from, now, actions),
             Self::Answer(answer) => adapter.answer(answer, now, actions),
             Self::Renew => adapter.renew(),
+            Self::Alone(alone) => adapter.set_alone(alone),
             Self::Broken => adapter.broken(now, actions),
             Self::Close | Self::Leave => {
                 adapter.close(now, actions);
@@ -326,6 +335,7 @@ impl Apart {
                 step: 1,
                 weak: false,
                 unproven: false,
+                usual: false,
             },
             since: now,
         }
@@ -383,6 +393,10 @@ impl Adapter for Apart {
         self.about.unproven
     }
 
+    fn is_usual(&self) -> bool {
+        self.about.usual
+    }
+
     fn servers(&self) -> Vec<SocketAddr> {
         self.servers.clone()
     }
@@ -424,6 +438,8 @@ mod tests {
             },
             Order::Answer(Answer::Text { text, keep: true }),
             Order::Renew,
+            Order::Alone(true),
+            Order::Alone(false),
             Order::Broken,
             Order::Close,
         ];
@@ -445,6 +461,7 @@ mod tests {
             step: 1,
             weak: true,
             unproven: true,
+            usual: true,
         };
         let replies = [
             Reply::Ready,
@@ -590,6 +607,7 @@ mod tests {
             step: 1,
             weak: false,
             unproven: false,
+            usual: false,
         };
         let before = about(Some(10), 0);
         for (now, is_news) in [
@@ -617,6 +635,7 @@ mod tests {
                     step,
                     weak: false,
                     unproven: false,
+                    usual: false,
                 },
                 now,
             );

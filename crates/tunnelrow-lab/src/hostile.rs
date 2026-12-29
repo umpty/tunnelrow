@@ -158,6 +158,7 @@ fn about(agreed: Option<u64>, overhead: u16, step: u16) -> Reply {
         step,
         weak: false,
         unproven: false,
+        usual: false,
     })
 }
 
