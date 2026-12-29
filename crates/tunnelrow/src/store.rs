@@ -522,9 +522,12 @@ impl Store {
         let name = profile.name.clone();
         self.add(profile, Secrets::Texts(texts), true)?;
         if same_user {
+            // All of it, because some of it says which text must not be sent again.
             self.learn(&name, |now| {
-                now.refused.clone_from(&known.refused);
-                now.mutual = known.mutual && same_proof;
+                *now = Known {
+                    mutual: known.mutual && same_proof,
+                    ..known.clone()
+                };
             })?;
         }
         Ok(())
@@ -881,11 +884,17 @@ mod tests {
                 .add(first.clone(), Secrets::Texts(texts.into()), false)
                 .unwrap();
             store
-                .learn(&named("office"), |known| known.mutual = true)
+                .learn(&named("office"), |known| {
+                    known.mutual = true;
+                    known.refused.insert(Purpose::Password);
+                })
                 .unwrap();
             store.change(next.clone()).unwrap();
             assert_eq!(store.form(&named("office")).unwrap(), (next, kept.to_vec()));
             assert_eq!(store.known(&named("office")).mutual, mutual);
+            // A refused password that is still there is not sent again by itself.
+            let is_refused = !store.known(&named("office")).refused.is_empty();
+            assert_eq!(is_refused, kept.contains(&Purpose::Password));
             store.switch(vec![named("office")]).unwrap();
             assert!(matches!(
                 store.change(first.clone()),
