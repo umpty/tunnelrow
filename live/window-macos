@@ -187,7 +187,7 @@ picture remove-light
 key 36
 sleep 2
 is "enter removes nothing" "['on']" "$(line condition)"
-shift_tab
+# The focus is on the menu again.
 key 36
 sleep 1
 key 125
