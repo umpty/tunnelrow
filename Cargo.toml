@@ -39,7 +39,7 @@ sha1 = "0.11"
 sha2 = "0.11"
 signal-hook = "0.4"
 rfd = "0.18"
-smoltcp = { version = "0.13", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"] }
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"] }
 socket2 = { version = "0.6", features = ["all"] }
 subtle = "2.6"
 tauri = { version = "2.11", features = ["custom-protocol", "image-png", "tray-icon"] }
