@@ -44,7 +44,7 @@ hdiutil attach -quiet -nobrowse -mountpoint "$mount" "$package"
 cp -R "$mount/tunnelrow.app" /Applications/
 hdiutil detach -quiet "$mount"
 codesign --verify --strict "$app"
-is "the program has both parts" "tunnelrow tunnelrow-app" "$(ls "$app/Contents/MacOS" | xargs)"
+is "the program has all its parts" "tunnelrow tunnelrow-app tunnelrow-openconnect" "$(ls "$app/Contents/MacOS" | xargs)"
 
 # The first picture can make the system ask whether pictures are allowed, over everything else. A person clicks Allow.
 picture first
