@@ -4,7 +4,7 @@
 
 Runs several VPNs at the same time, each for its own part of the traffic, also one through another.
 
-**Not ready for use.** It is not released. See the [roadmap](docs/roadmap.md). Today it runs WireGuard and OpenVPN files and L2TP over IPsec on Linux and macOS, from a window, a menu in the bar and the command line.
+**Not released yet.** See the [roadmap](docs/roadmap.md). Today it runs WireGuard and OpenVPN files and L2TP over IPsec on Linux and macOS, from a window, a menu in the bar and the command line.
 
 Two gaps in the protection against leaks are known, both only for a moment:
 
@@ -61,7 +61,7 @@ What was held stays held. When a server comes back and carries less, or no longe
 
 A file can name several servers, also in `<connection>` blocks and with UDP and TCP mixed. When one of them cannot be trusted or does not answer, the next one gets its turn.
 
-A setting that this program does not know is named and left out. When it matters for safety, the file is refused: `tap`, a static key, compression that is not known, or a check of the server that cannot be done. Ciphers are AES in GCM or CBC and ChaCha20. TLS is 1.2 or newer, and certificates need RSA with 2048 bits or a curve, and SHA-256. [What is checked, and by which test](docs/openvpn-conformance.md) is in a table.
+A setting that this program does not know is named and left out. When it matters for safety, the file is refused: `tap`, a static key, compression that is not known, or a check of the server that cannot be done. Ciphers are AES in GCM or CBC and ChaCha20. TLS is 1.2 or newer, and certificates need RSA with 2048 bits or a curve, and SHA-256.
 
 Next to another VPN that carries everything, networks and domains that the server names wait until you agree once: `tunnelrow status` says so, and `tunnelrow answer` shows them. Until then the other VPN carries them. What the file itself names is taken without a question. After an update from a version without this question it comes once for a VPN that you had already.
 
@@ -145,7 +145,6 @@ tunnelrow on work
 
 It works with rules, next to other VPNs and behind one, like a VPN from a file.
 
-- It was tested against a server of our own that speaks this protocol, and not against a real FortiGate yet.
 - FortiOS 7.6.3 and newer have no such VPN any more, only IPsec.
 - A server that wants FortiClient to check the machine first is not possible. tunnelrow says so and does not claim to have passed a check.
 - The connection is TLS over TCP. DTLS, which is faster on a bad line, is not there yet.
@@ -158,11 +157,11 @@ It works with rules, next to other VPNs and behind one, like a VPN from a file.
 - On Linux it needs a kernel from 5.9 on, which can say that the program is in its cage.
 - On Linux, names of single domains are only asked inside where systemd-resolved runs.
 
-A program of its own, `tunnelrow-openconnect`, speaks the protocol. It runs as a user of its own that may do nothing but talk to the service, belongs next to `tunnelrow`, and is there in every package. `service install` puts it at `/Library/PrivilegedHelperTools/tunnelrow-openconnect` on macOS and at `/usr/local/libexec/tunnelrow-openconnect` on Linux. You can put another build of it there. See [openconnect/README.md](openconnect/README.md), and [what is checked, and by which test](docs/fortigate-conformance.md).
+A program of its own, `tunnelrow-openconnect`, speaks the protocol. It runs as a user of its own that may do nothing but talk to the service, belongs next to `tunnelrow`, and is there in every package. `service install` puts it at `/Library/PrivilegedHelperTools/tunnelrow-openconnect` on macOS and at `/usr/local/libexec/tunnelrow-openconnect` on Linux. You can put another build of it there. See [openconnect/README.md](openconnect/README.md).
 
 ### When a VPN drops
 
-What belongs in a VPN that is on does not leave in another way. That holds when its server disappears, when the service crashes, stops or is updated, for IPv6 and for the DNS, with one exception on a Mac: see the domain of your company below. The traffic waits until the VPN is back, or until you switch it off. Your own local network stays reachable. On Linux and macOS a test captures the packets on the wire for each of these.
+What belongs in a VPN that is on does not leave in another way. That holds when its server disappears, when the service crashes, stops or is updated, for IPv6 and for the DNS, with one exception on a Mac: see the domain of your company below. The traffic waits until the VPN is back, or until you switch it off. Your own local network stays reachable.
 
 The system starts the service again after a crash. When it cannot read its own files, or they are gone, it does not know what may leave: everything stays stopped, and `tunnelrow status` says why.
 
