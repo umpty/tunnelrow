@@ -153,7 +153,10 @@ mod made_up {
             if self.0 == State::Connecting {
                 self.0 = State::Asks;
                 let text = "code".to_owned();
-                actions.push(Action::Tell(News::Ask(Question::Code { text })));
+                actions.push(Action::Tell(News::Ask(Question::Code {
+                    text,
+                    reason: None,
+                })));
             }
         }
         fn renew(&mut self) {}

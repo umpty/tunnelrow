@@ -31,6 +31,17 @@ pub enum Second {
     Page,
 }
 
+/// What follows a wrong code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WrongCode {
+    /// The sign-in is over, with an answer that has no words.
+    Ends,
+    /// The sign-in is over, with a line as for a wrong password.
+    EndsWithLine,
+    /// Another code is asked for, in the same sign-in.
+    Asks,
+}
+
 /// When it wants its own program to look at the machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Check {
@@ -79,6 +90,9 @@ pub struct Manner {
     pub password: String,
     pub realm: String,
     pub second: Option<(Second, String)>,
+    pub wrong_code: WrongCode,
+    /// Asks for a code after a wrong password too, and refuses only then.
+    pub hides_wrong_password: bool,
     /// A browser can sign in, and comes back with this ticket.
     pub ticket: Option<String>,
     /// Without it only a browser signs in.
@@ -126,6 +140,8 @@ impl Default for Manner {
             password: "right & s\u{e4}fe".to_owned(),
             realm: String::new(),
             second: None,
+            wrong_code: WrongCode::Ends,
+            hides_wrong_password: false,
             ticket: Some("ticket-1".to_owned()),
             passwords: true,
             needs_certificate: false,
@@ -160,6 +176,8 @@ pub struct State {
     pub world: World,
     /// How often a password, a code or a ticket came.
     pub tried: usize,
+    /// How often a password came.
+    pub passwords: usize,
     /// The sessions that are valid.
     pub sessions: Vec<String>,
     /// How many tunnels were opened.
@@ -174,7 +192,8 @@ pub struct State {
     /// How many connections are open now.
     pub open: usize,
     made: usize,
-    second_step: bool,
+    /// Whether it waits for a code, and if the password before it was right.
+    second_step: Option<bool>,
     cut: usize,
 }
 
@@ -276,6 +295,7 @@ impl Gate {
                 manner,
                 world,
                 tried: 0,
+                passwords: 0,
                 sessions: Vec::new(),
                 tunnels: 0,
                 goodbyes: 0,
@@ -285,7 +305,7 @@ impl Gate {
                 requests: 0,
                 open: 0,
                 made: 0,
-                second_step: false,
+                second_step: None,
                 cut: 0,
             })),
             settings: Arc::new(Mutex::new(first)),
@@ -819,6 +839,12 @@ impl Talk {
         if !right("username", &state.manner.user) || !state.manner.passwords {
             return Some(refused());
         }
+        // Somebody who left in the second step begins again with a password.
+        let has_code = ["magic", "ftmpush"]
+            .iter()
+            .any(|name| field(form, name).is_some());
+        let step = state.second_step.take().filter(|_| has_code);
+        state.passwords += usize::from(step.is_none());
         let Some((second, code)) = state.manner.second.clone() else {
             let fits =
                 right("credential", &state.manner.password) && right("realm", &state.manner.realm);
@@ -828,32 +854,38 @@ impl Talk {
                 refused()
             });
         };
-        if !std::mem::take(&mut state.second_step) {
-            if !right("credential", &state.manner.password) || !right("realm", &state.manner.realm)
-            {
-                return Some(refused());
-            }
-            state.second_step = true;
+        let asks = |words: &str| {
             let kind = if second == Second::Phone {
                 "ftm_push"
             } else {
                 ""
             };
-            return Some(if second == Second::Page {
-                let body = "<html><body><form action=\"/remote/logincheck\" method=\"POST\"><b>Your code</b>\
+            if second == Second::Page {
+                let body = format!(
+                    "<html><body><form action=\"/remote/logincheck\" method=\"POST\"><b>{words}</b>\
                     <input type=\"hidden\" name=\"magic\" value=\"1-7\"><input type=\"hidden\" name=\"username\" value=\"eva\">\
-                    <input type=\"password\" name=\"credential\"></form></body></html>";
-                page("401 Unauthorized", "Content-Type: text/html\r\n", body)
+                    <input type=\"password\" name=\"credential\"></form></body></html>"
+                );
+                page("401 Unauthorized", "Content-Type: text/html\r\n", &body)
             } else {
                 page(
                     "200 OK",
                     "",
                     &format!(
-                        "ret=2,reqid=11,polid=1-1-22,grp=staff,portal=full,magic=1-7,tokeninfo={kind},chal_msg=Your code"
+                        "ret=2,reqid=11,polid=1-1-22,grp=staff,portal=full,magic=1-7,tokeninfo={kind},chal_msg={words}"
                     ),
                 )
-            });
-        }
+            }
+        };
+        let Some(fits) = step else {
+            let fits =
+                right("credential", &state.manner.password) && right("realm", &state.manner.realm);
+            if !fits && !state.manner.hides_wrong_password {
+                return Some(refused());
+            }
+            state.second_step = Some(fits);
+            return Some(asks("Your code"));
+        };
         let phone =
             second == Second::Phone && right("ftmpush", "1") && field(form, "magic").is_none();
         let name = if second == Second::Page {
@@ -862,10 +894,14 @@ impl Talk {
             "code"
         };
         let typed = right(name, &code) && right("magic", "1-7");
-        Some(if phone || typed {
-            Self::welcome(state)
-        } else {
-            page("405 Method Not Allowed", "", "no")
+        Some(match state.manner.wrong_code {
+            _ if fits && (phone || typed) => Self::welcome(state),
+            WrongCode::Ends => page("405 Method Not Allowed", "", "no"),
+            WrongCode::EndsWithLine => refused(),
+            WrongCode::Asks => {
+                state.second_step = Some(fits);
+                asks("Wrong code, try again")
+            }
         })
     }
 

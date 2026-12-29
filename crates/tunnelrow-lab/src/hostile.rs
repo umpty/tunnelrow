@@ -145,6 +145,7 @@ const NEWS: [fn() -> News; 5] = [
     || {
         News::Ask(Question::Code {
             text: "y".repeat(500_000),
+            reason: Some("y".repeat(500_000)),
         })
     },
     || News::Packet(vec![0; 1000]),

@@ -232,9 +232,13 @@ impl Session {
             return ask(Purpose::Password);
         }
         match &self.profile.code {
-            Some(told) if self.code.is_none() => {
-                Some((Asked::Code, Question::Code { text: told.clone() }))
-            }
+            Some(told) if self.code.is_none() => Some((
+                Asked::Code,
+                Question::Code {
+                    text: told.clone(),
+                    reason: None,
+                },
+            )),
             _ => None,
         }
     }
@@ -584,7 +588,14 @@ impl Session {
                         .split_once(':')
                         .map_or(told, |(_, told)| told)
                         .to_owned();
-                    self.ask(Asked::Reply, Question::Code { text: told }, actions);
+                    self.ask(
+                        Asked::Reply,
+                        Question::Code {
+                            text: told,
+                            reason: None,
+                        },
+                        actions,
+                    );
                 } else {
                     let web = rest
                         .strip_prefix("WEB_AUTH:")
@@ -752,7 +763,7 @@ impl Session {
             self.challenge = Some(number.to_owned());
             self.stage = Stage::Asks;
             let text = question.to_owned();
-            return self.ask(Asked::Code, Question::Code { text }, actions);
+            return self.ask(Asked::Code, Question::Code { text, reason: None }, actions);
         }
         if had_token || had_code {
             // The session ran out, or the code was wrong. The password was right before.

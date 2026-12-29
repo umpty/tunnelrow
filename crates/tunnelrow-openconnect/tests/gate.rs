@@ -20,7 +20,7 @@ mod gate {
     use tunnelrow_core::packet;
     use tunnelrow_core::profile::{Endpoint, FortiGate, Kind, Offer, Profile, SecretText, Secrets};
     use tunnelrow_core::text::Domain;
-    use tunnelrow_lab::gate::{Check, Client, Fault, Gate, MARK, Manner, Second, Trick};
+    use tunnelrow_lab::gate::{Check, Client, Fault, Gate, MARK, Manner, Second, Trick, WrongCode};
     use tunnelrow_openconnect::OpenConnect;
 
     const PATIENCE: Duration = Duration::from_secs(20);
@@ -199,9 +199,16 @@ mod gate {
         }
 
         fn code(&self) -> String {
-            match self.next() {
-                News::Ask(Question::Code { text }) => text,
-                other => panic!("{other:?} instead of a question for a code"),
+            self.code_and_why().0
+        }
+
+        fn code_and_why(&self) -> (String, Option<String>) {
+            loop {
+                match self.next() {
+                    News::Ask(Question::Code { text, reason }) => return (text, reason),
+                    News::Worked(Purpose::Password) => {}
+                    other => panic!("{other:?} instead of a question for a code"),
+                }
             }
         }
 
@@ -334,8 +341,8 @@ mod gate {
         session.quiet();
         assert_eq!(setup.gate.state().tried, 1);
         session.answer(&password());
-        session.offer();
         assert_eq!(session.next(), News::Worked(Purpose::Password));
+        session.offer();
         session.works();
         assert_eq!(setup.gate.state().tried, 2);
     }
@@ -390,21 +397,137 @@ mod gate {
         session.works();
     }
 
+    fn with_a_code(second: Second, wrong_code: WrongCode) -> Try {
+        with(|manner| {
+            manner.second = Some((second, "123456".to_owned()));
+            manner.wrong_code = wrong_code;
+        })
+    }
+
     #[test]
     #[ignore = "needs the program, see make fortigate"]
-    fn a_wrong_code_ends_it() {
+    fn after_a_wrong_code_only_the_code_is_asked_for_again() {
         for second in [Second::Token, Second::Page] {
-            let manner = Manner {
-                second: Some((second, "123456".to_owned())),
-                ..Manner::default()
-            };
-            let setup = Try::new(manner).keep(Purpose::Password, &password());
+            // A password goes out again only when the server ended the sign-in.
+            for (wrong_code, passwords) in [
+                (WrongCode::Asks, 1),
+                (WrongCode::Ends, 2),
+                (WrongCode::EndsWithLine, 2),
+            ] {
+                let setup = with_a_code(second, wrong_code);
+                let mut session = setup.start();
+                assert_eq!(session.code_and_why().1, None);
+                session.answer("654321");
+                let why = session.code_and_why().1;
+                assert_eq!(why.as_deref(), Some("the server refused the code"));
+                session.answer("123456");
+                session.offer();
+                session.works();
+                let state = setup.gate.state();
+                let seen = (state.passwords, state.tried - state.passwords);
+                assert_eq!(seen, (passwords, 2), "{second:?} {wrong_code:?}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs the program, see make fortigate"]
+    fn a_line_that_breaks_after_a_code_sends_nothing_again() {
+        for second in [Second::Token, Second::Page] {
+            let setup = with_a_code(second, WrongCode::Ends);
             let mut session = setup.start();
             session.code();
-            session.answer("654321");
-            assert_eq!(session.ended(), "the server refused the code");
+            setup.gate.state().manner.hangs_up_on_password = true;
+            session.answer("123456");
+            assert!(session.ended().starts_with("the connection broke"));
             session.quiet();
-            assert_eq!(setup.gate.state().tried, 2);
+            let state = setup.gate.state();
+            assert_eq!((state.passwords, state.tried), (1, 2), "{second:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs the program, see make fortigate"]
+    fn a_password_that_was_typed_is_not_asked_for_again_after_a_wrong_code() {
+        let mut setup = with_a_code(Second::Token, WrongCode::Ends);
+        setup.texts.clear();
+        let mut session = setup.start();
+        assert!(matches!(
+            session.next(),
+            News::Ask(Question::Text { reason: None, .. })
+        ));
+        session.answer(&password());
+        session.code();
+        session.answer("654321");
+        session.code();
+        session.answer("123456");
+        session.offer();
+        assert_eq!(setup.gate.state().passwords, 2);
+    }
+
+    #[test]
+    #[ignore = "needs the program, see make fortigate"]
+    fn the_password_goes_out_by_itself_once_more_and_not_twice() {
+        // Such a server never says that it was the password.
+        let setup = with_a_code(Second::Token, WrongCode::Ends).keep(Purpose::Password, "mistaken");
+        setup.gate.state().manner.hides_wrong_password = true;
+        let mut session = setup.start();
+        for _ in 0..2 {
+            session.code();
+            session.answer("123456");
+        }
+        assert_eq!(session.next(), News::Doubted(Purpose::Password));
+        let News::Ask(Question::Text { reason, .. }) = session.next() else {
+            panic!("a question for the password")
+        };
+        assert!(reason.unwrap().starts_with("the server refused two codes"));
+        session.quiet();
+        assert_eq!(setup.gate.state().passwords, 2);
+        session.answer(&password());
+        session.code();
+        session.answer("123456");
+        session.offer();
+        assert_eq!(setup.gate.state().passwords, 3);
+    }
+
+    #[test]
+    #[ignore = "needs the program, see make fortigate"]
+    fn a_password_that_was_right_before_a_wrong_code_is_not_forgotten() {
+        let setup = with_a_code(Second::Token, WrongCode::Ends);
+        let mut session = setup.start();
+        session.code();
+        // As a server that locks the user after a wrong code.
+        setup.gate.state().manner.password = "another".to_owned();
+        session.answer("654321");
+        assert_eq!(session.next(), News::Doubted(Purpose::Password));
+        let News::Ask(Question::Text { reason, .. }) = session.next() else {
+            panic!("a question for the password")
+        };
+        assert!(reason.unwrap().contains("locked"));
+        session.quiet();
+        assert_eq!(setup.gate.state().passwords, 2);
+    }
+
+    #[test]
+    #[ignore = "needs the program, see make fortigate"]
+    fn a_password_worked_when_the_server_goes_on_after_it() {
+        for (change, news) in [
+            (
+                (|manner: &mut Manner| manner.second = Some((Second::Token, "1".to_owned())))
+                    as fn(&mut Manner),
+                1,
+            ),
+            (|manner| manner.refuses_tunnel = true, 1),
+            (|manner| manner.checks_device = Some(Check::AfterSession), 1),
+            (|manner| manner.hangs_up_on_password = true, 0),
+        ] {
+            let setup = with(change);
+            let session = setup.start();
+            let worked = std::iter::repeat_with(|| session.next())
+                .take_while(|news| !matches!(news, News::Ended { .. } | News::Ask(_)))
+                .filter(|other| *other == News::Worked(Purpose::Password))
+                .count();
+            assert_eq!(worked, news);
         }
     }
 

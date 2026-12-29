@@ -291,7 +291,8 @@ mod hostile {
         assert_eq!(
             actions,
             [Action::Tell(News::Ask(Question::Code {
-                text: "Code".to_owned()
+                text: "Code".to_owned(),
+                reason: None,
             }))]
         );
         actions.clear();

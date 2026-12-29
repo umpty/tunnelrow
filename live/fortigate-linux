@@ -325,6 +325,27 @@ tr off work
 tr on work --no-wait > /dev/null 2>&1
 until_it_is on "and used again without a question"
 
+echo "== a mistyped code"
+tr off work
+order "code 123456"
+before=$(passwords)
+tr on work --no-wait > /dev/null 2>&1
+until_it_is asks "it asks"
+is "for the code, and not for the password that is kept" "Your code" "$(line .asked.question.code.text)"
+answer 654321
+for _ in {1..100}; do [ "$(line .asked.question.code.reason)" = null ] || break; sleep 0.1; done
+is "a refused one is asked for again, with the reason" "the server refused the code" "$(line .asked.question.code.reason)"
+is "and the service tells it too" "the server refused the code" "$(line .problem)"
+is "the password went out once for each sign-in" "$((before + 3))" "$(passwords)"
+tr off work
+tr on work --no-wait > /dev/null 2>&1
+until_it_is asks "switched off and on, it asks"
+is "for the code only" "Your code" "$(line .asked.question.code.text)"
+answer 123456
+until_it_is on "the right one is taken"
+tr off work
+order code
+
 echo "== signing in while a download still comes"
 bad=0
 for _ in {1..8}; do
