@@ -241,16 +241,19 @@ connections { there { version = 1
     remote_ts = dynamic[udp/1701] } } } }
 secrets { ike-any { secret = "$SECRET" } }
 END
-  printf '[lac there]\nlns = %s\npppoptfile = %s\nautodial = yes\nlength bit = yes\n' "$server" "$at/options" > "$at/xl2tpd.conf"
+  printf '[lac there]\nlns = %s\npppoptfile = %s\nautodial = yes\nredial = yes\nredial timeout = 1\nlength bit = yes\n' "$server" "$at/options" > "$at/xl2tpd.conf"
   printf '%s\n' "name eva" "password $PASSWORD" noauth nodefaultroute noccp mtu\ 1400 mru\ 1400 "ifname other0" \
-    lcp-echo-interval\ 3 lcp-echo-failure\ 3 > "$at/options"
+    lcp-echo-interval\ 3 lcp-echo-failure\ 3 debug "logfile $work/other-pppd.log" > "$at/options"
   cp -r /etc/strongswan.d/charon "$at/strongswan.d/"
   # shellcheck disable=SC2016
   AT=$at on home sh -c 'mount --bind "$AT/run" /run; mount --bind "$AT/swanctl" /etc/swanctl
     mount --bind "$AT/strongswan.d" /etc/strongswan.d
     /usr/lib/ipsec/charon & for i in 1 2 3 4 5 6 7 8 9; do sleep 0.5; swanctl --load-all && break; done
     swanctl --initiate --child there; exec xl2tpd -D -c "$AT/xl2tpd.conf" -p /run/x.pid -C /run/x.control' > "$at.log" 2>&1 &
-  for _ in {1..40}; do [ "$(lives)" != 4 ] || break; sleep 0.5; done
+  # A lost connection of it is made again by itself, which takes up to 40 seconds.
+  for ((end = SECONDS + 90; SECONDS < end; )); do [ "$(lives)" != 4 ] || return 0; sleep 0.5; done
+  has "the lab is ready: the other program connects within 90 seconds, without anything of ours" yes no
+  return 1
 }
 # How many of four pings the other program gets back.
 lives() { on home ping -I other0 -c 4 -i 0.2 -W 1 10.255.255.0 2> /dev/null | awk '/received/ { print $4 }'; }
@@ -425,7 +428,7 @@ fi
 
 if [ "$kind" = strongswan ]; then
   echo "== another program with a connection to the same server"
-  other
+  other || exit 1
   has "it is connected" 4 "$(lives)"
   try eva ping=10.255.255.0 seconds=12 > "$work/beside" &
   sleep 6
@@ -449,7 +452,7 @@ if [ "$kind" = strongswan ]; then
     on home ip xfrm policy flush
     sleep 7
     has "nothing is said once that is gone" 0 "$(tr status | grep -c 'uses IPsec too')"
-    other
+    other || exit 1
     has "it is there again" 4 "$(lives)"
     sleep 6
     has "that is noticed while we are connected" "another program on this machine uses IPsec too" "$(tr status)"

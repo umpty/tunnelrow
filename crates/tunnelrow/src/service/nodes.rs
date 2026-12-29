@@ -3,8 +3,8 @@
 use super::apart::Beginning;
 use super::drivers::Speaker;
 use super::{
-    Arc, AtomicBool, DNS_PORT, Endpoint, Id, Instant, IpAddr, Ipsec, LOOKUP_LIFE, Lookup, Name,
-    Node, Order, Service, SocketAddr, Store, dns, socket, threads,
+    AGAIN, Arc, AtomicBool, DNS_PORT, Duration, Endpoint, Id, Instant, IpAddr, Ipsec, LOOKUP_LIFE,
+    Lookup, Name, Node, Order, Service, SocketAddr, Store, dns, socket, threads,
 };
 use tunnelrow_core::adapter::Adapter;
 use tunnelrow_core::control::Warning;
@@ -151,7 +151,7 @@ impl Service {
                     let is_ipsec = matches!(profile.kind, super::Kind::L2tp(_));
                     let server = servers.first().filter(|_| is_ipsec);
                     node.ipsec = server.map(|server| Ipsec {
-                        server: server.ip(),
+                        server: (via.clone(), server.ip()),
                         alone: false,
                         beside: false,
                         warned: node.ipsec.as_ref().is_some_and(|before| before.warned),
@@ -197,7 +197,8 @@ impl Service {
 
     /// Looks whether another program speaks `IPsec` now, and tells ours whether they may use the usual port.
     pub(super) fn look_beside(&mut self) {
-        self.neighbours = Instant::now();
+        let now = Instant::now();
+        self.neighbours = now;
         let mut ours: Vec<_> = self
             .nodes
             .iter_mut()
@@ -208,11 +209,15 @@ impl Service {
             return;
         }
         let taken = socket::is_ipsec_taken();
+        if taken {
+            self.neighbour = Some(now);
+        }
+        let is_free = is_free(self.neighbour.map(|last| now.duration_since(last)));
         let had: Vec<_> = ours
             .iter()
-            .map(|(.., ipsec)| (ipsec.server, ipsec.alone))
+            .map(|(.., ipsec)| (ipsec.server.clone(), ipsec.alone))
             .collect();
-        for ((name, apart, ipsec), alone) in ours.iter_mut().zip(share(taken, &had)) {
+        for ((name, apart, ipsec), alone) in ours.iter_mut().zip(share(is_free, &had)) {
             ipsec.beside = taken;
             if taken && !ipsec.warned {
                 ipsec.warned = true;
@@ -449,11 +454,17 @@ impl Service {
     }
 }
 
+/// Whether the usual port is ours after another program was seen this long ago. One that starts again is gone in one
+/// look and back in the next.
+fn is_free(gone: Option<Duration>) -> bool {
+    gone.is_none_or(|gone| gone > AGAIN * 2)
+}
+
 /// Who may use the usual port: nobody beside another program, and otherwise one for each server. It stays with the one
 /// that had it.
-fn share(taken: bool, ours: &[(IpAddr, bool)]) -> Vec<bool> {
-    let first = |server| {
-        let mut same = ours.iter().enumerate().filter(|(_, one)| one.0 == server);
+fn share<T: PartialEq>(is_free: bool, ours: &[(T, bool)]) -> Vec<bool> {
+    let first = |server: &T| {
+        let mut same = ours.iter().enumerate().filter(|(_, one)| one.0 == *server);
         same.clone()
             .find(|(_, one)| one.1)
             .or_else(|| same.next())
@@ -461,7 +472,7 @@ fn share(taken: bool, ours: &[(IpAddr, bool)]) -> Vec<bool> {
     };
     let places = ours.iter().enumerate();
     places
-        .map(|(place, one)| !taken && first(one.0) == Some(place))
+        .map(|(place, one)| is_free && first(&one.0) == Some(place))
         .collect()
 }
 
@@ -473,7 +484,15 @@ mod tests {
     fn one_at_a_time_has_the_usual_port_of_a_server() {
         let [here, there]: [IpAddr; 2] = [[192, 0, 2, 1], [192, 0, 2, 2]].map(IpAddr::from);
         let ours = [(here, false), (here, true), (there, false), (there, false)];
-        assert_eq!(share(false, &ours), [false, true, true, false]);
-        assert_eq!(share(true, &ours), [false; 4]);
+        assert_eq!(share(true, &ours), [false, true, true, false]);
+        assert_eq!(share(false, &ours), [false; 4]);
+    }
+
+    #[test]
+    fn another_program_that_starts_again_keeps_the_usual_port() {
+        assert!(is_free(None));
+        let look = AGAIN + super::super::LOOK;
+        assert!(![Duration::ZERO, look].map(Some).into_iter().any(is_free));
+        assert!(is_free(Some(look * 2)));
     }
 }

@@ -52,7 +52,8 @@ const LOOKUP_LIFE: Duration = Duration::from_secs(3);
 
 /// What one over `IPsec` shares with others on this machine.
 struct Ipsec {
-    server: IpAddr,
+    /// Where it goes, and through which other one: that is how the server tells two of ours apart.
+    server: (Option<Name>, IpAddr),
     /// It may use the usual port.
     alone: bool,
     /// Another program speaks `IPsec` too, and whether that was logged.
@@ -211,6 +212,8 @@ pub(crate) struct Service {
     looked: Instant,
     /// When somebody last looked for other programs that speak `IPsec`.
     neighbours: Instant,
+    /// When it last found one.
+    neighbour: Option<Instant>,
     clock: (Instant, SystemTime),
 }
 
@@ -255,6 +258,7 @@ impl Service {
             exits: BTreeMap::new(),
             looked: Instant::now(),
             neighbours: Instant::now(),
+            neighbour: None,
             clock: (Instant::now(), SystemTime::now()),
         }
     }

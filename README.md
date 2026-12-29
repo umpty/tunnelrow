@@ -86,7 +86,7 @@ MS-CHAPv2 does not hide everything. Somebody who has the shared secret and prete
 
 A connection of another program to the same server, such as the VPN of the system, is left alone. But many servers allow one connection for each user, and then one of the two is ended or refused. The service looks every few seconds whether another program uses IPsec, also while a VPN is on, and `status` says so.
 
-Some servers only take the usual port of L2TP inside. Two programs cannot have that at the same time towards one server, so a VPN does not take it beside another program. Then `status` says why it does not connect, and it goes on by itself once the other program has stopped. When the other program comes later, the VPN keeps its connection, and `status` warns that one of the two can stop. The same goes for two of your own VPNs to one such server.
+Some servers only take the usual port of L2TP inside. Two programs cannot have that at the same time towards one server, so a VPN does not take it beside another program. Then `status` says why it does not connect, and it goes on by itself some seconds after the other program has stopped. When the other program comes later, the VPN keeps its connection, and `status` warns that one of the two can stop. The same goes for two of your own VPNs to one such server.
 
 `status` shows how the server calls itself. That is not checked, because everybody with the secret can choose it.
 

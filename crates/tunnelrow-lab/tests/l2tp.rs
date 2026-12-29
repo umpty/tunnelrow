@@ -1713,6 +1713,26 @@ mod l2tp {
     }
 
     #[test]
+    fn a_server_that_still_holds_the_usual_port_is_asked_slowly() {
+        let mut lab = Lab::new();
+        lab.change(|gateway| gateway.strict = true);
+        let id = lab.apart();
+        assert!(lab.engine.is_usual(id));
+        // It gives everything from there to the tunnel from before, and still refuses other ports.
+        lab.change(|gateway| (gateway.loses, gateway.starts) = (u32::MAX, 0));
+        lab.says(id, |gateway| gateway.delete(false));
+        for _ in 0..600 {
+            lab.wait(Duration::from_secs(1));
+            // Agreeing on keys for that port is not yet a connection.
+            assert!(!lab.engine.is_usual(id));
+        }
+        lab.change(|gateway| assert!((5..=30).contains(&gateway.starts), "{}", gateway.starts));
+        lab.change(|gateway| gateway.loses = 0);
+        lab.wait(Duration::from_secs(40));
+        assert_eq!(lab.state(id), State::Up);
+    }
+
+    #[test]
     fn a_failure_of_another_kind_does_not_bind_to_the_usual_port() {
         let mut lab = Lab::new();
         lab.change(|gateway| gateway.knows_for_esp(Knows::Old));
