@@ -6,7 +6,7 @@ test('asks for a password once and keeps it only when told to', async ({ page })
   });
   const dialog = page.getByRole('dialog', { name: 'Sign in to office' });
   await expect(dialog).toContainText('eva');
-  await expect(dialog).toContainText('the server did not take the password');
+  await expect(dialog).toContainText('The server did not take the password');
   await accessible(page);
   await expect(page.getByLabel('Password')).toHaveAttribute('type', 'password');
   await page.getByLabel('Password').fill('secret');
@@ -98,4 +98,58 @@ test('shows what a server wants to change, and agrees to nothing by itself', asy
   await expect
     .poll(() => asked(page))
     .toEqual([['answer', { name: 'office', number: 7, answer: { agree: {} } }]]);
+});
+
+test('puts the question of each VPN, and closes one that is over', async ({ page }) => {
+  await open(page, 'full', { text: { purpose: 'shared-secret', user: null } });
+  const first = page.getByRole('dialog', { name: 'Shared secret of office' });
+  await expect(first.getByRole('button', { name: 'Next' })).toBeVisible();
+  await page.evaluate(() => {
+    const { lines, sample } = Object(window).made;
+    const question = { text: { purpose: 'password', user: 'eva' } };
+    lines.push({
+      ...sample,
+      name: 'later',
+      condition: 'asks',
+      asked: { name: 'later', number: 8, question },
+    });
+  });
+  await page.keyboard.press('Escape');
+  const second = page.getByRole('dialog', { name: 'Sign in to later' });
+  await expect(second).toBeVisible();
+  await page.evaluate(() =>
+    Object.assign(Object(window).made.lines.at(-1), { condition: 'off', asked: undefined }),
+  );
+  await expect(second).toBeHidden();
+  await page.waitForTimeout(1500);
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  expect(await asked(page)).toEqual([]);
+});
+
+test('the focus comes back also when the page changed meanwhile', async ({ page }) => {
+  await open(page);
+  await page.getByRole('switch', { name: 'work' }).focus();
+  await page.evaluate(() => {
+    const question = { text: { purpose: 'password', user: 'eva' } };
+    Object.assign(Object(window).made.lines[0], {
+      condition: 'asks',
+      asked: { name: 'work', number: 9, question },
+    });
+  });
+  await expect(page.getByRole('dialog')).toBeVisible();
+  await page.evaluate(() => Object.assign(Object(window).made.lines[0], { problem: 'x' }));
+  await page.waitForTimeout(1500);
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('switch', { name: 'work' })).toBeFocused();
+});
+
+test('a VPN that waits says so in red, and why', async ({ page }) => {
+  await open(page, 'full', { text: { purpose: 'password', user: 'eva' } });
+  await page.evaluate(() =>
+    Object.assign(Object(window).made.lines.at(-1), { problem: 'the password is wrong' }),
+  );
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: /^office/ }).click();
+  await expect(page.getByRole('main').getByText('Waits for you')).toHaveClass('state lost');
+  await expect(page.getByRole('main').getByText('The password is wrong')).toHaveClass('trouble');
 });

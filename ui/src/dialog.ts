@@ -9,6 +9,8 @@ type Dialog<T> = {
   readonly kind?: 'primary' | 'danger';
   /** There is nothing to decide. */
   readonly isNews?: boolean;
+  /** Closes it when it is about something that is over. */
+  readonly over?: AbortSignal;
 };
 
 /** Asks something. `undefined` is the answer when somebody closes it. */
@@ -19,6 +21,7 @@ export function ask<T>({
   action,
   kind,
   isNews,
+  over,
 }: Dialog<T>): Promise<T | undefined> {
   return new Promise((resolve) => {
     let answer: T | undefined;
@@ -30,9 +33,12 @@ export function ask<T>({
     );
     const cancel = button('Cancel', () => dialog.close());
     const finish = async (): Promise<void> => {
+      // What was sent cannot be taken back, so nothing can be cancelled until there is an answer.
       send.disabled = true;
+      cancel.disabled = true;
       const accepted = await accept();
       send.disabled = false;
+      cancel.disabled = false;
       if (accepted !== undefined && dialog.open) {
         answer = accepted;
         dialog.close();
@@ -58,10 +64,19 @@ export function ask<T>({
       {
         with: { 'aria-labelledby': 'dialog-title' },
         on: {
+          cancel: (event) => {
+            if (send.disabled) {
+              event.preventDefault();
+            }
+          },
           close: () => {
             dialog.remove();
             if (before instanceof HTMLElement) {
-              before.focus();
+              // The page can be another one by now, with the same parts.
+              const again = [...document.querySelectorAll<HTMLElement>('[data-name]')].find(
+                (one) => one.dataset['name'] === before.dataset['name'],
+              );
+              (before.isConnected ? before : again)?.focus();
             }
             resolve(answer);
           },
@@ -69,6 +84,7 @@ export function ask<T>({
       },
       form,
     );
+    over?.addEventListener('abort', () => dialog.close());
     document.body.append(dialog);
     dialog.showModal();
     const first = form.querySelector('input, textarea, select');

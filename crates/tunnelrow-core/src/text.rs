@@ -99,7 +99,7 @@ impl Name {
 pub struct Domain(String);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("not a name of the DNS")]
+#[error("a domain looks like office.example")]
 pub struct BadDomain;
 
 impl FromStr for Domain {

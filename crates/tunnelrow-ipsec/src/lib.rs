@@ -39,9 +39,7 @@ pub enum Fault {
     Lost,
     #[error("the server says that it takes none of the ciphers that are allowed for this VPN")]
     Ciphers,
-    #[error(
-        "the server falls silent once the shared secret is used. Most likely it has another one, or knows this side by another name"
-    )]
+    #[error("probably the shared secret is wrong")]
     Secret,
     #[error("the server says nothing about IPsec in UDP, and without that it does not work")]
     Udp,

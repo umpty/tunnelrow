@@ -11,6 +11,8 @@ export type Desk = {
   /** What can be added without a file. */
   readonly kinds: () => readonly string[];
   readonly open: (page: Page) => void;
+  /** Opens one that is new or changed, with its switch ready. */
+  readonly present: (name: string) => void;
 };
 
 /** A VPN or chain by its name, or the rules. */

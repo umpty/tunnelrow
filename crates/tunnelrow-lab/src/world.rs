@@ -1,6 +1,6 @@
 //! Takes the packets that a machine sends to the internet, and gives the ones that come back.
 
-use crate::gateway::{Gateway, Said};
+use crate::gateway::{Asks, Gateway, Knows, Said};
 use crate::web::Web;
 use boringtun::noise::rate_limiter::RateLimiter;
 use boringtun::noise::{Tunn, TunnResult};
@@ -160,6 +160,16 @@ impl World {
             clients: vec![client.into()],
             peer: None,
             awake: true,
+        });
+    }
+
+    /// Makes the server for L2TP one of long ago: it only knows old ciphers, and takes the password as it is.
+    pub fn grows_old(&mut self) {
+        self.with_gateway(|gateway| {
+            gateway.knows(Knows::Old);
+            gateway.knows_for_esp(Knows::Old);
+            gateway.asks = Asks::Plain;
+            Said::default()
         });
     }
 

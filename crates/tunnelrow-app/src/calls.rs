@@ -44,7 +44,18 @@ fn act(name: &str, input: &Value) -> anyhow::Result<Value> {
             names: serde_json::from_value(field("names"))?,
         }),
         "all-off" => done(&Request::AllOff {}),
-        "add" => done(&add::from_form(input)?),
+        "add" => done(&add::from_form(input, false)?),
+        "change" => done(&add::from_form(input, true)?),
+        "form" => match service::ask(&Request::Form {
+            name: text("name").parse()?,
+        })? {
+            Reply::Form { profile, kept } => {
+                let mut form = add::to_form(&profile)?;
+                form["kept"] = json!(kept);
+                Ok(form)
+            }
+            other => refused(other),
+        },
         "remove" => done(&Request::Remove {
             name: text("name").parse()?,
         }),

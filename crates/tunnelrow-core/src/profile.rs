@@ -568,7 +568,7 @@ pub enum BadProfile {
     Excluded,
     #[error("the largest packet has to be between 576 and 9000 bytes, and at least 1280 with IPv6")]
     Mtu,
-    #[error("the user name or its own name is empty, too long or has hidden characters")]
+    #[error("the user name cannot be used")]
     User,
     #[error("it names no network that goes through it")]
     NoNetwork,

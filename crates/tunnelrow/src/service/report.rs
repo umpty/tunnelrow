@@ -163,7 +163,8 @@ impl Service {
                     Some(format!("{router} is the router of this network and stays out of this VPN, because this system checks senders strictly (rp_filter)"))
                 })
                 .or_else(|| {
-                    let offer = offer.filter(|_| is_on)?;
+                    // Nobody asks them then, and that is said by itself.
+                    let offer = offer.filter(|_| is_on && !self.unasked.contains(name))?;
                     let carried = |server: &&IpAddr| offer.networks.iter().any(|network| network.contains(*server));
                     let server = offer.dns.iter().find(|server| !carried(server))?;
                     Some(format!("its DNS server {server} is not in a network that it carries, so names are not found"))
@@ -235,7 +236,8 @@ impl Service {
             network: self.link.interface.clone(),
             guarded: self.guarded,
             dns_outside: self.dns_outside,
-            disturbed: self.disturbed,
+            disturbed: self.disturbed.is_some(),
+            disturbed_ago: self.disturbed.map(|at| at.elapsed().as_secs()),
             closed: self.store.why_closed().is_some(),
             problem: self.trouble(),
         }
