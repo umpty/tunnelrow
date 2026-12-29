@@ -89,6 +89,8 @@ pub struct World {
     names: HashMap<String, IpAddr>,
     /// Which host each name was asked of, and by whom.
     pub asked: Vec<(String, IpAddr, IpAddr)>,
+    /// Addresses that do not answer.
+    dark: Vec<IpAddr>,
     /// Every pair that was seen on the wire of the machine, with the number of packets.
     pub wire: BTreeMap<(IpAddr, IpAddr, u8), u64>,
 }
@@ -182,9 +184,18 @@ impl World {
             .insert(name.to_owned(), address.parse().expect("an address"));
     }
 
+    /// Lets this port of every address without a server of its own lead to one on this machine.
+    pub fn lead(&mut self, port: u16, to: SocketAddr) {
+        self.web.lead(port, to);
+    }
+
     /// Pulls the plug of a server, or puts it back.
     pub fn power(&mut self, address: &str, awake: bool) {
         let address: IpAddr = address.parse().expect("an address");
+        self.dark.retain(|other| *other != address);
+        if !awake {
+            self.dark.push(address);
+        }
         for server in &mut self.servers {
             if server.addresses.contains(&address) {
                 server.awake = awake;
@@ -227,6 +238,9 @@ impl World {
         };
         if self.machine.contains(&parsed.destination) {
             back.push(bytes);
+            return;
+        }
+        if self.dark.contains(&parsed.destination) {
             return;
         }
         let Some(at) = self

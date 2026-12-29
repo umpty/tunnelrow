@@ -101,6 +101,34 @@ impl Caged {
         Ok(caged)
     }
 
+    /// Whether the system says that the cage is there, for a program of others that puts on a part of it itself. A
+    /// filter that this service has from systemd holds for the program too, so it has to have more than that.
+    #[cfg(target_os = "linux")]
+    pub fn is_closed(&self) -> bool {
+        let child = self.child.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(child) = child.as_ref() else {
+            return false;
+        };
+        let count = |process: &str| {
+            let status = std::fs::read_to_string(format!("/proc/{process}/status")).ok()?;
+            count_filters(&status)
+        };
+        match (count(&child.id().to_string()), count("self")) {
+            (Some(its), Some(ours)) => its >= ours + linux::FILTERS,
+            _ => false,
+        }
+    }
+
+    /// Whether the system says that the sandbox is around it.
+    #[cfg(target_os = "macos")]
+    pub fn is_closed(&self) -> bool {
+        let child = self.child.lock().unwrap_or_else(PoisonError::into_inner);
+        child
+            .as_ref()
+            .and_then(|child| libc::pid_t::try_from(child.id()).ok())
+            .is_some_and(is_sandboxed)
+    }
+
     /// True once it is gone by itself.
     pub fn is_gone(&self) -> bool {
         let mut child = self.child.lock().unwrap_or_else(PoisonError::into_inner);
@@ -112,6 +140,33 @@ impl Caged {
         }
         gone
     }
+}
+
+/// How many filters for calls a process has. `None` when the system does not say so, which is before Linux 5.9.
+#[cfg(target_os = "linux")]
+fn count_filters(status: &str) -> Option<u32> {
+    let count = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Seccomp_filters:"))?;
+    count.trim().parse().ok()
+}
+
+/// Whether the system refuses this process to connect, to start another one and to write files.
+#[cfg(target_os = "macos")]
+fn is_sandboxed(process: libc::pid_t) -> bool {
+    unsafe extern "C" {
+        // From libsystem_sandbox, which every program has. More than zero is a refusal.
+        fn sandbox_check(
+            process: libc::pid_t,
+            operation: *const libc::c_char,
+            kind: libc::c_int,
+            ...
+        ) -> libc::c_int;
+    }
+    [c"network-outbound", c"process-fork", c"file-write-create"]
+        .iter()
+        // SAFETY: the name is a text with an end that the call only reads, and kind 0 means that nothing follows.
+        .all(|operation| unsafe { sandbox_check(process, operation.as_ptr(), 0) } > 0)
 }
 
 /// The first, one that listens, and room for what a library starts.
@@ -288,6 +343,14 @@ pub fn end_all(user: u32) -> io::Result<()> {
 
 /// Puts this very process in the cage. Only for a process with one thread that runs as root.
 pub fn confine(user: u32) -> io::Result<()> {
+    limit(user)?;
+    #[cfg(target_os = "linux")]
+    linux::close_down()?;
+    Ok(())
+}
+
+/// Everything of the cage that also holds for the program that this one becomes.
+fn limit(user: u32) -> io::Result<()> {
     if !is_ours(user) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -307,15 +370,59 @@ pub fn confine(user: u32) -> io::Result<()> {
     // The service and all other VPNs go first when the processor is busy.
     // SAFETY: this takes one number and changes nothing in memory.
     let _ = unsafe { libc::nice(19) };
-    become_user(user)?;
-    #[cfg(target_os = "linux")]
-    linux::close_down()?;
-    Ok(())
+    become_user(user)
+}
+
+/// The words with which this program becomes another one in the cage. See [`enter`].
+pub const ENTER: [&str; 3] = ["service", "enter", "--user"];
+
+/// The command that starts a program of others in the cage as this user. It starts this program first, which goes in the
+/// cage and becomes the other one.
+pub fn command(program: &Path, user: &User) -> io::Result<Command> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .args(ENTER)
+        .arg(user.number().to_string())
+        .arg(program)
+        .env_clear()
+        .current_dir("/");
+    Ok(command)
+}
+
+/// Goes in the cage and becomes this program, which has to put on the filters itself on Linux, because it cannot start
+/// with them. Only comes back when that fails.
+pub fn enter(user: u32, program: &Path) -> io::Error {
+    use std::os::unix::process::CommandExt;
+    let command = limit(user).and_then(|()| {
+        #[cfg(target_os = "macos")]
+        return sandbox(program, &[PROFILE, JUDGE].concat());
+        #[cfg(target_os = "linux")]
+        linux::alone().map(|()| Command::new(program))
+    });
+    match command {
+        Ok(mut command) => {
+            let error = command.env_clear().exec();
+            io::Error::other(format!("{}: {error}", program.display()))
+        }
+        Err(error) => error,
+    }
+}
+
+/// What a program of others may ask of the system once it runs, as the system takes it: one text of hexadecimal digits
+/// for each filter. On macOS the sandbox is around it from the start.
+#[cfg(target_os = "linux")]
+pub fn filters() -> io::Result<Vec<String>> {
+    linux::for_others()
 }
 
 /// The command that starts this program again in the sandbox of macOS. It runs with the rights that this process has by then.
 #[cfg(target_os = "macos")]
 pub fn sandboxed(program: &Path) -> io::Result<Command> {
+    sandbox(program, PROFILE)
+}
+
+#[cfg(target_os = "macos")]
+fn sandbox(program: &Path, profile: &str) -> io::Result<Command> {
     let tool = find("sandbox-exec").ok_or(io::ErrorKind::NotFound)?;
     let program = program.canonicalize().map_err(|error| {
         io::Error::other(format!(
@@ -326,7 +433,7 @@ pub fn sandboxed(program: &Path) -> io::Result<Command> {
     let mut command = Command::new(tool);
     let mut told = std::ffi::OsString::from("program=");
     told.push(&program);
-    command.args(["-p", PROFILE, "-D"]).arg(told).arg(program);
+    command.args(["-p", profile, "-D"]).arg(told).arg(program);
     Ok(command)
 }
 
@@ -341,6 +448,15 @@ const PROFILE: &str = r#"(version 1)
 (allow sysctl-read)
 "#;
 
+/// Judging certificates is done by a service of the system. A browser that comes back is heard on a socket that the
+/// service opened.
+#[cfg(target_os = "macos")]
+const JUDGE: &str = r#"(allow file-read* (subpath "/private/etc/ssl") (subpath "/private/var/db/mds") (subpath "/Library/Keychains"))
+(allow file-read-metadata (literal "/etc") (literal "/var") (literal "/private") (literal "/private/etc") (literal "/Library"))
+(allow mach-lookup (global-name "com.apple.trustd") (global-name "com.apple.trustd.agent") (global-name "com.apple.SecurityServer"))
+(allow network-inbound (local tcp "localhost:8020"))
+"#;
+
 #[cfg(target_os = "linux")]
 mod linux {
     use nix::sys::signal::Signal;
@@ -353,15 +469,47 @@ mod linux {
 
     /// No new rights, no look from outside, an end together with the service, and only the calls that are needed.
     pub(super) fn close_down() -> io::Result<()> {
-        nix::sys::prctl::set_no_new_privs()?;
-        nix::sys::prctl::set_dumpable(false)?;
-        nix::sys::prctl::set_pdeathsig(Signal::SIGKILL)?;
-        let failed = |error: &dyn std::fmt::Display| io::Error::other(error.to_string());
-        for filter in filters().map_err(|error| failed(&error))? {
-            apply_filter(&filter).map_err(|error| failed(&error))?;
+        alone()?;
+        for filter in filters(false).map_err(io::Error::other)? {
+            apply_filter(&filter).map_err(io::Error::other)?;
         }
         Ok(())
     }
+
+    pub(super) fn alone() -> io::Result<()> {
+        nix::sys::prctl::set_no_new_privs()?;
+        nix::sys::prctl::set_dumpable(false)?;
+        nix::sys::prctl::set_pdeathsig(Signal::SIGKILL)?;
+        Ok(())
+    }
+
+    pub(super) fn for_others() -> io::Result<Vec<String>> {
+        let text = |filter: BpfProgram| {
+            filter.iter().fold(String::new(), |text, one| {
+                let (code, yes, no, number) = (one.code, one.jt, one.jf, one.k);
+                text + &format!("{code:04x}{yes:02x}{no:02x}{number:08x}")
+            })
+        };
+        let filters = filters(true).map_err(io::Error::other)?;
+        Ok(filters.into_iter().map(text).collect())
+    }
+
+    /// How many [`for_others`] gives.
+    pub(super) const FILTERS: u32 = 2;
+
+    /// What a library asks for on top of that, all about sockets that it was given.
+    const OTHERS: &[i64] = &[
+        libc::SYS_accept,
+        libc::SYS_accept4,
+        libc::SYS_getpeername,
+        libc::SYS_getsockname,
+        libc::SYS_dup3,
+        libc::SYS_pselect6,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_dup2,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_select,
+    ];
 
     const WORDS: &[i64] = &[
         libc::SYS_read,
@@ -423,7 +571,7 @@ mod linux {
         SeccompCondition::new(argument, SeccompCmpArgLen::Qword, compare, value)
     }
 
-    pub(super) fn filters() -> Found<Vec<BpfProgram>> {
+    fn filters(others: bool) -> Found<Vec<BpfProgram>> {
         let arch = std::env::consts::ARCH.try_into()?;
         let mut calls: BTreeMap<i64, Vec<SeccompRule>> =
             WORDS.iter().map(|call| (*call, Vec::new())).collect();
@@ -445,6 +593,12 @@ mod linux {
         // Naming a thread or a piece of memory.
         let named = |what| rule(vec![bits(0, u64::MAX, what)?]);
         calls.insert(libc::SYS_prctl, vec![named(15)?, named(0x5356_4d41)?]);
+        if others {
+            calls.extend(OTHERS.iter().map(|call| (*call, Vec::new())));
+            // It has a socket for packets, which could also talk to other programs here when it names them.
+            calls.remove(&libc::SYS_sendmsg);
+            calls.insert(libc::SYS_sendto, vec![rule(vec![bits(4, u64::MAX, 0)?])?]);
+        }
         let refuse = |code: i32| SeccompAction::Errno(code.cast_unsigned());
         let first = SeccompFilter::new(calls, refuse(libc::EPERM), SeccompAction::Allow, arch)?;
         let newer = BTreeMap::from([(libc::SYS_clone3, Vec::new())]);
@@ -459,7 +613,8 @@ mod linux {
 
         #[test]
         fn the_filters_can_be_made() {
-            assert_eq!(filters().unwrap().len(), 2);
+            assert_eq!(filters(false).unwrap().len(), 2);
+            assert_eq!(for_others().unwrap().len(), FILTERS as usize);
         }
     }
 }
@@ -478,6 +633,42 @@ mod tests {
         let first = users[0].number();
         drop(users);
         assert_eq!(User::take().unwrap().number(), first);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn filters_are_counted_and_not_only_seen() {
+        let status = |mode, more| format!("Name:\tx\nSeccomp:\t{mode}\n{more}Cpus_allowed:\tf\n");
+        assert_eq!(count_filters(&status(2, "Seccomp_filters:\t6\n")), Some(6));
+        assert_eq!(count_filters(&status(0, "Seccomp_filters:\t0\n")), Some(0));
+        assert_eq!(count_filters(&status(2, "")), None);
+        assert_eq!(count_filters(""), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_process_without_a_sandbox_is_noticed() {
+        let process = |id: u32| libc::pid_t::try_from(id).unwrap();
+        let mut free = Command::new("/bin/sleep").arg("20").spawn().unwrap();
+        let sandboxed = is_sandboxed(process(free.id()));
+        free.kill().unwrap();
+        free.wait().unwrap();
+        assert!(!sandboxed);
+        let mut boxed = sandboxed_sleep();
+        let started = std::time::Instant::now();
+        while !is_sandboxed(process(boxed.id())) && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let sandboxed = is_sandboxed(process(boxed.id()));
+        boxed.kill().unwrap();
+        boxed.wait().unwrap();
+        assert!(sandboxed);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sandboxed_sleep() -> Child {
+        let mut command = sandboxed(Path::new("/bin/sleep")).unwrap();
+        command.arg("20").spawn().unwrap()
     }
 
     #[test]

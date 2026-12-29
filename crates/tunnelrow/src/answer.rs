@@ -71,6 +71,8 @@ fn listed(all: &[impl ToString], in_all: usize) -> String {
 fn change(name: &Name, question: &Question) -> String {
     let Question::Change {
         domains,
+        wants,
+        wants_in_all,
         networks,
         in_all,
         gone,
@@ -85,6 +87,13 @@ fn change(name: &Name, question: &Question) -> String {
             text,
             "  To look up all names under: {}",
             listed(domains, domains.len())
+        );
+    }
+    if !wants.is_empty() {
+        let _ = writeln!(
+            text,
+            "  To carry these, which another VPN carries now: {}",
+            listed(wants, *wants_in_all)
         );
     }
     if !networks.is_empty() {

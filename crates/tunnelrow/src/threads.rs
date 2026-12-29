@@ -4,6 +4,8 @@ use crate::backlog::{Backlog, Place};
 use std::fs::{File, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
+#[cfg(target_os = "macos")]
+use std::os::fd::AsFd;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -17,7 +19,7 @@ use tunnelrow_core::apart;
 use tunnelrow_core::control::{LONGEST_LINE, Reply, Request};
 use tunnelrow_core::dns;
 use tunnelrow_core::engine::Id;
-use tunnelrow_core::kind::{News, Server};
+use tunnelrow_core::kind::{News, Purpose, Server};
 use tunnelrow_core::text::{Domain, Name};
 use tunnelrow_system::command::{self, find};
 use tunnelrow_system::device::Reader;
@@ -79,14 +81,39 @@ pub(crate) enum Event {
         server: Option<Server>,
         reply: SyncSender<Way>,
     },
+    /// A driver sends a text that is kept, and first wants that written down.
+    Sending {
+        turn: u64,
+        purpose: Purpose,
+        reply: SyncSender<()>,
+    },
     Stop,
 }
 
-/// The way out of this machine, around our own interface.
+/// The way out of this machine, around our own interface. Or into it, for a VPN behind another one: then our own
+/// table leads every server that was opened into the VPN before it, and `interface` is our own.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Way {
     pub(crate) interface: String,
     pub(crate) resolvers: Vec<IpAddr>,
+    pub(crate) inside: bool,
+}
+
+impl Way {
+    pub(crate) fn is_closed(&self) -> bool {
+        self.interface.is_empty()
+    }
+
+    /// A socket that only talks to this server.
+    pub(crate) fn toward(&self, server: SocketAddr) -> io::Result<UdpSocket> {
+        let socket = if self.inside {
+            socket::inside(server, &self.interface)?
+        } else {
+            socket::outside(server, &self.interface)?
+        };
+        socket.connect(server)?;
+        Ok(socket)
+    }
 }
 
 /// A datagram from a server.
@@ -105,8 +132,37 @@ pub(crate) struct Lookup {
     pub(crate) way: Way,
 }
 
+#[cfg(target_os = "macos")]
+const LOG: &str = "/Library/Logs/tunnelrow.log";
+#[cfg(target_os = "macos")]
+const MOST_LOG: u64 = 8 << 20;
+
+/// Begins the log anew when it is too large, and keeps what was in it once. `log` has to be the file at this place.
+#[cfg(any(target_os = "macos", test))]
+fn turn_over(log: &File, place: &Path, most: u64) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let ours = log.metadata()?;
+    if !ours.is_file() || ours.len() <= most {
+        return Ok(());
+    }
+    let file = File::options().read(true).write(true).open(place)?;
+    let there = file.metadata()?;
+    if (there.dev(), there.ino()) != (ours.dev(), ours.ino()) {
+        return Ok(());
+    }
+    let mut before = File::create(place.with_extension("before.log"))?;
+    let kept = io::copy(&mut Read::take(&file, most * 2), &mut before);
+    file.set_len(0)?;
+    kept.map(drop)
+}
+
 /// One line for the log of the system. Never a key, an address or a name of the DNS that somebody visits.
 pub(crate) fn log(text: &str) {
+    #[cfg(target_os = "macos")]
+    if let Ok(log) = io::stderr().as_fd().try_clone_to_owned() {
+        // Nobody else looks after that file. Without room for the old lines the new ones still count.
+        let _ = turn_over(&File::from(log), Path::new(LOG), MOST_LOG);
+    }
     let _ = writeln!(io::stderr().lock(), "tunnelrow: {text}");
 }
 
@@ -233,7 +289,7 @@ pub(crate) fn ask_outside(domain: &Domain, way: &Way) -> Result<Vec<IpAddr>, Str
     for server in &way.resolvers {
         let mut found = Vec::new();
         for kind in [dns::A, dns::AAAA] {
-            match ask_one(SocketAddr::new(*server, 53), domain, &way.interface, kind) {
+            match ask_one(SocketAddr::new(*server, 53), domain, way, kind) {
                 Ok(addresses) => found.extend(addresses),
                 Err(error) => problem = error,
             }
@@ -248,12 +304,11 @@ pub(crate) fn ask_outside(domain: &Domain, way: &Way) -> Result<Vec<IpAddr>, Str
 fn ask_one(
     server: SocketAddr,
     domain: &Domain,
-    interface: &str,
+    way: &Way,
     kind: u16,
 ) -> Result<Vec<IpAddr>, String> {
     let failed = |error: io::Error| format!("no answer from the DNS server: {error}");
-    let socket = socket::outside(server, interface).map_err(failed)?;
-    socket.connect(server).map_err(failed)?;
+    let socket = way.toward(server).map_err(failed)?;
     let id = random();
     socket.send(&dns::ask(id, domain, kind)).map_err(failed)?;
     let started = Instant::now();
@@ -487,6 +542,8 @@ pub(crate) fn watch_signals(events: &SyncSender<Event>) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::{File, Path, turn_over};
+    use std::io::Write;
     #[cfg(target_os = "macos")]
     #[test]
     fn our_own_questions_are_no_change_of_the_network() {
@@ -511,5 +568,32 @@ mod tests {
         ] {
             assert_eq!(super::matters(line), matters, "{line}");
         }
+    }
+
+    #[test]
+    fn a_log_that_is_too_large_begins_anew() {
+        let directory = tempfile::tempdir().unwrap();
+        let place = directory.path().join("some.log");
+        let mut log = File::options()
+            .append(true)
+            .create(true)
+            .open(&place)
+            .unwrap();
+        let mut size = 0;
+        for number in 0..1000 {
+            writeln!(log, "line {number}").unwrap();
+            turn_over(&log, &place, 1000).unwrap();
+            size = size.max(std::fs::metadata(&place).unwrap().len());
+        }
+        assert!(size <= 1000);
+        let text = |place: &Path| std::fs::read_to_string(place).unwrap();
+        let before = text(&place.with_extension("before.log"));
+        assert!(before.lines().count() > 50 && (before + &text(&place)).ends_with("line 999\n"));
+        // Another file at that place is not touched.
+        std::fs::remove_file(&place).unwrap();
+        std::fs::write(&place, "x".repeat(5000)).unwrap();
+        writeln!(log, "{}", "y".repeat(2000)).unwrap();
+        turn_over(&log, &place, 1000).unwrap();
+        assert_eq!(text(&place).len(), 5000);
     }
 }

@@ -6,6 +6,8 @@ use smoltcp::socket::tcp::{Socket, SocketBuffer};
 use smoltcp::time::Instant as Moment;
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Address, Ipv6Address};
 use std::collections::{HashMap, VecDeque};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::time::Instant;
 
 const PORT: u16 = 80;
@@ -59,7 +61,18 @@ impl Device for Line {
     }
 }
 
+/// A connection that somebody else answers, on this machine.
+struct Passage {
+    handle: SocketHandle,
+    other: Option<TcpStream>,
+    /// What the other side still has to take.
+    waiting: Vec<u8>,
+    ended: bool,
+}
+
 pub(crate) struct Web {
+    passages: Vec<Passage>,
+    behind: Option<(u16, SocketAddr)>,
     line: Line,
     interface: Interface,
     sockets: SocketSet<'static>,
@@ -93,6 +106,8 @@ impl Default for Web {
             .collect();
         let answers = HashMap::new();
         Self {
+            passages: Vec::new(),
+            behind: None,
             line,
             interface,
             sockets,
@@ -103,7 +118,84 @@ impl Default for Web {
     }
 }
 
+impl Passage {
+    fn pass(&mut self, socket: &mut Socket<'_>, port: u16, to: SocketAddr) {
+        if !socket.is_open() {
+            (self.other, self.ended) = (None, false);
+            self.waiting.clear();
+            let _ = socket.listen(port);
+            return;
+        }
+        if self.other.is_none() && socket.may_recv() && !self.ended {
+            self.other = TcpStream::connect(to).ok();
+            if let Some(other) = &self.other {
+                let _ = other.set_nodelay(true);
+                let _ = other.set_nonblocking(true);
+            } else {
+                socket.abort();
+                return;
+            }
+        }
+        let Some(other) = &mut self.other else {
+            return;
+        };
+        while socket.can_recv() && self.waiting.len() < BUFFER {
+            let taken = socket.recv(|bytes| {
+                self.waiting.extend_from_slice(bytes);
+                (bytes.len(), bytes.len())
+            });
+            if taken.unwrap_or(0) == 0 {
+                break;
+            }
+        }
+        while !self.waiting.is_empty() {
+            match other.write(&self.waiting) {
+                Ok(length) if length > 0 => drop(self.waiting.drain(..length)),
+                _ => break,
+            }
+        }
+        while !self.ended && socket.can_send() {
+            let read = socket.send(|room| match other.read(room) {
+                Ok(length) => (length, Ok(length)),
+                Err(error) => (0, Err(error)),
+            });
+            match read {
+                Ok(Ok(length)) if length > 0 => {}
+                Ok(Err(error)) if error.kind() == ErrorKind::WouldBlock => break,
+                _ => self.ended = true,
+            }
+        }
+        if self.ended || !socket.may_recv() && self.waiting.is_empty() {
+            self.ended = true;
+            self.other = None;
+            socket.close();
+        }
+    }
+}
+
 impl Web {
+    /// Lets this port of every address lead to a server on this machine.
+    pub(crate) fn lead(&mut self, port: u16, to: SocketAddr) {
+        self.behind = Some((port, to));
+        for _ in 0..CONNECTIONS {
+            let buffer = || SocketBuffer::new(vec![0; BUFFER]);
+            self.passages.push(Passage {
+                handle: self.sockets.add(Socket::new(buffer(), buffer())),
+                other: None,
+                waiting: Vec::new(),
+                ended: false,
+            });
+        }
+    }
+
+    fn pass(&mut self) {
+        if let Some((port, to)) = self.behind {
+            for passage in &mut self.passages {
+                passage.pass(self.sockets.get_mut(passage.handle), port, to);
+            }
+        }
+    }
+
     pub(crate) fn take(&mut self, packet: Vec<u8>) -> Vec<Vec<u8>> {
         self.line.incoming.push_back(packet);
         self.tick()
@@ -121,6 +213,7 @@ impl Web {
             }
         }
         self.interface.poll(now, &mut self.line, &mut self.sockets);
+        self.pass();
         for handle in &self.connections {
             Self::serve(
                 *handle,

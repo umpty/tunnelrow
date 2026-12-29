@@ -7,7 +7,7 @@
 | 3. Chains | One VPN through others, up to four | |
 | 4. Window | A window and a menu in the bar | |
 | 5. OpenVPN | `.ovpn` files with certificates, user name and password | |
-| 6. SSL VPNs | Those that openconnect speaks, first the one of FortiGate, with one-time codes | A check that wants a managed machine |
+| 6. SSL VPNs | The one of FortiGate, with one-time codes, the browser and client certificates | A check that wants a managed machine, DTLS |
 | 7. IPsec | L2TP with a shared secret, then IKEv2 with a password or a certificate | |
 | 8. Domains and applications | Rules for names, then for programs | |
 | 9. Hopping | Another VPN of a group after some time, or when one stops | |

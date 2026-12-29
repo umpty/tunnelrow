@@ -33,8 +33,19 @@ impl Service {
 
     pub(super) fn table(&self) -> Table {
         let settings = self.store.settings();
+        // What a server wants of another VPN stays there until the user agrees.
+        let claims = self.claims();
+        let without: BTreeMap<Name, Offer> = claims
+            .iter()
+            .filter_map(|(name, wants)| {
+                let mut offer = self.store.offer(name)?.clone();
+                offer.networks.retain(|network| !wants.contains(network));
+                Some((name.clone(), offer))
+            })
+            .collect();
         let one = |name, on| {
-            let offer = self.last(name)?.1;
+            let (last, offer) = self.last(name)?;
+            let offer = without.get(&last).unwrap_or(offer);
             Some(Active {
                 name,
                 offer,
@@ -52,7 +63,12 @@ impl Service {
             .filter_map(|name| one(name, true))
             .chain(off.filter_map(|(name, _)| one(name, false)))
             .collect();
-        plan(settings, &active, &self.link.networks)
+        let behind = self.nodes.iter().filter_map(|(name, node)| {
+            let via = node.via.as_ref()?;
+            let servers = node.opened.iter().map(|server| server.address.ip());
+            Some(servers.map(|server| (server, via.clone(), name.clone())))
+        });
+        plan(settings, &active, &self.link.networks).lead(behind.flatten())
     }
 
     pub(super) fn id(&self, name: &Name) -> Option<Id> {
@@ -77,9 +93,9 @@ impl Service {
             let default = whole == Some(Way::Through(name.clone()));
             let is_beside = !default && matches!(whole, Some(Way::Through(_)));
             let wishes = self.wishes(&last, offer, is_beside && System::splits_dns());
-            let domains_now = wishes.taken;
+            let taken = wishes.taken;
             for (list, wishes) in [(&mut wanted, wishes.asked), (&mut refused, wishes.refused)] {
-                if !wishes.is_empty() && !offer.dns.is_empty() && !default {
+                if !wishes.is_empty() && !default {
                     list.insert(last.clone(), wishes);
                 }
             }
@@ -92,28 +108,23 @@ impl Service {
             six[0] |= waits;
             all |= waits || default && !offer.dns.is_empty();
             let outside = default && offer.dns.is_empty() && !waits;
-            let useful = default || !domains_now.is_empty() && System::splits_dns();
-            if !useful && !offer.dns.is_empty() {
+            let mut asked = Vec::new();
+            if default || System::splits_dns() {
+                asked = offer.resolvers(default);
+                asked.retain(|(domain, _)| domain.as_ref().is_none_or(|one| taken.contains(one)));
+            }
+            if asked.is_empty() && !(offer.dns.is_empty() && offer.names.is_empty()) {
                 unasked.push(name.clone());
             }
-            if useful {
-                for server in &offer.dns {
-                    six[usize::from(server.is_ipv6())] = true;
-                }
-                if !offer.dns.is_empty() {
-                    domains.extend(domains_now.iter().cloned());
-                }
-            }
-            if let Some(tunnel) = id.filter(|_| useful) {
-                for server in &offer.dns {
-                    let mine = domains_now.iter().cloned().map(Some);
-                    for domain in mine.chain(default.then_some(None)) {
-                        resolvers.push(Resolver {
-                            domain,
-                            tunnel,
-                            server: *server,
-                        });
-                    }
+            for (domain, server) in asked {
+                six[usize::from(server.is_ipv6())] = true;
+                domains.extend(domain.clone().filter(|domain| !domains.contains(domain)));
+                if let Some(tunnel) = id {
+                    resolvers.push(Resolver {
+                        domain,
+                        tunnel,
+                        server,
+                    });
                 }
             }
             self.dns_outside |= outside;
@@ -183,12 +194,20 @@ impl Service {
             return self.close_all();
         }
         let table = self.table();
-        let names = self
+        let mut names: Vec<(Name, Id)> = self
             .store
             .on()
             .iter()
             .filter_map(|name| Some((name.clone(), self.id(name)?)))
             .collect();
+        for via in self.nodes.values().filter_map(|node| node.via.as_ref()) {
+            // It can be on only as a part of the chain.
+            if let Some(id) = self.nodes.get(via).and_then(|node| node.id)
+                && !names.iter().any(|(name, _)| name == via)
+            {
+                names.push((via.clone(), id));
+            }
+        }
         let (resolvers, dns) = self.resolvers(&table);
         self.ask_changes();
         self.engine.arrange(table.clone(), names, resolvers);

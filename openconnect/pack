@@ -1,0 +1,31 @@
+#!/bin/sh
+# Builds tunnelrow-openconnect for a target of Rust, and puts it with its licenses into a directory of a package.
+# usage: openconnect/pack <target> <directory>. SOURCE=1 also makes target/openconnect/openconnect-source.tar,
+# and HOSTILE=1 the program for the tests of its cage, which never goes into a package.
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd)
+cd "$here/.."
+case "$1" in
+  aarch64-apple-darwin) arch=arm64 ;;
+  x86_64-apple-darwin) arch=x86_64 ;;
+  *-unknown-linux-*)
+    arch=${1%%-*}
+    [ "$arch" = "$(uname -m)" ] || { echo "openconnect/pack: a build for $arch needs a machine of that kind" >&2; exit 1; }
+    ;;
+  # Windows has no such VPN yet.
+  *) exit 0 ;;
+esac
+case "$1" in
+  *-linux-*)
+    # Everything is inside, so it has to be built with musl: glibc cannot be put into a program as a whole.
+    mkdir -p target/openconnect
+    docker run --rm --volume "$PWD/openconnect:/source:ro" --volume "$PWD/target/openconnect:/work" --env "SOURCE=${SOURCE:-}" --env "HOSTILE=${HOSTILE:-}" \
+      --env "OWNER=$(id -u):$(id -g)" alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf \
+      sh -c 'apk add --quiet --no-cache build-base perl linux-headers curl xz tar && mkdir /tree && cp -r /source /tree/openconnect && /tree/openconnect/build /work; code=$?; chown -R "$OWNER" /work; exit $code'
+    ;;
+  *) openconnect/build target/openconnect "$arch" ;;
+esac
+mkdir -p "$2"
+cp "target/openconnect/$arch/tunnelrow-openconnect" "target/openconnect/$arch/NOTICES-openconnect" "$2"
+if [ -n "${HOSTILE:-}" ]; then cp "target/openconnect/$arch/tunnelrow-openconnect-tries" "target/openconnect/$arch/tunnelrow-openconnect-careless" "$2"; fi

@@ -28,13 +28,15 @@ It connects to nothing else.
 | `crates/tunnelrow-ipsec` | IKE and ESP for one server. No sockets and no clock. For every kind that uses IPsec | RustCrypto |
 | `crates/tunnelrow-l2tp` | L2TP and PPP inside it, and connecting again | `tunnelrow-ipsec` |
 | `crates/tunnelrow-system` | The interface, routes, firewall, DNS, sockets around our own routes, and the journal | The core |
+| `crates/tunnelrow-openconnect` | The driver for the SSL VPN of a FortiGate: starts the program below, and passes on what it asks | The core, `tunnelrow-system` |
+| `openconnect` | That program, in C around `libopenconnect`. It runs in the cage without files and connections of its own, and is not part of the others, see [decision 5](decisions/0005-we-build-openconnect.md) | `libopenconnect` |
 | `crates/tunnelrow-client` | Finding files, and talking to the service | The core |
 | `crates/tunnelrow` | The command line and the service in one program | All of the above |
 | `crates/tunnelrow-app` | The window and the menu in the bar. It never needs root | `tunnelrow-client`, the core |
 | `ui` | What the window shows. It reaches one command of the app and nothing else | Nothing |
 | `crates/tunnelrow-lab` | A small internet for the tests. Never in a package | The core |
 
-`tunnelrow-system` holds the only code of the program that is not safe Rust, in `device.rs` and `cage.rs`. The lab has some of its own in `card.rs`.
+`tunnelrow-system` holds the only code of the program that is not safe Rust, in `device.rs`, `cage.rs` and `socket.rs`. The lab has some of its own in `card.rs`.
 
 ## Concurrency
 

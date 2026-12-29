@@ -392,6 +392,7 @@ fn put_together(
         excluded: Vec::new(),
         dns: interface.dns,
         domains: interface.domains,
+        names: Vec::new(),
         mtu: interface.mtu.filter(|mtu| *mtu != 0),
     };
     let profile = Profile::new(
