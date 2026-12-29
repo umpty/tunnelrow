@@ -97,7 +97,7 @@ pub struct Hop {
     pub condition: Condition,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Warning {
     /// It uses ciphers that can be broken.
@@ -108,6 +108,9 @@ pub enum Warning {
     Beside,
     /// The same, and this one is connected through the only port that both would use.
     SamePort,
+    /// One of a newer service. It must not make the rest of the state unreadable.
+    #[serde(untagged)]
+    Other(String),
 }
 
 /// One VPN or one chain.
@@ -186,4 +189,18 @@ pub struct Answer {
     pub way: Way,
     pub reason: Reason,
     pub guarded: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_warning_of_a_newer_service_is_kept_as_it_says_it() {
+        let text = r#"["weak","same-port","a later one"]"#;
+        let read: Vec<Warning> = serde_json::from_str(text).unwrap();
+        let later = Warning::Other("a later one".to_owned());
+        assert_eq!(read, [Warning::Weak, Warning::SamePort, later]);
+        assert_eq!(serde_json::to_string(&read).unwrap(), text);
+    }
 }

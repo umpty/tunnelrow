@@ -46,14 +46,17 @@ function door({ kind, question }: { kind: string; question: unknown }): void {
                 }),
               ]),
         ];
+  /** What the next request of a kind is refused with. */
+  const refuse: Record<string, string> = {};
   const state = {
     missing: kind === 'missing' || kind === 'held',
     held: kind === 'held',
     isEmpty: false,
+    refuse,
     settings: { rules: [], otherwise: { target: null, guard: null }, chains: [], guards: {} },
   };
   const asked: unknown[] = [];
-  Object.assign(window, { asked });
+  Object.assign(window, { asked, made: { lines, state } });
   const chained = () =>
     Object(state.settings).chains.map(({ name, hops }: { name: string; hops: string[] }) =>
       vpn(name, {
@@ -68,9 +71,11 @@ function door({ kind, question }: { kind: string; question: unknown }): void {
       asked.push([name, input]);
     }
     const { names, address, settings } = Object(input);
-    Object.assign(window, {
-      warn: (warnings: string[]) => Object.assign(lines[0] ?? {}, { warnings }),
-    });
+    const refused = state.refuse[name];
+    if (refused !== undefined) {
+      delete state.refuse[name];
+      return Promise.reject(refused);
+    }
     switch (name) {
       case 'news':
         return {

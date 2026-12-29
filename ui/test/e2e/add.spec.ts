@@ -50,7 +50,6 @@ test('keeps what was typed when the service refuses it', async ({ page }) => {
   await dialog.getByLabel('Carries').selectOption('Everything');
   await expect(dialog.getByLabel('Networks', { exact: true })).toBeHidden();
   await dialog.getByLabel('Allow weak ciphers').check();
-  await dialog.getByLabel('Send the password unprotected').check();
   await dialog.getByRole('button', { name: 'Add' }).click();
   await expect(dialog.getByRole('alert')).toHaveText('there is a VPN with this name already');
   await expect(dialog.getByLabel('Server', { exact: true })).toHaveValue('192.0.2.1');
@@ -65,8 +64,24 @@ test('keeps what was typed when the service refuses it', async ({ page }) => {
     networks: ['0.0.0.0/0'],
     domains: [],
     old_ciphers: true,
-    plain_password: true,
+    plain_password: false,
   });
+});
+
+test('sends each choice about safety as itself', async ({ page }) => {
+  await open(page);
+  await page.getByRole('button', { name: 'Add VPN' }).click();
+  await page.getByRole('menuitem', { name: 'L2TP over IPsec' }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByLabel('Name', { exact: true }).fill('home');
+  await dialog.getByLabel('Server', { exact: true }).fill('192.0.2.1');
+  await dialog.getByLabel('User name').fill('eva');
+  await dialog.getByLabel('Carries').selectOption('Everything');
+  await dialog.getByLabel('Send the password unprotected').check();
+  await page.keyboard.press('Enter');
+  await expect(dialog).toBeHidden();
+  expect(await asked(page)).toHaveProperty('0.1.says.old_ciphers', false);
+  expect(await asked(page)).toHaveProperty('0.1.says.plain_password', true);
 });
 
 test('knows FortiGate only when the program does', async ({ page }) => {
@@ -109,10 +124,12 @@ test('says what is not as safe as it could be', async ({ page }) => {
   await expect(main).toContainText('vpn-3.example.net');
   await accessible(page);
   // They come and go while it is on.
-  await page.evaluate(() => Object(window).warn(['same-port']));
+  await page.evaluate(() =>
+    Object.assign(Object(window).made.lines[0], { warnings: ['same-port'] }),
+  );
   await expect(main).toContainText('Shares its port with another program');
   await expect(main).not.toContainText('Weak ciphers');
-  await page.evaluate(() => Object(window).warn([]));
+  await page.evaluate(() => Object.assign(Object(window).made.lines[0], { warnings: [] }));
   await expect(main).not.toContainText('Shares its port');
 });
 
