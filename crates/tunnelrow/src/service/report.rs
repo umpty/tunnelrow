@@ -108,7 +108,13 @@ impl Service {
                 .collect()
         });
         let offer = self.last(name).map(|(_, offer)| offer);
-        let networks = offer.map_or(&[][..], |offer| &offer.networks);
+        let mut networks = offer.map_or_default(|offer| offer.networks.clone());
+        if let Some(wants) = self
+            .last(name)
+            .and_then(|(last, _)| self.claimed.get(&last))
+        {
+            networks.retain(|network| !wants.contains(network));
+        }
         let is_on = condition == Condition::On;
         Line {
             name: name.clone(),

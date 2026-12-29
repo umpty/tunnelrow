@@ -207,7 +207,10 @@ test('changes a VPN in the same form, and never shows what is kept', async ({ pa
     ['off', { names: ['work'] }],
     ['change', { kind: 'l2tp', name: 'work', group: null, says }],
   ]);
+  // Not one that the program can add and not change.
+  await page.evaluate(() => Object.assign(Object(window).made.lines[1], { kind: 'fortigate' }));
   await page.getByRole('button', { name: /^nl-ams/ }).click();
+  await page.waitForTimeout(1500);
   await page.getByRole('button', { name: 'More about nl-ams-wg-001' }).click();
   await expect(page.getByRole('menuitem')).toHaveText(['Remove']);
 });

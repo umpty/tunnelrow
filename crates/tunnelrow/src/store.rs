@@ -1,5 +1,6 @@
 //! The profiles, the settings and what is switched on, as the service keeps them.
 
+use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -29,6 +30,9 @@ struct Kept {
     /// Domains that a VPN may answer for although another one carries everything.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     agreed: BTreeMap<Name, Vec<Domain>>,
+    /// Networks that a server wanted for itself next to a VPN for everything, and got a yes for.
+    #[serde(default)]
+    agreed_networks: BTreeMap<Name, Vec<IpNet>>,
     /// VPNs that ended, and why. Only the user starts them again.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     ended: BTreeMap<Name, String>,
@@ -284,6 +288,23 @@ impl Store {
         })
     }
 
+    pub(crate) fn agreed_networks(&self, name: &Name) -> &[IpNet] {
+        let agreed = self.kept.agreed_networks.get(name);
+        agreed.map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn agree_to_networks(
+        &mut self,
+        name: &Name,
+        networks: &[IpNet],
+    ) -> Result<(), StoreError> {
+        self.note(|kept| {
+            let all = kept.agreed_networks.entry(name.clone()).or_default();
+            all.extend(networks);
+            *all = IpNet::aggregate(all);
+        })
+    }
+
     pub(crate) fn offered(&mut self, name: &Name, offer: Offer) -> Result<(), StoreError> {
         if self.offer(name) == Some(&offer) {
             return Ok(());
@@ -311,6 +332,23 @@ impl Store {
             self.kept.known.insert(name.clone(), known);
         }
         result
+    }
+
+    /// Writes down that a text goes out now. The answer only comes when that is on the disk: without it the text must
+    /// not go.
+    pub(crate) fn sending(
+        &mut self,
+        name: &Name,
+        purpose: Purpose,
+        answer: &std::sync::mpsc::SyncSender<()>,
+    ) -> Result<(), StoreError> {
+        // Also when it is known already: that can be from a time when it could not be written.
+        let mut known = self.known(name);
+        known.sent.insert(purpose);
+        self.note(|kept| drop(kept.known.insert(name.clone(), known.clone())))?;
+        // Whoever asked may be gone.
+        let _ = answer.send(());
+        Ok(())
     }
 
     pub(crate) fn ended(&self, name: &Name) -> Option<&String> {
@@ -379,6 +417,7 @@ impl Store {
             }
             self.learn(name, |known| {
                 known.refused.remove(&purpose);
+                known.sent.remove(&purpose);
             })?;
         }
         Ok(())
@@ -474,6 +513,7 @@ impl Store {
         keys.insert(profile.name.clone(), secrets);
         kept.offers.remove(&profile.name);
         kept.agreed.remove(&profile.name);
+        kept.agreed_networks.remove(&profile.name);
         kept.ended.remove(&profile.name);
         // The user says again how it is.
         kept.known.remove(&profile.name);
@@ -571,6 +611,7 @@ impl Store {
         kept.settings.guards.remove(name);
         kept.offers.remove(name);
         kept.agreed.remove(name);
+        kept.agreed_networks.remove(name);
         kept.ended.remove(name);
         kept.known.remove(name);
         self.save(kept)?;
@@ -768,6 +809,7 @@ mod tests {
         let known = Known {
             mutual: true,
             refused: [Purpose::Password].into(),
+            sent: [Purpose::SharedSecret].into(),
         };
         store.learn(&name, |now| *now = known.clone()).unwrap();
         // Switching off and on, and what else changes, takes nothing away.
@@ -783,6 +825,52 @@ mod tests {
         fs::create_dir(directory.path()).unwrap();
         store.add(profile, secrets, true).unwrap();
         assert_eq!(open().known(&name), Known::default());
+    }
+
+    #[test]
+    fn what_goes_out_is_on_the_disk_before_the_answer_comes() {
+        let directory = tempfile::tempdir().unwrap();
+        let place = directory.path().join("state");
+        fs::create_dir(&place).unwrap();
+        let mut store = Store::open(place.clone()).unwrap();
+        let (profile, secrets) = vpn("a");
+        let name = profile.name.clone();
+        store.add(profile, secrets, false).unwrap();
+        let (sender, answer) = std::sync::mpsc::sync_channel(1);
+        store.sending(&name, Purpose::Password, &sender).unwrap();
+        answer.try_recv().unwrap();
+        // What another start finds, also when this one never ends in order.
+        let known = Store::open(place.clone()).unwrap().known(&name);
+        assert!(known.sent.contains(&Purpose::Password));
+        store.learn(&name, |known| known.sent.clear()).unwrap();
+        fs::remove_dir_all(&place).unwrap();
+        fs::write(&place, "no directory").unwrap();
+        for _ in 0..2 {
+            store
+                .sending(&name, Purpose::Password, &sender)
+                .unwrap_err();
+            answer.try_recv().unwrap_err();
+        }
+    }
+
+    #[test]
+    fn a_yes_for_networks_goes_with_the_vpn_that_got_it() {
+        let nets: Vec<IpNet> = vec!["198.51.100.0/24".parse().unwrap()];
+        for replaces in [true, false] {
+            let (place, _) = with(&["a"]);
+            let mut store = Store::open(place.path().to_owned()).unwrap();
+            let name: Name = "a".parse().unwrap();
+            store.agree_to_networks(&name, &nets).unwrap();
+            let again = Store::open(place.path().to_owned()).unwrap();
+            assert_eq!(again.agreed_networks(&name), nets);
+            if !replaces {
+                store.remove(&name).unwrap();
+                assert_eq!(store.agreed_networks(&name), []);
+            }
+            let (profile, secrets) = vpn("a");
+            store.add(profile, secrets, replaces).unwrap();
+            assert!(store.agreed_networks(&name).is_empty(), "{replaces}");
+        }
     }
 
     #[test]

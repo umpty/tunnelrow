@@ -1,5 +1,6 @@
 //! The command line, and the start of the service.
 
+mod add;
 mod answer;
 #[cfg(unix)]
 mod backlog;
@@ -16,12 +17,11 @@ mod threads;
 
 use anyhow::{Context, bail, ensure};
 use clap::{CommandFactory, Parser};
-use options::{AddKind, ChainOrder, Command, GuardChoice, Options, RuleOrder, ServiceOrder};
+use options::{ChainOrder, Command, GuardChoice, Options, RuleOrder, ServiceOrder};
 use print::Printer;
 use std::io::IsTerminal;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
-use tunnelrow_client::add::Office;
 use tunnelrow_client::bring::{Wish, bring};
 use tunnelrow_client::{files, service as client};
 use tunnelrow_core::control::{Condition, Line, Reply, Request};
@@ -78,7 +78,7 @@ fn act(command: Command, printer: &mut Printer) -> anyhow::Result<ExitCode> {
             };
             return bring_in(&files, &wish, printer);
         }
-        Command::Add { kind } => add(kind)?,
+        Command::Add { kind } => add::add(kind)?,
         Command::Remove { name } => client::order(&Request::Remove { name })?,
         Command::On { names, no_wait } => {
             client::order(&Request::On {
@@ -146,31 +146,6 @@ fn act(command: Command, printer: &mut Printer) -> anyhow::Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
-}
-
-fn add(kind: AddKind) -> anyhow::Result<()> {
-    let AddKind::L2tp {
-        name,
-        server,
-        user,
-        networks,
-        domains,
-        local_name,
-        old_ciphers,
-        plain_password,
-        group,
-        replace,
-    } = kind;
-    let office = Office {
-        server,
-        user,
-        networks,
-        domains,
-        local_name,
-        old_ciphers,
-        plain_password,
-    };
-    client::order(&office.named(name, group, replace)?)
 }
 
 fn rule(order: RuleOrder, printer: &mut Printer) -> anyhow::Result<()> {
@@ -311,6 +286,10 @@ fn service(order: ServiceOrder) -> anyhow::Result<()> {
         ServiceOrder::Uninstall { forget } => install::uninstall(forget),
         ServiceOrder::Repair => install::repair(),
         ServiceOrder::Speak { user } => service::speak(user),
+        ServiceOrder::Enter { user, program } => {
+            let error = tunnelrow_system::cage::enter(user, &program);
+            Ok(tunnelrow_openconnect::say_why(&error)?)
+        }
         ServiceOrder::End { user } => Ok(tunnelrow_system::cage::end_all(user)?),
         ServiceOrder::Open => install::open(),
         ServiceOrder::Run { owner } => {

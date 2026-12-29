@@ -100,6 +100,7 @@ function door({ kind, question }: { kind: string; question: unknown }): void {
         return {
           version: '1.0.0',
           trouble: null,
+          changes: ['l2tp'],
           kinds: kind === 'all' ? ['l2tp', 'fortigate', 'later'] : ['l2tp'],
           held: state.held,
           status: state.missing

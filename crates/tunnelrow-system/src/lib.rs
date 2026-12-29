@@ -7,6 +7,8 @@ pub mod command;
 #[cfg(unix)]
 pub mod device;
 pub mod firewall;
+#[cfg(unix)]
+pub mod handed;
 pub mod journal;
 pub mod link;
 #[cfg(target_os = "linux")]

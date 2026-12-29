@@ -49,6 +49,7 @@ const desk: Desk = {
   kept: () => kept,
   bring: () => void bring(() => core.choose()),
   kinds: () => news?.kinds ?? [],
+  changes: () => news?.changes ?? [],
   open: (next) => {
     page = next;
     isChosen = true;

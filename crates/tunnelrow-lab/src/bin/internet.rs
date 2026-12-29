@@ -1,24 +1,65 @@
 //! Is the internet for a Mac: `internet <interface> [<file for a client of OpenVPN>]`. Or writes a key of the tests: `internet key public 1`. Reads orders from standard input, and writes every pair of
 //! addresses that it sees for the first time since the last `clear`.
+//!
+//! `internet gate <address:port>` is only the server of an SSL VPN, on every system.
 
-#[cfg(target_os = "macos")]
-fn main() -> std::io::Result<()> {
-    mac::main()
+use std::io::{self, BufRead, Write};
+use tunnelrow_lab::gate::{Gate, Manner};
+
+fn say(text: &str) {
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "{text}").and_then(|()| out.flush());
 }
 
-#[cfg(not(target_os = "macos"))]
-fn main() {
-    std::process::exit(2);
+fn introduce(gate: &Gate) {
+    let fingerprint = gate.fingerprint.lock().map(|text| text.clone());
+    say(&format!("fingerprint {}", fingerprint.unwrap_or_default()));
+}
+
+/// One order for the gate, and what it says to it.
+fn obey(gate: &Gate, order: &str) {
+    if order == "gate" {
+        say(&gate.tale());
+    } else if !gate.obey(order) {
+        say("unknown order");
+    } else if order == "certificate" {
+        introduce(gate);
+    }
+}
+
+fn gate(place: &str) -> io::Result<()> {
+    let place = place.parse().map_err(|_| io::ErrorKind::InvalidInput)?;
+    let (gate, _) = Gate::open_at(Manner::default(), place)?;
+    introduce(&gate);
+    for order in io::stdin().lock().lines() {
+        obey(&gate, &order?);
+    }
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if let [first, place] = &arguments[..]
+        && first == "gate"
+    {
+        return gate(place);
+    }
+    #[cfg(target_os = "macos")]
+    return mac::main();
+    #[cfg(not(target_os = "macos"))]
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(target_os = "macos")]
 mod mac {
+    use super::{introduce, say};
     use std::collections::BTreeSet;
-    use std::io::{self, BufRead, Write};
+    use std::io::{self, BufRead};
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::sync::mpsc::{Receiver, channel};
     use tunnelrow_core::packet::{self, Kind, Parsed};
     use tunnelrow_lab::card::Card;
+    use tunnelrow_lab::gate::{Gate, Manner};
     use tunnelrow_lab::world::{Setup, World, keys};
 
     const ROUTER: [u8; 6] = [2, 0, 0, 0, 0, 1];
@@ -78,22 +119,24 @@ mod mac {
             .map_or_default(|name| format!(" {name} from {port}"))
     }
 
-    fn obey(world: &mut World, seen: &mut BTreeSet<String>, order: &str) {
+    fn obey(world: &mut World, gate: &Gate, seen: &mut BTreeSet<String>, order: &str) {
         match order.split_whitespace().collect::<Vec<_>>()[..] {
             ["off", server] => world.power(server, false),
             ["on", server] => world.power(server, true),
             ["old"] => world.grows_old(),
+            // Which names were looked up out here, since the last time.
+            ["asked"] => {
+                for (name, server, _) in world.asked.drain(..) {
+                    say(&format!("asked {name} {server}"));
+                }
+                say("told");
+            }
             ["clear"] => {
                 seen.clear();
                 say("cleared");
             }
-            _ => say("unknown order"),
+            _ => super::obey(gate, order),
         }
-    }
-
-    fn say(text: &str) {
-        let mut out = io::stdout().lock();
-        let _ = writeln!(out, "{text}").and_then(|()| out.flush());
     }
 
     pub(super) fn main() -> io::Result<()> {
@@ -131,16 +174,20 @@ mod mac {
             ("two", "203.0.114.1"),
             ("three", "203.0.116.1"),
             ("web", "198.51.100.1"),
+            ("gate", "203.0.117.1"),
         ] {
             world.name(&format!("{name}.example.com"), address);
         }
+        let (gate, _) = Gate::open(Manner::default())?;
+        world.lead(443, gate.address);
+        introduce(&gate);
         let orders = orders();
         let mut seen = BTreeSet::new();
         let mut machine = [0xff; 6];
         say("ready");
         loop {
             while let Ok(order) = orders.try_recv() {
-                obey(&mut world, &mut seen, &order);
+                obey(&mut world, &gate, &mut seen, &order);
             }
             let mut back = world.tick();
             for frame in card.frames()? {

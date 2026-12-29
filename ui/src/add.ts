@@ -207,7 +207,7 @@ export function adding(desk: Desk): readonly Choice[] {
 
 /** Whether there is a form for a VPN. One from a file is changed in its file. */
 export function canChange(desk: Desk, kind: string | undefined): boolean {
-  return kind !== undefined && kind in kinds && desk.kinds().includes(kind);
+  return kind !== undefined && kind in kinds && desk.changes().includes(kind);
 }
 
 export async function change(desk: Desk, name: string, isOn: boolean): Promise<void> {

@@ -37,6 +37,8 @@ const question = z.union([
   z.object({
     change: z.object({
       domains: z.array(z.string()),
+      wants: z.array(z.string()),
+      wants_in_all: z.number(),
       networks: z.array(z.string()),
       in_all: z.number(),
       gone: z.array(z.string()),
@@ -104,6 +106,8 @@ const news = z.object({
   trouble: z.string().nullable(),
   /** What can be added without a file. */
   kinds: z.array(z.string()).default([]),
+  /** What of that can be changed later. */
+  changes: z.array(z.string()).default([]),
 });
 export type News = z.infer<typeof news>;
 

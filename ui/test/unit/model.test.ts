@@ -123,23 +123,37 @@ describe('notes', () => {
   const say = (news: News) => notes(news).map((note) => note.text);
 
   test('nothing when all is well', () => {
-    expect(say({ version: '1', status, trouble: null, held: false, kinds: [] })).toEqual([]);
+    expect(
+      say({ version: '1', status, trouble: null, held: false, kinds: [], changes: [] }),
+    ).toEqual([]);
   });
 
   test('a service that is not there or is old can be installed', () => {
-    const [gone] = notes({ version: '1', status: null, trouble: null, held: false, kinds: [] });
+    const [gone] = notes({
+      version: '1',
+      status: null,
+      trouble: null,
+      held: false,
+      kinds: [],
+      changes: [],
+    });
     expect(gone).toMatchObject({ isTrouble: true, action: 'install' });
-    const [old] = notes({ version: '2', status, trouble: null, held: false, kinds: [] });
+    const [old] = notes({
+      version: '2',
+      status,
+      trouble: null,
+      held: false,
+      kinds: [],
+      changes: [],
+    });
     expect(old).toMatchObject({ action: 'update' });
   });
 
   test('everything that is wrong', () => {
     const bad = { ...status, network: null, dns_outside: true, problem: 'no way' };
-    expect(say({ version: '1', status: bad, trouble: null, held: false, kinds: [] })).toEqual([
-      'no way',
-      'No network',
-      'Names are looked up outside the VPN',
-    ]);
+    expect(
+      say({ version: '1', status: bad, trouble: null, held: false, kinds: [], changes: [] }),
+    ).toEqual(['no way', 'No network', 'Names are looked up outside the VPN']);
   });
 });
 
@@ -264,7 +278,14 @@ test('says what holds the traffic, and what to do about it', () => {
     closed: true,
     problem: 'state.json is damaged',
   };
-  const list = notes({ version: '1.0.0', status, trouble: null, held: false, kinds: [] });
+  const list = notes({
+    version: '1.0.0',
+    status,
+    trouble: null,
+    held: false,
+    kinds: [],
+    changes: [],
+  });
   expect(list.map(({ text }) => text)).toEqual([
     'state.json is damaged',
     'Another program switched the protection off. It is on again',

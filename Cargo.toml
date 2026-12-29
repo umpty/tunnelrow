@@ -25,7 +25,7 @@ libc = "0.2"
 lz4_flex = { version = "0.13", default-features = false, features = ["safe-decode", "std"] }
 md-5 = "0.11"
 md4 = "0.11"
-nix = { version = "0.31", features = ["fs", "net", "poll", "process", "resource", "signal", "socket", "term", "user"] }
+nix = { version = "0.31", features = ["fs", "net", "poll", "process", "resource", "signal", "socket", "term", "uio", "user"] }
 pkcs8 = { version = "0.11", features = ["3des", "encryption", "pem", "std"] }
 proptest = "1"
 psl = "2.1"
@@ -51,6 +51,7 @@ tunnelrow-core = { path = "crates/tunnelrow-core" }
 tunnelrow-ipsec = { path = "crates/tunnelrow-ipsec" }
 tunnelrow-l2tp = { path = "crates/tunnelrow-l2tp" }
 tunnelrow-lab = { path = "crates/tunnelrow-lab" }
+tunnelrow-openconnect = { path = "crates/tunnelrow-openconnect" }
 tunnelrow-openvpn = { path = "crates/tunnelrow-openvpn" }
 tunnelrow-system = { path = "crates/tunnelrow-system" }
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["ring", "std"] }

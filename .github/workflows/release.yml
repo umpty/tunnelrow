@@ -81,6 +81,7 @@ jobs:
             dir="$name-$GITHUB_REF_NAME-$os-${target%%-*}"
             mkdir "$dir"
             cp README.md LICENSE NOTICES "$dir"
+            SOURCE=1 openconnect/pack "$target" "$dir"
             for binary in $binaries; do
               if [ "$RUNNER_OS" = Windows ]; then
                 cp "target/$target/release/$binary.exe" "$dir"
@@ -94,6 +95,9 @@ jobs:
               tar -czf "dist/$dir.tar.gz" "$dir"
             fi
           done
+      # The LGPL asks for the source in the same place as the program.
+      - if: ${{ strategy.job-index == 0 }}
+        run: cp target/openconnect/openconnect-source.tar "dist/openconnect-source-$GITHUB_REF_NAME.tar"
       - run: if [ -f project.mk ] && grep -q '^bundle:' project.mk; then make bundle VERSION="${GITHUB_REF_NAME#v}"; fi
       - if: ${{ strategy.job-index == 0 }}
         uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3

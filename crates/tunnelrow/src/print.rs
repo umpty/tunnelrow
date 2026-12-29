@@ -272,6 +272,7 @@ impl Printer {
         let reason = match &answer.reason {
             Reason::Rule(place) => format!("rule {place}"),
             Reason::Own(name) => format!("{name} carries {}", answer.network),
+            Reason::Server(name) => format!("the server of {name}"),
             Reason::Local => format!("{} is a network of this machine", answer.network),
             Reason::Router => "it is the router of this network, which stays out of every VPN because this system checks senders strictly (rp_filter)".to_owned(),
             Reason::Otherwise => "no rule".to_owned(),

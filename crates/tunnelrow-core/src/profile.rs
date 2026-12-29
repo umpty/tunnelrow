@@ -192,6 +192,7 @@ pub enum Kind {
     #[serde(rename = "openvpn")]
     OpenVpn(Box<OpenVpn>),
     L2tp(L2tp),
+    FortiGate(FortiGate),
     /// Only for tests: it connects to nothing, asks for a password, and answers by itself.
     #[cfg(feature = "made-up")]
     MadeUp(MadeUp),
@@ -347,6 +348,60 @@ impl OpenVpn {
     }
 }
 
+/// The SSL VPN of a `FortiGate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FortiGate {
+    pub server: Endpoint,
+    /// Empty when the browser signs in.
+    #[serde(default)]
+    pub user: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub realm: Option<String>,
+    /// Signing in happens in the browser.
+    #[serde(default)]
+    pub browser: bool,
+    /// Domains that belong inside, for a server that hands out DNS servers and does not say for what.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<crate::text::Domain>,
+    /// The certificate of this client, in PEM. Its key is a secret.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub certificate: Option<String>,
+}
+
+const LONGEST_USER: usize = 256;
+const LONGEST_REALM: usize = 64;
+const LONGEST_CERTIFICATE: usize = 1 << 16;
+
+impl FortiGate {
+    fn check(&self) -> Result<(), BadProfile> {
+        let plain = |text: &str, most: usize| {
+            text.chars().count() <= most && !text.chars().any(char::is_control)
+        };
+        if self.user.is_empty() != self.browser || !plain(&self.user, LONGEST_USER) {
+            return Err(BadProfile::User);
+        }
+        if self
+            .realm
+            .as_ref()
+            .is_some_and(|realm| realm.is_empty() || !plain(realm, LONGEST_REALM))
+        {
+            return Err(BadProfile::Realm);
+        }
+        if self.domains.len() > MOST_ADDRESSES {
+            return Err(BadProfile::ManyAddresses);
+        }
+        if self.certificate.as_ref().is_some_and(|text| {
+            text.len() > LONGEST_CERTIFICATE
+                || !text.contains("-----BEGIN CERTIFICATE-----")
+                || text.contains("PRIVATE KEY")
+        }) {
+            return Err(BadProfile::Certificate);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(feature = "made-up")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -360,6 +415,7 @@ impl Kind {
             Self::WireGuard(_) => "wireguard",
             Self::OpenVpn(_) => "openvpn",
             Self::L2tp(_) => "l2tp",
+            Self::FortiGate(_) => "fortigate",
             #[cfg(feature = "made-up")]
             Self::MadeUp(_) => "made-up",
         }
@@ -388,6 +444,7 @@ impl Kind {
                 .servers()
                 .map(|server| (server, Protocol::Udp))
                 .to_vec(),
+            Self::FortiGate(fortigate) => vec![(fortigate.server.clone(), Protocol::Tcp)],
             #[cfg(feature = "made-up")]
             Self::MadeUp(_) => Vec::new(),
         }
@@ -422,11 +479,42 @@ pub struct Offer {
     pub dns: Vec<IpAddr>,
     #[serde(default)]
     pub domains: Vec<crate::text::Domain>,
+    /// Domains that have DNS servers of their own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<Names>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtu: Option<u16>,
 }
 
+/// Domains, and the servers that know them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Names {
+    pub domains: Vec<crate::text::Domain>,
+    pub dns: Vec<IpAddr>,
+}
+
 impl Offer {
+    /// Which server is asked about which domain, and about everything else when this VPN carries `everything`.
+    pub fn resolvers(&self, everything: bool) -> Vec<(Option<crate::text::Domain>, IpAddr)> {
+        let own = (&self.domains, &self.dns);
+        let others = self.names.iter().map(|names| (&names.domains, &names.dns));
+        let mut resolvers: Vec<_> = others
+            .chain([own])
+            .flat_map(|(domains, servers)| {
+                domains.iter().flat_map(move |domain| {
+                    servers
+                        .iter()
+                        .map(move |server| (Some(domain.clone()), *server))
+                })
+            })
+            .collect();
+        if everything {
+            resolvers.extend(self.dns.iter().map(|server| (None, *server)));
+        }
+        resolvers
+    }
+
     /// Refuses what could not work or asks for too much. An offer can come from a hostile server.
     pub fn check(&self) -> Result<(), BadProfile> {
         if self.addresses.is_empty() {
@@ -437,14 +525,24 @@ impl Offer {
 
     /// The same for what a file says. The address of its own can come from the server.
     fn check_promise(&self) -> Result<(), BadProfile> {
+        let of = |names: &Names| [names.domains.len(), names.dns.len()];
         if [self.addresses.len(), self.dns.len(), self.domains.len()]
-            .iter()
-            .any(|count| *count > MOST_ADDRESSES)
+            .into_iter()
+            .chain([self.names.len()])
+            .chain(self.names.iter().flat_map(of))
+            .any(|count| count > MOST_ADDRESSES)
         {
             return Err(BadProfile::ManyAddresses);
         }
         let usable = |address: &IpAddr| reachable(*address) && !address.is_loopback();
-        if !self.addresses.iter().chain(&self.dns).all(usable) {
+        let others = self.names.iter().flat_map(|names| &names.dns);
+        if !self
+            .addresses
+            .iter()
+            .chain(&self.dns)
+            .chain(others)
+            .all(usable)
+        {
             return Err(BadProfile::Address);
         }
         if self.networks.len() > MOST_NETWORKS || self.excluded.len() > MOST_NETWORKS {
@@ -574,6 +672,12 @@ pub enum BadProfile {
     NoNetwork,
     #[error("its keys do not belong to it")]
     Keys,
+    #[error("it needs a user name of at most {LONGEST_USER} characters, or the browser to sign in")]
+    Person,
+    #[error("a realm has 1 to {LONGEST_REALM} characters")]
+    Realm,
+    #[error("the certificate has to be in PEM, without its private key")]
+    Certificate,
 }
 
 impl TryFrom<Unchecked> for Profile {
@@ -606,6 +710,7 @@ impl Profile {
             Kind::WireGuard(wireguard) => wireguard.check()?,
             Kind::OpenVpn(openvpn) => openvpn.check()?,
             Kind::L2tp(l2tp) => l2tp.check(&offer)?,
+            Kind::FortiGate(fortigate) => fortigate.check()?,
             #[cfg(feature = "made-up")]
             Kind::MadeUp(_) => {}
         }
@@ -630,8 +735,14 @@ impl Profile {
             (Kind::L2tp(_), Secrets::Texts(texts)) => texts
                 .keys()
                 .all(|purpose| matches!(purpose, Purpose::SharedSecret | Purpose::Password)),
+            (Kind::FortiGate(fortigate), Secrets::Texts(texts)) => {
+                texts.contains_key(&Purpose::PrivateKey) == fortigate.certificate.is_some()
+                    && !texts.contains_key(&Purpose::SharedSecret)
+            }
             (Kind::WireGuard(_), Secrets::Texts(_))
-            | (Kind::OpenVpn(_) | Kind::L2tp(_), Secrets::WireGuard { .. }) => false,
+            | (Kind::OpenVpn(_) | Kind::L2tp(_) | Kind::FortiGate(_), Secrets::WireGuard { .. }) => {
+                false
+            }
             #[cfg(feature = "made-up")]
             (Kind::MadeUp(_), secrets) => matches!(secrets, Secrets::Texts(_)),
         };
@@ -665,5 +776,99 @@ impl WireGuard {
             return Err(BadProfile::ManyNetworks);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn offer() -> Offer {
+        serde_json::from_str(
+            r#"{"addresses":["10.9.0.2"],"networks":["10.9.0.0/16"],"dns":["10.9.0.53"],"domains":["corp.example"],
+                "names":[{"domains":["lab.corp.example","one.example"],"dns":["10.9.0.54","10.9.0.55"]}]}"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn each_domain_has_its_own_servers() {
+        let asked = |everything| {
+            let list = offer().resolvers(everything);
+            let name = |domain: Option<crate::text::Domain>| domain.map(String::from);
+            list.into_iter()
+                .map(|(domain, server)| (name(domain).unwrap_or_default(), server.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let own = |domain: &str, server: &str| (domain.to_owned(), server.to_owned());
+        let named = [
+            own("lab.corp.example", "10.9.0.54"),
+            own("lab.corp.example", "10.9.0.55"),
+            own("one.example", "10.9.0.54"),
+            own("one.example", "10.9.0.55"),
+            own("corp.example", "10.9.0.53"),
+        ];
+        assert_eq!(asked(false), named);
+        assert_eq!(asked(true)[5..], [own("", "10.9.0.53")]);
+    }
+
+    #[test]
+    fn a_server_cannot_name_too_much_or_a_server_that_cannot_be() {
+        assert!(offer().check().is_ok());
+        let mut many = offer();
+        many.names = vec![Names::default(); MOST_ADDRESSES + 1];
+        assert_eq!(many.check(), Err(BadProfile::ManyAddresses));
+        let mut long = offer();
+        long.names[0].dns = vec!["10.9.0.54".parse().unwrap(); MOST_ADDRESSES + 1];
+        assert_eq!(long.check(), Err(BadProfile::ManyAddresses));
+        let mut local = offer();
+        local.names[0].dns = vec!["127.0.0.1".parse().unwrap()];
+        assert_eq!(local.check(), Err(BadProfile::Address));
+    }
+
+    fn name() -> Name {
+        "work".parse().unwrap()
+    }
+
+    fn fortigate(change: impl FnOnce(&mut FortiGate)) -> Result<Profile, BadProfile> {
+        let mut settings = FortiGate {
+            server: Endpoint::Address(SocketAddr::from(([192, 0, 2, 1], 443))),
+            user: "eva".to_owned(),
+            realm: None,
+            browser: false,
+            domains: Vec::new(),
+            certificate: None,
+        };
+        change(&mut settings);
+        Profile::new(name(), None, Offer::default(), Kind::FortiGate(settings))
+    }
+
+    #[test]
+    fn a_fortigate_needs_a_user_or_the_browser() {
+        assert!(fortigate(|_| {}).is_ok());
+        let user = Err(BadProfile::User);
+        assert_eq!(fortigate(|one| one.browser = true), user);
+        assert_eq!(fortigate(|one| one.user = "a\nb".to_owned()), user);
+        assert_eq!(fortigate(|one| one.user = "a".repeat(257)), user);
+        let realm = fortigate(|one| one.realm = Some(String::new()));
+        assert_eq!(realm, Err(BadProfile::Realm));
+        let key = "-----BEGIN CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----";
+        let certificate = fortigate(|one| one.certificate = Some(key.to_owned()));
+        assert_eq!(certificate, Err(BadProfile::Certificate));
+    }
+
+    #[test]
+    fn a_certificate_and_its_key_belong_together() {
+        let texts = |purposes: &[Purpose]| {
+            let text = |purpose: &Purpose| (*purpose, SecretText::new("x".to_owned()));
+            Secrets::Texts(purposes.iter().map(text).collect())
+        };
+        let without = fortigate(|_| {}).unwrap();
+        assert!(without.fits(&texts(&[Purpose::Password])).is_ok());
+        assert!(without.fits(&texts(&[Purpose::PrivateKey])).is_err());
+        let pem = "-----BEGIN CERTIFICATE-----".to_owned();
+        let with = fortigate(|one| one.certificate = Some(pem)).unwrap();
+        assert!(with.fits(&texts(&[Purpose::PrivateKey])).is_ok());
+        assert!(with.fits(&texts(&[])).is_err());
     }
 }

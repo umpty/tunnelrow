@@ -12,6 +12,7 @@ pub(crate) use apart::speak;
 
 use crate::store::{Store, StoreError};
 use crate::threads::{self, Event, Lookup, Way as Out};
+use ipnet::IpNet;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -196,6 +197,8 @@ pub(crate) struct Service {
     unasked: Vec<Name>,
     /// Domains that servers want and that the user has to agree to, and those that nobody gets.
     wanted: BTreeMap<Name, Vec<Domain>>,
+    /// What servers want of a VPN for everything, and do not have.
+    claimed: BTreeMap<Name, Vec<IpNet>>,
     refused: BTreeMap<Name, Vec<Domain>>,
     guarded: bool,
     /// The guard was there when this service came. Only of interest while the store cannot be read.
@@ -247,6 +250,7 @@ impl Service {
             dns_outside: false,
             unasked: Vec::new(),
             wanted: BTreeMap::new(),
+            claimed: BTreeMap::new(),
             refused: BTreeMap::new(),
             guarded: false,
             held: false,
@@ -593,6 +597,11 @@ impl Service {
                 server,
                 reply,
             } => self.open(turn, server, &reply),
+            Event::Sending {
+                turn,
+                purpose,
+                reply,
+            } => self.sending(turn, purpose, &reply),
             Event::Stop => *stop = true,
         }
         self.send(output);

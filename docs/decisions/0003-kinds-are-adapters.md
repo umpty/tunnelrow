@@ -1,6 +1,6 @@
 # 3. Every kind of VPN is an adapter
 
-Status: accepted
+Status: accepted, except that openconnect is shipped, see [decision 5](0005-we-build-openconnect.md)
 
 ## Context
 

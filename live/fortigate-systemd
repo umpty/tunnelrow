@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# The installed service with a program that does not put on its part of the cage. Under systemd the service has filters
+# of its own already, so one filter says nothing. live/fortigate-systemd <tunnelrow> <internet>, with
+# tunnelrow-openconnect and tunnelrow-openconnect-careless next to tunnelrow.
+# Only for a worker or a container of its own: it changes the machine. Needs root.
+set -uo pipefail
+
+program=$(realpath "$1") internet=$(realpath "$2")
+installed=/usr/local/libexec/tunnelrow
+work=$(mktemp -d)
+failed=0
+password='right & säfe'
+is() {
+  if [ "$2" = "$3" ]; then echo "ok    $1"; else
+    echo "WRONG $1: expected \"$2\", got \"$3\""
+    [ -z "${GITHUB_ACTIONS:-}" ] || echo "::error title=$1::expected ${2//$'\n'/, }, got ${3//$'\n'/, }"
+    failed=1
+  fi
+}
+finish() {
+  [ "$failed" = 0 ] || journalctl --unit tunnelrow --no-pager --lines 40
+  "$program" service uninstall --forget
+  ip netns pids tr-gate 2> /dev/null | xargs --no-run-if-empty kill -9
+  ip netns del tr-gate
+  rm -rf "$work"
+}
+trap finish EXIT
+line() { "$program" --json status | jq -r ".lines[] | select(.name == \"work\") | $1"; }
+until_it_is() {
+  for _ in {1..200}; do [ "$(line .condition)" != "$1" ] || break; sleep 0.1; done
+  is "$2" "$1" "$(line .condition)"
+}
+answer() { printf '%s\n' "$1" | "$program" answer work "${@:2}" > /dev/null 2>&1; }
+passwords() { echo gate >&3; sleep 0.3; tail -1 "$work/gate" | awk '{ print $3 }'; }
+filters() { awk '$1 == "Seccomp_filters:" { print $2 }' "/proc/$1/status"; }
+
+ip netns add tr-gate
+ip link add tr-near type veth peer name eth0 netns tr-gate
+ip address add 203.0.115.2/24 dev tr-near
+ip link set tr-near up
+ip -n tr-gate address add 203.0.115.1/24 dev eth0
+ip -n tr-gate link set lo up
+ip -n tr-gate link set eth0 up
+mkfifo "$work/orders"
+ip netns exec tr-gate "$internet" gate 203.0.115.1:443 < "$work/orders" > "$work/gate" 2>&1 &
+exec 3> "$work/orders"
+sleep 1
+
+"$program" service install --owner 0
+is "systemd runs it" active "$(systemctl is-active tunnelrow)"
+is "and the program is next to it" "root root 755" "$(stat -c '%U %G %a' "$installed-openconnect")"
+"$program" add fortigate work --server 203.0.115.1 --user eva
+"$program" on work --no-wait > /dev/null 2>&1
+until_it_is asks "it asks about the certificate"
+answer y
+until_it_is asks "it asks for the password"
+answer "$password" --keep
+until_it_is on "it is on"
+service=$(systemctl show --property MainPID --value tunnelrow)
+is "the unit gives the service filters of its own" yes "$([ "$(filters "$service")" -gt 0 ] && echo yes)"
+is "the program has two more" 2 "$(($(filters "$(pgrep -f "^$installed-openconnect")") - $(filters "$service")))"
+"$program" off work
+sleep 2
+before=$(passwords)
+cp "$installed-openconnect" "$work/kept"
+install -m 755 "$(dirname "$program")/tunnelrow-openconnect-careless" "$installed-openconnect"
+"$program" on work --no-wait > /dev/null 2>&1
+until_it_is ended "a program without its filters does not go on"
+is "and the reason is said" "its program is not in its cage" "$(line .problem)"
+is "it got no password" "$before" "$(passwords)"
+"$program" off work
+install -m 755 "$work/kept" "$installed-openconnect"
+"$program" on work --no-wait > /dev/null 2>&1
+until_it_is on "the right one connects with the kept password"
+"$program" off --all
+exit "$failed"

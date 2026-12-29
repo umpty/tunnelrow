@@ -21,6 +21,19 @@ mod system {
 pub const PROGRAM: &str = system::PROGRAM;
 pub const SERVICE: &str = system::SERVICE;
 
+/// The name of the program that speaks SSL VPNs. It always lies next to the service.
+pub const OPENCONNECT: &str = "tunnelrow-openconnect";
+
+/// The program that speaks SSL VPNs, when it is there.
+pub fn openconnect() -> Option<PathBuf> {
+    let own = std::env::current_exe().ok()?;
+    // Package managers only put a link where people start it.
+    [own.canonicalize().ok()?, own]
+        .iter()
+        .map(|own| own.with_file_name(OPENCONNECT))
+        .find(|path| path.is_file())
+}
+
 /// Profiles, settings and keys. Only root can look inside.
 pub fn state() -> PathBuf {
     PathBuf::from(system::STATE)

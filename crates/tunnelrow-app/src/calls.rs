@@ -125,7 +125,7 @@ fn news() -> Value {
         Err(error) if service::missing(&error) => (None, None),
         Err(error) => (None, Some(format!("{error:#}"))),
     };
-    json!({ "version": env!("CARGO_PKG_VERSION"), "held": status.is_none() && service::holds(), "kinds": add::KINDS, "status": status, "trouble": trouble })
+    json!({ "version": env!("CARGO_PKG_VERSION"), "held": status.is_none() && service::holds(), "kinds": add::KINDS, "changes": add::CHANGES, "status": status, "trouble": trouble })
 }
 
 /// Reads what was dropped or chosen. A path that cannot be read is an outcome like the others.

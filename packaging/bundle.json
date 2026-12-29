@@ -10,12 +10,16 @@
         "depends": ["iproute2", "nftables", "libayatana-appindicator3-1"],
         "recommends": ["pkexec"],
         "files": {
-          "/usr/bin/tunnelrow": "../../target/release/tunnelrow"
+          "/usr/bin/tunnelrow": "../../target/release/tunnelrow",
+          "/usr/bin/tunnelrow-openconnect": "../../target/release/tunnelrow-openconnect",
+          "/usr/share/doc/tunnelrow/NOTICES-openconnect": "../../target/release/NOTICES-openconnect"
         }
       },
       "appimage": {
         "files": {
-          "/usr/bin/tunnelrow": "../../target/release/tunnelrow"
+          "/usr/bin/tunnelrow": "../../target/release/tunnelrow",
+          "/usr/bin/tunnelrow-openconnect": "../../target/release/tunnelrow-openconnect",
+          "/usr/share/doc/tunnelrow/NOTICES-openconnect": "../../target/release/NOTICES-openconnect"
         }
       }
     }

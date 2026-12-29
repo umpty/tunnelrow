@@ -1,0 +1,381 @@
+#!/usr/bin/env bash
+# The service with the SSL VPN of a FortiGate in namespaces: alone, next to WireGuard and behind it, with every packet
+# on the wire watched. live/fortigate-linux <tunnelrow> <internet>. tunnelrow-openconnect lies next to tunnelrow.
+# Only for a container or a worker: it needs root, and makes namespaces called tr-*.
+set -euo pipefail
+
+internet=$(realpath "$2")
+work=$(mktemp -d)
+# As after an installation: in a directory that everybody can reach, also nobody.
+chmod 755 "$work"
+install -m 755 "$1" "$(dirname "$1")"/tunnelrow-openconnect{,-tries,-careless} "$work"
+program=$work/tunnelrow
+failed=0
+service=
+password='right & säfe'
+if [ -L /etc/resolv.conf ] || [ -e /run/systemd/resolve/stub-resolv.conf ]; then
+  echo "systemd-resolved belongs to the whole machine and not to a namespace. Stop it, and make /etc/resolv.conf a file" >&2
+  exit 2
+fi
+
+home() { ip netns exec tr-home "$@"; }
+tr() { home "$program" "$@"; }
+get() { home curl --silent --max-time "${2:-5}" "http://$1/" || echo nothing; }
+size() { home curl --silent --max-time 60 --output /dev/null --write-out '%{size_download}' "http://$1" || true; }
+is() {
+  if [ "$2" = "$3" ]; then echo "ok    $1"; else
+    echo "WRONG $1: expected \"$2\", got \"$3\""
+    [ -z "${GITHUB_ACTIONS:-}" ] || echo "::error title=$1::expected ${2//$'\n'/, }, got ${3//$'\n'/, }"
+    failed=1
+  fi
+}
+network() { home ip rule; home ip route show table all; home ip -6 route show table all; home ip -o link; home nft --stateless list ruleset; home cat /etc/resolv.conf; }
+same() { network > "$work/now"; if diff "$work/before" "$work/now"; then echo "ok    $1"; else echo "WRONG $1"; failed=1; fi; }
+line() { tr --json status | jq -r --arg name "${2:-work}" ".lines[] | select(.name == \$name) | $1"; }
+until_it_is() {
+  for _ in {1..200}; do [ "$(line .condition "${3:-work}")" != "$1" ] || break; sleep 0.1; done
+  is "$2" "$1" "$(line .condition "${3:-work}")"
+}
+answer() { printf '%s\n' "$1" | tr answer work "${@:2}" > /dev/null 2>&1 || true; }
+order() { echo "$1" >&3; }
+gate() { order gate; sleep 0.3; tail -1 "$work/gate"; }
+passwords() { gate | awk '{ print $3 }'; }
+comes_back() { for _ in {1..60}; do [ "$(get 10.9.0.7 1)" != 10.9.0.2 ] || return 0; sleep 0.5; done; }
+watch_wire() {
+  : > "$work/wire"
+  ip netns exec tr-net tcpdump --immediate-mode -lnqi home "ip and inbound" > "$work/wire" 2> "$work/tcpdump" &
+  watcher=$!
+  until grep -q listening "$work/tcpdump"; do sleep 0.05; done
+}
+stop_wire() { sleep 0.5; kill "$watcher" 2> /dev/null || true; wait "$watcher" 2> /dev/null || true; }
+seen() { { grep -E "$1" "$work/wire" || true; } | tee /dev/stderr | wc -l; }
+memory() { for one in "service $service" "program $(pgrep -f tunnelrow-openconnect)"; do awk -v name="${one% *}" '$1 == "VmRSS:" { print name, int($2 / 1024) }' "/proc/${one#* }/status"; done; }
+company='> (10\.9\.[0-46-9]|198\.51\.100)\.'
+finish() {
+  code=$?
+  [ "$code$failed" = 00 ] || { cat "$work/log"; tr --json status; network; tail -20 "$work/gate"; } || true
+  [ -z "$service" ] || kill -9 "$service" 2> /dev/null || true
+  for name in home net one gate web; do
+    ip netns pids "tr-$name" 2> /dev/null | xargs --no-run-if-empty kill -9 || true
+    ip netns del "tr-$name" 2> /dev/null || true
+  done
+  [ ! -e "$work/authorities" ] || cat "$work/authorities" > "$list"
+  rm -rf "$work" /etc/netns/tr-home /run/tunnelrow /var/lib/tunnelrow
+}
+trap finish EXIT
+start() {
+  ip netns exec tr-home "$program" service run --owner 0 2>> "$work/log" &
+  service=$!
+  for _ in {1..100}; do ! tr status > /dev/null 2>&1 || return 0; sleep 0.05; done
+}
+
+for name in home net one gate web; do
+  ip netns add "tr-$name"
+  ip -n "tr-$name" link set lo up
+done
+for pair in home:192.0.2 one:203.0.113 gate:203.0.115 web:203.0.116; do
+  name=${pair%%:*} four=${pair##*:}
+  ip -n tr-net link add "$name" type veth peer name eth0 netns "tr-$name"
+  ip -n tr-net address add "$four.254/24" dev "$name"
+  ip -n tr-net link set "$name" up
+  ip -n "tr-$name" address add "$four.1/24" dev eth0
+  ip -n "tr-$name" link set eth0 up
+  ip -n "tr-$name" route add default via "$four.254"
+done
+for name in net one; do ip netns exec "tr-$name" sysctl -qw net.ipv4.ip_forward=1; done
+mkdir -p /etc/netns/tr-home
+echo 'nameserver 203.0.116.53' > /etc/netns/tr-home/resolv.conf
+cat > "$work/who.py" << 'END'
+import http.server
+class Who(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(self.client_address[0].encode())
+    def log_message(self, *_): pass
+http.server.ThreadingHTTPServer(("", 80), Who).serve_forever()
+END
+ip netns exec tr-web python3 "$work/who.py" &
+mkfifo "$work/orders"
+ip netns exec tr-gate "$internet" gate 203.0.115.1:443 < "$work/orders" > "$work/gate" 2>&1 &
+exec 3> "$work/orders"
+umask 077
+wg genkey > "$work/server"
+wg genkey > "$work/client"
+ip -n tr-one link add wg0 type wireguard
+ip netns exec tr-one wg set wg0 private-key "$work/server" listen-port 51820 peer "$(wg pubkey < "$work/client")" allowed-ips 10.2.0.2/32
+ip -n tr-one address add 10.2.0.1/24 dev wg0
+ip -n tr-one link set wg0 up
+ip netns exec tr-one nft 'table ip nat { chain out { type nat hook postrouting priority 100; oifname eth0 masquerade; }; }'
+printf '[Interface]\nPrivateKey = %s\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = %s\nEndpoint = 203.0.113.1:51820\nAllowedIPs = 0.0.0.0/0\n' \
+  "$(cat "$work/client")" "$(wg pubkey < "$work/server")" > "$work/one.conf"
+for _ in {1..100}; do [ "$(get 203.0.116.1 1)" = nothing ] || break; sleep 0.1; done
+until home ip -6 address show dev eth0 | grep -q fe80 && ! home ip -6 address show dev eth0 | grep -q tentative; do sleep 0.1; done
+network > "$work/before"
+
+echo "== alone"
+start
+tr import "$work/one.conf" > /dev/null 2>&1
+tr add fortigate work --server 203.0.115.1 --user eva
+is "it stops at the question" 3 "$(tr on work < /dev/null > /dev/null 2>&1; echo $?)"
+is "about the certificate that the server has" "$(awk '$1 == "fingerprint" { print $2 }' "$work/gate")" "$(line .asked.question.certificate.fingerprint)"
+is "and has sent no password" 0 "$(passwords)"
+answer y
+until_it_is asks "it asks for the password"
+answer "$password"
+until_it_is on "it is on"
+is "after one password" 1 "$(passwords)"
+reader=$(pgrep -f "^$work/tunnelrow-openconnect")
+is "its program has a user of its own" yes "$(awk '$1 == "Uid:" && $2 >= 1952000000 && $2 < 1952065536 { print "yes" }' "/proc/$reader/status")"
+is "without a right, and with a filter" "0000000000000000 2 1" "$(awk '/^(CapEff|Seccomp|NoNewPrivs):/ { had[$1] = $2 } END { print had["CapEff:"], had["Seccomp:"], had["NoNewPrivs:"] }' "/proc/$reader/status")"
+is "a network of the server" 10.9.0.2 "$(get 10.9.0.7)"
+is "the other one" 10.9.0.2 "$(get 198.51.100.1)"
+is "everything else goes directly" 192.0.2.1 "$(get 203.0.116.1)"
+is "an excluded network goes directly" 0 "$(home ip route get 10.9.5.1 | grep -c tunnelrow0 || true)"
+is "a large file comes through" 20000000 "$(size 10.9.0.7/size/20000000)"
+
+echo "== the line breaks"
+watch_wire
+ip -n tr-gate link set eth0 down
+is "its networks stop" nothing "$(get 10.9.0.7 3)"
+order cut
+sleep 35
+is "it says so" lost "$(line .condition)"
+is "still nothing gets out" nothing "$(get 10.9.0.7 2)"
+ip -n tr-gate link set eth0 up
+ip -n tr-gate route add default via 203.0.115.254
+comes_back
+stop_wire
+is "it comes back" 10.9.0.2 "$(get 10.9.0.7)"
+is "without another password" 1 "$(passwords)"
+is "nothing for the company was on the wire" 0 "$(seen "$company")"
+
+echo "== next to a VPN for everything"
+tr on one
+watch_wire
+is "the rest goes through WireGuard" 203.0.113.1 "$(get 203.0.116.1)"
+is "and what the server of the company wants of it, too" one "$(tr --json which 10.9.0.7 | jq -r .way.through)"
+is "until the user agrees" "10.9.0.0/16 198.51.100.0/24" "$(line '.asked.question.change.wants | join(" ")')"
+answer y
+is "with one question" null "$(line .asked.question)"
+is "the company through its own" 10.9.0.2 "$(get 10.9.0.7)"
+is "what the server leaves out stays with the other VPN" one "$(tr --json which 10.9.5.1 | jq -r .way.through)"
+is "a large file comes through" 20000000 "$(size 10.9.0.7/size/20000000)"
+stop_wire
+is "only the two servers are on the wire" 0 "$(grep -v -E '^$|> (203\.0\.115\.1\.443|203\.0\.113\.1\.51820): ' "$work/wire" | tee /dev/stderr | wc -l)"
+
+echo "== the server stalls while much is sent"
+before=$(memory)
+order stall
+home python3 -c '
+import socket, time
+out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+until = time.time() + 12
+while time.time() < until:
+    for _ in range(200): out.sendto(bytes(1200), ("10.9.0.7", 9))
+    time.sleep(0.002)'
+echo "in MB before: ${before//$'\n'/, }, after: $(memory | paste -sd,)"
+is "neither program grows by more than 32 MB" yes "$({ echo "$before"; memory; } | awk '$1 in had && $2 - had[$1] > 32 { much = 1 } { had[$1] = $2 } END { print much ? "no" : "yes" }')"
+is "the other VPN goes on" 203.0.113.1 "$(get 203.0.116.1)"
+order go
+comes_back
+is "it comes back" 10.9.0.2 "$(get 10.9.0.7)"
+tr off --all
+# The session from before signs out directly, as it was used.
+sleep 3
+
+echo "== behind another VPN"
+tr chain add both one work
+watch_wire
+tr on both < /dev/null > /dev/null 2>&1 || true
+until_it_is asks "it asks for the password" both
+answer "$password"
+until_it_is on "it is on" both
+before=$(passwords)
+is "the company is reached" 10.9.0.2 "$(get 10.9.0.7)"
+is "a large file comes through" 20000000 "$(size 10.9.0.7/size/20000000)"
+is "the rest goes directly" 192.0.2.1 "$(get 203.0.116.1)"
+is "it says why the server goes there" "one work" "$(tr --json which 203.0.115.1 | jq -r '.way.through + " " + .reason.server')"
+is "its server is asked by the first one" 1 "$(ip netns exec tr-gate ss -Htn state established | grep -c 203.0.113.1: || true)"
+ip -n tr-one link set wg0 down
+is "it stops with the first" nothing "$(get 10.9.0.7 3)"
+order cut
+sleep 25
+is "still nothing" nothing "$(get 10.9.0.7 2)"
+ip -n tr-one link set wg0 up
+comes_back
+is "it comes back" 10.9.0.2 "$(get 10.9.0.7)"
+is "without another password" "$before" "$(passwords)"
+order cut
+comes_back
+size_now=$(home cat /sys/class/net/tunnelrow0/mtu)
+order cut
+sleep 1
+comes_back
+is "the size of packets does not shrink each time" "$size_now" "$(home cat /sys/class/net/tunnelrow0/mtu)"
+tr off --all
+sleep 9
+is "switching off does not show its server either" 0 "$(seen '> 203\.0\.115\.1\.')"
+is "nor leave its program behind" 0 "$(pgrep -cf tunnelrow-openconnect || true)"
+tr on both < /dev/null > /dev/null 2>&1 || true
+until_it_is asks "it asks again" both
+answer "$password"
+until_it_is on "it is on again" both
+is "the company is reached" 10.9.0.2 "$(get 10.9.0.7)"
+kill -9 "$service"
+wait "$service" 2> /dev/null || true
+is "nothing gets out without the service" nothing "$(get 10.9.0.7 2)"
+stop_wire
+is "nobody on the way ever saw its server" 0 "$(seen '> 203\.0\.115\.1\.')"
+is "nor anything for the company" 0 "$(seen "$company")"
+sleep 9
+is "its program ends with the service" 0 "$(pgrep -cf tunnelrow-openconnect || true)"
+start
+tr off --all
+
+echo "== a program that was taken over"
+before=$(passwords)
+mv "$work/tunnelrow-openconnect" "$work/kept"
+mv "$work/tunnelrow-openconnect-tries" "$work/tunnelrow-openconnect"
+python3 -c 'import os, socket
+os.umask(0)
+ear = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+ear.bind("/tmp/ear")
+ear.recv(9)' &
+ear=$!
+tr on work --no-wait > /dev/null 2>&1
+for _ in {1..100}; do line .asked.question.certificate.subject | grep -q could && break; sleep 0.1; done
+is "there is nothing that it could do" "it could: " "$(line .asked.question.certificate.subject)"
+is "and nobody heard from it" yes "$(kill -0 "$ear" && echo yes)"
+kill "$ear"
+rm -f /tmp/ear
+tr off work
+cp "$work/kept" "$work/tunnelrow-openconnect"
+chmod 644 "$work/tunnelrow-openconnect"
+tr on work --no-wait > /dev/null 2>&1
+until_it_is ended "without its cage it does not go on"
+is "and says so" 1 "$(line .problem | grep -c 'did not get into its cage')"
+is "without a password" "$before" "$(passwords)"
+tr off work
+mv -f "$work/kept" "$work/tunnelrow-openconnect"
+
+echo "== a kept password that is refused"
+tr on work --no-wait > /dev/null 2>&1
+until_it_is asks "it asks for the password"
+answer "$password" --keep
+until_it_is on "it is on"
+tr off work
+tr on work --no-wait > /dev/null 2>&1
+until_it_is on "it is on again without a question"
+tr off work
+order "password another"
+before=$(passwords)
+tr on work --no-wait > /dev/null 2>&1
+until_it_is asks "a refused one is asked for"
+is "with the reason" 1 "$(line .asked.question.text.reason | grep -c 'refused the password' || true)"
+ip -n tr-home link set eth0 down
+sleep 2
+ip -n tr-home link set eth0 up
+ip -n tr-home route replace default via 192.0.2.254
+sleep 5
+kill -9 "$service"
+wait "$service" 2> /dev/null || true
+start
+until_it_is asks "it still asks after a change of network and a new start"
+sleep 5
+is "and it was sent once" "$((before + 1))" "$(passwords)"
+order "password $password"
+answer "$password" --keep
+until_it_is on "the right one is taken"
+tr off work
+order slow
+before=$(passwords)
+tr on work --no-wait > /dev/null 2>&1
+for _ in {1..100}; do [ "$(passwords)" = "$before" ] || break; done
+kill -9 "$service"
+wait "$service" 2> /dev/null || true
+start
+until_it_is asks "killed before the answer, it asks after a new start"
+sleep 5
+is "and does not send it again" "$((before + 1))" "$(passwords)"
+for again in {1..3}; do
+  tr off work
+  tr on work --no-wait > /dev/null 2>&1
+  until_it_is asks "switched off and on, it asks ($again)"
+done
+is "with the reason" 1 "$(line .asked.question.text.reason | grep -c 'did not answer' || true)"
+sleep 3
+is "and still has sent it once" "$((before + 1))" "$(passwords)"
+answer "$password"
+for _ in {1..50}; do [ "$(passwords)" = "$((before + 1))" ] || break; done
+order cut
+until_it_is ended "a line that breaks before the answer ends it"
+for again in {1..3}; do
+  tr on work --no-wait > /dev/null 2>&1
+  until_it_is asks "switched on again, it asks ($again)"
+  tr off work
+done
+is "and one more went out, the one that was typed" "$((before + 2))" "$(passwords)"
+order fast
+tr on work --no-wait > /dev/null 2>&1
+until_it_is asks "it asks"
+answer "$password" --keep
+until_it_is on "the right one is taken"
+tr off work
+tr on work --no-wait > /dev/null 2>&1
+until_it_is on "and used again without a question"
+
+echo "== signing in while a download still comes"
+bad=0
+for _ in {1..8}; do
+  home curl --silent --max-time 20 --output /dev/null http://10.9.0.7/size/400000000 &
+  sleep 1
+  tr off work
+  tr on work --no-wait > /dev/null 2>&1
+  for _ in {1..150}; do [ "$(line .condition)" != on ] || break; sleep 0.1; done
+  [ "$(line .condition)" = on ] || { bad=$((bad + 1)); line .problem; tr on work --no-wait > /dev/null 2>&1; }
+done
+is "it signs in every time" 0 "$bad"
+wait_for_curl() { while pgrep -x curl > /dev/null; do sleep 0.5; done; }
+wait_for_curl
+is "nothing of the download is in the log" 0 "$(grep -c -i -E '(78 ?){4}|x{4}' "$work/log" || true)"
+tr off work
+
+echo "== a certificate that an authority of this machine vouches for"
+for list in /etc/ssl/cert.pem /etc/ssl/certs/ca-certificates.crt /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem; do [ ! -e "$list" ] || break; done
+list=$(realpath "$list")
+cp -p "$list" "$work/authorities"
+tr add fortigate known --server 203.0.115.1 --user eva
+authority() { openssl req -x509 -newkey "rsa:$2" -nodes -keyout "$work/$1.key" -out "$work/$1.pem" -days 30 -subj "/CN=$1" 2> /dev/null; }
+authority strong 2048
+authority weak 1024
+cat "$work/authorities" "$work/strong.pem" "$work/weak.pem" > "$list"
+# A certificate: by which authority, for which address, for what, for how many days.
+shows() {
+  mkdir -p "$work/shows"
+  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$work/shows/key.pem" -out "$work/request" -subj /CN=gate 2> /dev/null
+  printf 'subjectAltName=IP:%s\nextendedKeyUsage=%s\n' "$2" "$3" > "$work/more"
+  openssl x509 -req -in "$work/request" -CA "$work/$1.pem" -CAkey "$work/$1.key" -CAcreateserial -days "$4" -extfile "$work/more" -out "$work/shows/cert.pem" 2> /dev/null
+  order "shows $work/shows"
+  # One for no day at all runs out meanwhile.
+  sleep 2
+  tr on known --no-wait > /dev/null 2>&1
+  until_it_is asks "it asks" known
+}
+shows strong 203.0.115.1 serverAuth 30
+is "nothing about a certificate that is right" null "$(line .asked.question.certificate known)"
+while read -r what authority address use days problem; do
+  tr off known
+  shows "$authority" "$address" "$use" "$days"
+  is "about one $what" 1 "$(line .asked.question.certificate.problem known | grep -c "$problem" || true)"
+done << 'END'
+for_another_address strong 203.0.115.9 serverAuth 30 mismatch
+by_an_authority_with_a_short_key weak 203.0.115.1 serverAuth 30 weak
+only_for_clients strong 203.0.115.1 clientAuth 30 purpose
+that_has_run_out strong 203.0.115.1 serverAuth 0 expired
+END
+tr off known
+cat "$work/authorities" > "$list"
+same "the network is as before"
+is "no secret or name is in the log" 0 "$(grep -c -e 'right &' -e eva -e 'session[0-9]' -e corp.example -e '10\.9\.' -e '203\.0\.115' "$work/log" || true)"
+exit "$failed"
