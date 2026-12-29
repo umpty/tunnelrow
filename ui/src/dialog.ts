@@ -4,7 +4,7 @@ type Dialog<T> = {
   readonly title: string;
   readonly body: readonly Child[];
   /** What the main button does. `undefined` keeps the dialog open. */
-  readonly accept: () => T | undefined;
+  readonly accept: () => T | undefined | Promise<T | undefined>;
   readonly action: string;
   readonly kind?: 'primary' | 'danger';
   /** There is nothing to decide. */
@@ -29,6 +29,15 @@ export function ask<T>({
       action,
     );
     const cancel = button('Cancel', () => dialog.close());
+    const finish = async (): Promise<void> => {
+      send.disabled = true;
+      const accepted = await accept();
+      send.disabled = false;
+      if (accepted !== undefined && dialog.open) {
+        answer = accepted;
+        dialog.close();
+      }
+    };
     const form = el(
       'form',
       {
@@ -36,10 +45,7 @@ export function ask<T>({
         on: {
           submit: (event) => {
             event.preventDefault();
-            answer = accept();
-            if (answer !== undefined) {
-              dialog.close();
-            }
+            void finish();
           },
         },
       },
@@ -83,10 +89,7 @@ export type Choice = {
 };
 
 /** A menu at the pointer or under a button. */
-export function menu(
-  at: { readonly x: number; readonly y: number },
-  choices: readonly Choice[],
-): void {
+function menu(at: { readonly x: number; readonly y: number }, choices: readonly Choice[]): void {
   const before = document.activeElement;
   const items = choices.map((choice) =>
     el(
@@ -152,4 +155,9 @@ export function menu(
   list.style.left = `${Math.max(0, Math.min(at.x, innerWidth - width))}px`;
   list.style.top = `${Math.max(0, Math.min(at.y, innerHeight - height))}px`;
   items.find((item) => !item.disabled)?.focus();
+}
+
+export function under(element: Element, choices: readonly Choice[]): void {
+  const { left, bottom } = element.getBoundingClientRect();
+  menu({ x: left, y: bottom }, choices);
 }

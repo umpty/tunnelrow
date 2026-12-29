@@ -221,7 +221,10 @@ impl Service {
             ipsec.beside = taken;
             if taken && !ipsec.warned {
                 ipsec.warned = true;
-                threads::log(&format!("{name}: {}", crate::print::words(Warning::Beside)));
+                threads::log(&format!(
+                    "{name}: {}",
+                    crate::print::words(&Warning::Beside)
+                ));
             }
             if std::mem::replace(&mut ipsec.alone, alone) != alone
                 && let Some(apart) = apart

@@ -91,8 +91,9 @@ fn guard(guard: Option<Guard>) -> &'static str {
     }
 }
 
-pub(crate) fn words(warning: Warning) -> &'static str {
-    match warning {
+pub(crate) fn words(warning: &Warning) -> String {
+    let words = match warning {
+        Warning::Other(text) => return shown(text),
         Warning::Weak => "weak: it uses ciphers that can be broken",
         Warning::Unproven => {
             "its server did not prove that it knows the password, so whoever has the shared secret can pretend to be it"
@@ -103,7 +104,8 @@ pub(crate) fn words(warning: Warning) -> &'static str {
         Warning::SamePort => {
             "another program on this machine uses IPsec too, such as the VPN of the system, and the server of this VPN only takes the port that both of them use. If it goes to the same server, one of the two stops. Stop that program, and this VPN comes back by itself"
         }
-    }
+    };
+    words.to_owned()
 }
 
 fn row(text: &mut String, line: &Line, width: usize) {
@@ -146,7 +148,7 @@ fn row(text: &mut String, line: &Line, width: usize) {
         );
     }
     for warning in &line.warnings {
-        let words = words(*warning);
+        let words = words(warning);
         let _ = write!(text, "\n{:width$}  {words}", "");
     }
     if let Some(asked) = &line.asked {
@@ -225,7 +227,7 @@ impl Printer {
         for line in &status.lines {
             for warning in [Warning::Beside, Warning::SamePort] {
                 if line.warnings.contains(&warning) {
-                    complain(&format!("{}: {}", line.name, words(warning)));
+                    complain(&format!("{}: {}", line.name, words(&warning)));
                 }
             }
         }

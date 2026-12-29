@@ -49,7 +49,7 @@ test('says what is wrong with a VPN in words', async ({ page }) => {
 test('offers the service when it is not there', async ({ page }) => {
   await open(page, 'missing');
   await expect(page.getByText('The service does not run')).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Import' })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Add VPN' })).toBeDisabled();
   await page.getByRole('button', { name: 'Install service' }).click();
   await expect(page.getByRole('switch', { name: 'work' })).toBeVisible();
 });
@@ -225,4 +225,73 @@ test('opens the internet when the service is dead and holds it', async ({ page }
   await page.getByRole('button', { name: 'Open the internet again' }).click();
   await expect(page.getByRole('button', { name: 'Install service' })).toBeVisible();
   expect(await asked(page)).toEqual([['open-internet', {}]]);
+});
+
+test('a red line goes when it is not true any more', async ({ page }) => {
+  await open(page);
+  const top = page.locator('.notes');
+  const refuse = (what: Record<string, string>): Promise<void> =>
+    page.evaluate((said) => Object.assign(Object(window).made.state.refuse, said), what);
+  await refuse({ settings: 'the service does not answer' });
+  await expect(top).toHaveText('the service does not answer');
+  await expect(top).toBeEmpty();
+
+  const flip = page.getByRole('switch');
+  await refuse({ off: 'it cannot be switched off' });
+  await flip.click();
+  await expect(top).toHaveText('it cannot be switched off');
+  await page.waitForTimeout(2500);
+  await expect(top).toHaveText('it cannot be switched off');
+  await page.getByRole('button', { name: /^nl-ams/ }).click();
+  await expect(top).toBeEmpty();
+
+  await page.getByRole('button', { name: /^work/ }).click();
+  await refuse({ off: 'it cannot be switched off' });
+  await flip.click();
+  await expect(top).toHaveText('it cannot be switched off');
+  await page.evaluate(() => Object.assign(Object(window).made.lines[0], { condition: 'lost' }));
+  await expect(top).toBeEmpty();
+});
+
+test('a refused installation is forgotten once the service is there', async ({ page }) => {
+  await open(page, 'missing');
+  await page.evaluate(() =>
+    Object.assign(Object(window).made.state.refuse, { install: 'the service was not installed' }),
+  );
+  await page.getByRole('button', { name: 'Install service' }).click();
+  await expect(page.locator('.notes')).toContainText('the service was not installed');
+  await page.evaluate(() => Object.assign(Object(window).made.state, { missing: false }));
+  await expect(page.locator('.notes')).toBeEmpty();
+});
+
+test('the switch keeps its form next to a long name', async ({ page }) => {
+  await open(page);
+  await page.evaluate(() => {
+    const { lines } = Object(window).made;
+    Object.assign(lines[0], { name: 'n'.repeat(60) });
+    Object.assign(lines[1], { name: 'm'.repeat(60) });
+  });
+  const look = (): Promise<unknown> =>
+    page.getByRole('switch').evaluate((element) => {
+      const { width } = element.getBoundingClientRect();
+      const knob = getComputedStyle(element, '::after');
+      return { width, isFilled: knob.backgroundColor !== 'rgba(0, 0, 0, 0)', at: knob.transform };
+    });
+  const go = (width: number, name: string): Promise<unknown> =>
+    width > 640
+      ? page.getByRole('button', { name: new RegExp(`^${name}`) }).click()
+      : page.getByLabel('Show').selectOption(name);
+  for (const width of [860, 390]) {
+    await page.setViewportSize({ width, height: 568 });
+    await go(width, 'n'.repeat(60));
+    await expect(page.getByRole('switch')).toBeChecked();
+    await page.waitForTimeout(300);
+    const on = await look();
+    expect(on).toMatchObject({ width: 36, isFilled: true });
+    await go(width, 'm'.repeat(60));
+    await expect(page.getByRole('switch')).not.toBeChecked();
+    // Not only another colour: another place, and a ring in place of a disc.
+    expect(await look()).toMatchObject({ width: 36, isFilled: false, at: 'none' });
+    expect(on).not.toMatchObject({ at: 'none' });
+  }
 });

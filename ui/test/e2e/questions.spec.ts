@@ -8,6 +8,7 @@ test('asks for a password once and keeps it only when told to', async ({ page })
   await expect(dialog).toContainText('eva');
   await expect(dialog).toContainText('the server did not take the password');
   await accessible(page);
+  await expect(page.getByLabel('Password')).toHaveAttribute('type', 'password');
   await page.getByLabel('Password').fill('secret');
   await page.keyboard.press('Enter');
   await expect(dialog).toBeHidden();

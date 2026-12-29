@@ -18,16 +18,13 @@ use anyhow::{Context, bail, ensure};
 use clap::{CommandFactory, Parser};
 use options::{AddKind, ChainOrder, Command, GuardChoice, Options, RuleOrder, ServiceOrder};
 use print::Printer;
-use std::collections::BTreeMap;
 use std::io::IsTerminal;
-use std::net::{IpAddr, SocketAddr};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
+use tunnelrow_client::add::Office;
 use tunnelrow_client::bring::{Wish, bring};
 use tunnelrow_client::{files, service as client};
 use tunnelrow_core::control::{Condition, Line, Reply, Request};
-use tunnelrow_core::l2tp::L2tp;
-use tunnelrow_core::profile::{Endpoint, Kind, Offer, Profile, Secrets};
 use tunnelrow_core::settings::{Chain, Guard, Otherwise, Rule, Target, What};
 use tunnelrow_core::text::{Name, shown};
 
@@ -164,30 +161,16 @@ fn add(kind: AddKind) -> anyhow::Result<()> {
         group,
         replace,
     } = kind;
-    let server = match server.parse::<IpAddr>() {
-        Ok(address) => SocketAddr::new(address, 500).to_string(),
-        Err(_) => format!("{server}:500"),
-    };
-    let server = Endpoint::try_from(server)
-        .map_err(|_| anyhow::anyhow!("the server is a name or an address, without a port"))?;
-    let kind = Kind::L2tp(L2tp {
+    let office = Office {
         server,
         user,
+        networks,
+        domains,
         local_name,
         old_ciphers,
         plain_password,
-    });
-    let offer = Offer {
-        networks,
-        domains,
-        ..Offer::default()
     };
-    let profile = Profile::new(name, group, offer, kind)?;
-    client::order(&Request::Add {
-        profile: Box::new(profile),
-        secrets: Secrets::Texts(BTreeMap::new()),
-        replace,
-    })
+    client::order(&office.named(name, group, replace)?)
 }
 
 fn rule(order: RuleOrder, printer: &mut Printer) -> anyhow::Result<()> {

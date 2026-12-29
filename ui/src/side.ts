@@ -1,4 +1,6 @@
+import { adding } from './add.ts';
 import { type Desk, isSame, named, type Page } from './desk.ts';
+import { under } from './dialog.ts';
 import { button, el } from './dom.ts';
 import { groups, isBroken, state } from './model.ts';
 
@@ -35,8 +37,11 @@ export function side(desk: Desk, now: Page): HTMLElement {
   const lines = desk.status()?.lines ?? [];
   const count = desk.kept()?.settings.rules.length ?? 0;
   const take = named(
-    button('Import', desk.bring, { icon: 'add', isOff: !desk.status() }),
-    'import',
+    button('Add VPN', () => under(take, [{ name: 'File', choose: desk.bring }, ...adding(desk)]), {
+      icon: 'add',
+      isOff: !desk.status(),
+    }),
+    'add',
   );
   return el(
     'div',

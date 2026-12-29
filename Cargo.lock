@@ -4516,6 +4516,7 @@ name = "tunnelrow-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ipnet",
  "serde",
  "serde_json",
  "tempfile",

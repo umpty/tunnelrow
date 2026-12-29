@@ -1,3 +1,4 @@
+import { adding } from './add.ts';
 import { core, type Kept, type News, type Outcome } from './core.ts';
 import { type Desk, isSame, named, type Page } from './desk.ts';
 import { type Detail, detail } from './detail.ts';
@@ -15,7 +16,10 @@ let page: Page = 'rules';
 let isChosen = false;
 let news: News | undefined;
 let kept: Kept | undefined;
-let trouble: string | undefined;
+/** What went wrong at the last look. */
+let missed: string | undefined;
+/** What went wrong with something that somebody did, and how things were then. */
+let trouble: { readonly text: string; readonly at: string } | undefined;
 let shown = '';
 let open: Detail | undefined;
 let put: number | undefined;
@@ -27,22 +31,40 @@ const body = el('main', { class: 'page' });
 const desk: Desk = {
   act: async (work) => {
     trouble = undefined;
+    let failed: string | undefined;
     try {
       await work();
     } catch (error) {
-      trouble = error instanceof Error ? error.message : String(error);
+      failed = said(error);
     }
     await refresh(true);
+    if (failed !== undefined) {
+      trouble = { text: failed, at: moment() };
+      draw(true);
+    }
   },
   status: () => news?.status ?? null,
   kept: () => kept,
   bring: () => void bring(() => core.choose()),
+  kinds: () => news?.kinds ?? [],
   open: (next) => {
     page = next;
     isChosen = true;
+    trouble = undefined;
     draw(true);
   },
 };
+
+function said(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** The service, and the VPN that somebody looks at. When these change, what went wrong before is over. */
+function moment(): string {
+  const here = page === 'rules' ? undefined : page.name;
+  const line = news?.status?.lines.find((other) => other.name === here);
+  return JSON.stringify([news?.status === null, news?.held, line?.name, line?.condition]);
+}
 
 async function bring(work: () => Promise<readonly Outcome[]>): Promise<void> {
   await desk.act(async () => {
@@ -109,6 +131,7 @@ function empty(): HTMLElement {
     el('h1', {}, 'No VPN yet'),
     el('p', { class: 'muted' }, 'Drop or paste a .conf or .ovpn file, a folder or a zip'),
     named(button('Import file', desk.bring, { kind: 'primary', icon: 'add' }), 'first'),
+    ...adding(desk).map((kind) => named(button(kind.name, kind.choose), `first ${kind.name}`)),
   );
 }
 
@@ -137,7 +160,13 @@ function content(): HTMLElement | undefined {
 /** Everything but the numbers, which change all the time. */
 function shape(): string {
   const lines = news?.status?.lines.map((line) => ({ ...line, received: 0, sent: 0, since: 0 }));
-  return JSON.stringify([page, { ...news, status: { ...news?.status, lines } }, kept, trouble]);
+  return JSON.stringify([
+    page,
+    { ...news, status: { ...news?.status, lines } },
+    kept,
+    missed,
+    trouble,
+  ]);
 }
 
 /** Whether somebody is typing, which a look at the service must not disturb. */
@@ -165,7 +194,10 @@ function draw(isAsked: boolean): void {
   const before = document.activeElement;
   const focused = before instanceof HTMLElement ? before.dataset['name'] : undefined;
   const list = notes(news);
-  const all = trouble === undefined ? list : [{ text: trouble, isTrouble: true }, ...list];
+  const first = [missed, trouble?.text].flatMap((what) =>
+    what === undefined ? [] : [{ text: what, isTrouble: true }],
+  );
+  const all = [...first, ...list];
   fill(top, ...all.map(note));
   fill(body, content());
   fill(left, side(desk, page), picker());
@@ -197,8 +229,12 @@ async function refresh(isAsked = false): Promise<void> {
       page = { name: first.name };
     }
     kept = news.status === null ? undefined : await core.settings();
+    missed = undefined;
   } catch (error) {
-    trouble = String(error);
+    missed = said(error);
+  }
+  if (trouble && trouble.at !== moment()) {
+    trouble = undefined;
   }
   draw(isAsked);
   question();
