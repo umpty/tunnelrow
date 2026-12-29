@@ -125,12 +125,21 @@ pub struct Client {
     check: bool,
     weak: bool,
     leaving: Option<Leaving>,
-    /// The server takes nothing but the usual port.
-    strict: bool,
+    usual: Usual,
     /// How often the server fell silent after our proof since it worked.
     secrets: u32,
     /// How often it came up since then.
     ups: (Instant, u32),
+}
+
+/// When an attempt starts with the usual port.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Usual {
+    Never,
+    /// The server refused another one, and maybe because of the port.
+    Once,
+    /// It worked there after another one did not.
+    Always,
 }
 
 /// How far a goodbye is.
@@ -179,10 +188,10 @@ fn any_port() -> u16 {
 }
 
 impl Attempt {
-    fn new(config: &Config, strict: bool, now: Instant, steps: &mut Vec<Step>) -> Self {
+    fn new(config: &Config, usual: bool, now: Instant, steps: &mut Vec<Step>) -> Self {
         let mut said = Vec::new();
         let (alone, weak) = (config.alone, config.weak);
-        let port = if alone && strict { PORT } else { any_port() };
+        let port = if alone && usual { PORT } else { any_port() };
         let config = ikev1::Config {
             server: config.server,
             local: config.local,
@@ -273,7 +282,7 @@ impl Client {
             check: false,
             weak: false,
             leaving: None,
-            strict: false,
+            usual: Usual::Never,
             secrets: 0,
             ups: (now, 0),
         }
@@ -350,7 +359,11 @@ impl Client {
                 attempt.shift(now, &mut steps);
             }
             None if !refused && now >= self.again => {
-                self.attempt = Some(Attempt::new(&self.config, self.strict, now, &mut steps));
+                let usual = self.usual != Usual::Never;
+                if self.usual == Usual::Once {
+                    self.usual = Usual::Never;
+                }
+                self.attempt = Some(Attempt::new(&self.config, usual, now, &mut steps));
             }
             None => {}
         }
@@ -367,6 +380,22 @@ impl Client {
     /// The machine slept or something else is new: finds out soon whether the connection still stands.
     pub fn renew(&mut self) {
         self.check = true;
+    }
+
+    /// Whether we may use the usual port, see [`Config::alone`]. A connection that has it keeps it. Either way it is
+    /// looked at whether it still stands, and one that waits does not wait any longer.
+    pub fn set_alone(&mut self, alone: bool) {
+        self.check |= self.config.alone != alone;
+        self.config.alone = alone;
+        if let Some(attempt) = &mut self.attempt {
+            attempt.alone = alone;
+        }
+    }
+
+    /// True when it is connected through the usual port.
+    pub fn is_usual(&self) -> bool {
+        let is_usual = |attempt: &Attempt| attempt.port == PORT;
+        matches!(self.state, State::Up(_)) && self.attempt.as_ref().is_some_and(is_usual)
     }
 
     fn look(&mut self, now: Instant, steps: &mut Vec<Step>) {
@@ -437,7 +466,11 @@ impl Client {
                         return self.broken(Fault::Restless, now, out);
                     }
                     self.config.proven = true;
-                    self.strict = attempt.port == PORT;
+                    self.usual = if attempt.port == PORT {
+                        Usual::Always
+                    } else {
+                        Usual::Never
+                    };
                     self.secrets = 0;
                     self.weak = attempt.ipsec.weak();
                     self.pause = FIRST_PAUSE;
@@ -464,12 +497,12 @@ impl Client {
                 Some(Step::Ppp(ppp::Event::Down(fault))) => return self.broken(fault, now, out),
                 None => match attempt.ipsec.state() {
                     // Not every server takes our port, which says nothing about the secret or the ciphers.
-                    ipsec::State::Down(_)
+                    ipsec::State::Down(fault)
                         if attempt.port != PORT
                             && attempt.tunnel.is_none()
                             && attempt.ipsec.server().is_some() =>
                     {
-                        return self.not_ours(now, out);
+                        return self.not_ours(&fault, now, out);
                     }
                     ipsec::State::Down(fault) => return self.broken(fault.into(), now, out),
                     ipsec::State::Up if attempt.tunnel.is_none() => {
@@ -485,13 +518,17 @@ impl Client {
     }
 
     /// The server does not take our port: goes on with the usual one at once, when nobody else here can have that.
-    fn not_ours(&mut self, now: Instant, out: &mut Vec<Output>) {
+    fn not_ours(&mut self, fault: &ipsec::Fault, now: Instant, out: &mut Vec<Output>) {
         if !self.config.alone {
-            self.broken(Fault::Taken, now, out);
-        } else if self.strict {
+            let fault = match fault {
+                ipsec::Fault::Ciphers => Fault::CiphersOrTaken,
+                _ => Fault::Taken,
+            };
+            self.broken(fault, now, out);
+        } else if self.attempt.as_ref().is_some_and(|attempt| attempt.moved) {
             self.broken(Fault::Silent, now, out);
         } else {
-            self.strict = true;
+            self.usual = Usual::Once;
             self.goodbye(now, out);
             self.again = now;
         }

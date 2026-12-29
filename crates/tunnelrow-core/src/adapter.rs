@@ -69,6 +69,12 @@ pub trait Adapter: Send {
     fn unproven(&self) -> bool {
         false
     }
+    /// True when it is connected through the one port that another program would use as well.
+    fn is_usual(&self) -> bool {
+        false
+    }
+    /// Whether nobody else on this machine uses that port.
+    fn set_alone(&mut self, _: bool) {}
     fn health(&self, now: Instant) -> Health;
     /// The servers it sends datagrams to. Empty for a kind with a driver.
     fn servers(&self) -> Vec<SocketAddr>;

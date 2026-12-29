@@ -91,7 +91,7 @@ fn guard(guard: Option<Guard>) -> &'static str {
     }
 }
 
-fn words(warning: Warning) -> &'static str {
+pub(crate) fn words(warning: Warning) -> &'static str {
     match warning {
         Warning::Weak => "weak: it uses ciphers that can be broken",
         Warning::Unproven => {
@@ -99,6 +99,9 @@ fn words(warning: Warning) -> &'static str {
         }
         Warning::Beside => {
             "another program on this machine uses IPsec too, such as the VPN of the system. Many servers allow one connection for each user: if it goes to the same server, one of the two can be ended or refused"
+        }
+        Warning::SamePort => {
+            "another program on this machine uses IPsec too, such as the VPN of the system, and the server of this VPN only takes the port that both of them use. If it goes to the same server, one of the two stops. Stop that program, and this VPN comes back by itself"
         }
     }
 }
@@ -220,8 +223,10 @@ impl Printer {
             complain("another program took the guard away in the meantime. It was put back");
         }
         for line in &status.lines {
-            if line.warnings.contains(&Warning::Beside) {
-                complain(&format!("{}: {}", line.name, words(Warning::Beside)));
+            for warning in [Warning::Beside, Warning::SamePort] {
+                if line.warnings.contains(&warning) {
+                    complain(&format!("{}: {}", line.name, words(warning)));
+                }
             }
         }
         for line in status.lines.iter().filter(|line| line.unasked) {

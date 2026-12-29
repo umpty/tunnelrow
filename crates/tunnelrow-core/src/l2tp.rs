@@ -357,6 +357,17 @@ impl Adapter for Device {
         matches!(state, Some(Stage::Up(given)) if !given.mutual)
     }
 
+    fn is_usual(&self) -> bool {
+        self.client.as_ref().is_some_and(Client::is_usual)
+    }
+
+    fn set_alone(&mut self, alone: bool) {
+        self.alone = alone;
+        if let Some(client) = &mut self.client {
+            client.set_alone(alone);
+        }
+    }
+
     fn servers(&self) -> Vec<SocketAddr> {
         [START, SHARED]
             .map(|port| SocketAddr::new(self.server, port))

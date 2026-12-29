@@ -196,13 +196,21 @@ impl Service {
     fn warnings<'a>(&self, hops: impl Iterator<Item = &'a Name>) -> Vec<Warning> {
         let nodes: Vec<_> = hops.filter_map(|hop| self.nodes.get(hop)).collect();
         let ids: Vec<_> = nodes.iter().filter_map(|node| node.id).collect();
+        let beside: Vec<_> = nodes
+            .iter()
+            .filter(|node| !node.ended && node.ipsec.as_ref().is_some_and(|ipsec| ipsec.beside))
+            .collect();
+        let is_shared = beside
+            .iter()
+            .any(|node| node.id.is_some_and(|id| self.engine.is_usual(id)));
         let all = [
             (ids.iter().any(|id| self.engine.weak(*id)), Warning::Weak),
             (
                 ids.iter().any(|id| self.engine.unproven(*id)),
                 Warning::Unproven,
             ),
-            (nodes.iter().any(|node| node.beside), Warning::Beside),
+            (!beside.is_empty() && !is_shared, Warning::Beside),
+            (is_shared, Warning::SamePort),
         ];
         all.into_iter()
             .filter_map(|(is_so, warning)| is_so.then_some(warning))
