@@ -4,6 +4,8 @@
 mod driver;
 #[cfg(unix)]
 mod process;
+#[cfg(any(unix, test))]
+mod tells;
 #[cfg(unix)]
 mod turns;
 #[cfg(any(unix, test))]

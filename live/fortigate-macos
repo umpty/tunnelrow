@@ -248,13 +248,29 @@ tr off --all
 sleep 2
 is "it signs out" "$((${before% *} + 1)) $((${before#* } - 1))" "$(gate | awk '{ print $9, $5 }')"
 
+echo "== signing in while a download still comes"
+tr on work --no-wait > /dev/null 2>&1
+until_it_is on "it is on"
+bad=0
+for _ in {1..5}; do
+  curl --silent --max-time 15 --output /dev/null http://10.9.0.7/size/400000000 &
+  sleep 1
+  tr off work
+  tr on work --no-wait > /dev/null 2>&1
+  for _ in {1..200}; do [ "$(line condition)" != on ] || break; sleep 0.1; done
+  [ "$(line condition)" = on ] || { bad=$((bad + 1)); line problem; }
+done
+is "it signs in every time" 0 "$bad"
+tr off work
+sleep 3
+
 echo "== a program that was taken over"
 sudo mv "$installed-openconnect" "$installed-kept"
 sudo install -m 755 "$(dirname "$program")/tunnelrow-openconnect-tries" "$installed-openconnect"
 before=$(gate | awk '{ print $3 }')
 tr on work --no-wait > /dev/null 2>&1
-for _ in {1..100}; do line problem | grep -q could && break; sleep 0.1; done
-is "there is nothing that it could do" "the server cannot be spoken to (it could: )" "$(line problem)"
+for _ in {1..100}; do line asked.question.certificate.subject | grep -q could && break; sleep 0.1; done
+is "there is nothing that it could do" "it could: " "$(line asked.question.certificate.subject)"
 tr off work
 sudo install -m 644 /usr/bin/true "$installed-openconnect"
 tr on work --no-wait > /dev/null 2>&1
@@ -263,6 +279,7 @@ is "and has sent no password" "$before" "$(gate | awk '{ print $3 }')"
 tr off work
 sudo mv -f "$installed-kept" "$installed-openconnect"
 same "the network is as before"
+is "nothing of a download is in the log" 0 "$(sudo cat "$log" "${log%.log}.before.log" 2> /dev/null | grep -c -i -E '(78 ?){4}|x{4}')"
 is "no secret or name is in the log" 0 "$(grep -c -e 'right &' -e wrong -e eva -e 'session[0-9]' -e corp.example -e '10\.9\.' -e gate.example "$log")"
 sudo "$program" service uninstall --forget
 is "nothing of it is left" "" "$(ls -d "$installed" "$installed-openconnect" /Library/LaunchDaemons/io.github.umpty.tunnelrow.plist 2> /dev/null)"

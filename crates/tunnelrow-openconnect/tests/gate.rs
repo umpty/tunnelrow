@@ -20,7 +20,7 @@ mod gate {
     use tunnelrow_core::packet;
     use tunnelrow_core::profile::{Endpoint, FortiGate, Kind, Offer, Profile, SecretText, Secrets};
     use tunnelrow_core::text::Domain;
-    use tunnelrow_lab::gate::{Check, Client, Gate, Manner, Second, Trick};
+    use tunnelrow_lab::gate::{Check, Client, Fault, Gate, MARK, Manner, Second, Trick};
     use tunnelrow_openconnect::OpenConnect;
 
     const PATIENCE: Duration = Duration::from_secs(20);
@@ -905,5 +905,85 @@ mod gate {
         thread::sleep(Duration::from_secs(3));
         let state = setup.gate.state();
         assert_eq!((state.connections, state.goodbyes), (before, 0));
+    }
+
+    /// Whether a text holds a piece of the traffic, as it is or written in digits, in any form with or without spaces.
+    fn has_traffic(text: &str) -> bool {
+        let plain: String = text.to_lowercase();
+        let digits: String = plain.chars().filter(char::is_ascii_hexdigit).collect();
+        let pieces = MARK.as_bytes().windows(6);
+        pieces.into_iter().any(|piece| {
+            let word = String::from_utf8_lossy(piece).to_lowercase();
+            let hex = piece
+                .iter()
+                .fold(String::new(), |text, byte| format!("{text}{byte:02x}"));
+            plain.contains(&word) || digits.contains(&hex)
+        })
+    }
+
+    #[test]
+    fn traffic_is_found_in_every_form() {
+        for text in [
+            "x private-content",
+            "0000: 50 52 49 56 41 54 45 |PRIVATE|",
+            "505249564154452D43",
+        ] {
+            assert!(has_traffic(text), "{text}");
+        }
+        assert!(!has_traffic("GET https://(server)/remote/login answer 200"));
+    }
+
+    #[test]
+    #[ignore = "needs the program, see make fortigate"]
+    fn no_fault_puts_traffic_into_a_log_or_a_reason() {
+        for fault in [
+            Fault::Early(20_000),
+            Fault::Garbage,
+            Fault::WrongLength,
+            Fault::Strange,
+            Fault::Ends,
+            Fault::Page,
+            Fault::Half,
+        ] {
+            let setup = with(|manner| manner.fault = Some(fault));
+            let mut session = setup.start();
+            let own = SocketAddr::new("10.9.0.2".parse().unwrap(), 4000);
+            let to = "10.9.0.7:7".parse().unwrap();
+            let sent = packet::datagram(own, to, MARK.as_bytes()).unwrap();
+            let until = Instant::now() + Duration::from_secs(12);
+            let mut said = Vec::new();
+            while Instant::now() < until {
+                session.running.packet(&sent);
+                match session.news.recv_timeout(Duration::from_millis(200)) {
+                    Ok(News::Packet(_)) | Err(_) => {}
+                    Ok(news) => {
+                        writeln!(said, "{news:?}").unwrap();
+                        if matches!(news, News::Ended { .. }) {
+                            break;
+                        }
+                    }
+                }
+            }
+            let said = String::from_utf8(said).unwrap();
+            assert!(setup.gate.state().tunnels > 0, "{fault:?}: {said}");
+            assert!(!has_traffic(&said), "{fault:?}: {said}");
+            drop(session);
+            thread::sleep(Duration::from_secs(1));
+            let log = setup.log.lock().unwrap().clone();
+            assert!(!log.is_empty() && !has_traffic(&log), "{fault:?}: {log}");
+            assert_eq!(setup.gate.state().tried, 1, "{fault:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs the program, see make fortigate"]
+    fn data_that_comes_too_early_does_not_end_the_sign_in() {
+        // What a server still sends for a download that ran before.
+        let setup = with(|manner| manner.fault = Some(Fault::Early(6 << 20)));
+        let mut session = setup.start();
+        session.offer();
+        session.works();
+        let state = setup.gate.state();
+        assert_eq!((state.tried, state.tunnels), (1, 1));
     }
 }

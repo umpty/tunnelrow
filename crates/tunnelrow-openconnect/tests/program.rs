@@ -195,19 +195,24 @@ mod program {
 
     #[test]
     fn a_password_that_may_be_wrong_is_asked_for() {
-        let setup = Setup {
-            known: Known {
-                refused: [Purpose::Password].into(),
-                ..Known::default()
-            },
-            ..Setup::default()
-        };
-        let session = setup.start("echo ready\necho password");
-        let News::Ask(Question::Text { reason, .. }) = session.next() else {
-            panic!("no question")
-        };
-        assert!(reason.unwrap().contains("refused"));
-        assert_eq!(session.seen(), Vec::<String>::new());
+        let password = std::collections::BTreeSet::from([Purpose::Password]);
+        let nothing = std::collections::BTreeSet::new();
+        for (refused, sent) in [(&password, &nothing), (&nothing, &password)] {
+            let setup = Setup {
+                known: Known {
+                    refused: refused.clone(),
+                    sent: sent.clone(),
+                    ..Known::default()
+                },
+                ..Setup::default()
+            };
+            let session = setup.start("echo ready\necho password");
+            let News::Ask(Question::Text { reason, .. }) = session.next() else {
+                panic!("no question")
+            };
+            assert!(reason.unwrap().contains("not sent again"));
+            assert_eq!(session.seen(), Vec::<String>::new());
+        }
     }
 
     #[test]
@@ -230,9 +235,47 @@ mod program {
     }
 
     #[test]
+    fn a_password_without_an_answer_goes_out_once() {
+        // It gets the password and is gone, at every start.
+        let session = Setup::default().start(
+            "echo ready\nwhile read -r word line; do [ \"$word\" != start ] || break; done\n\
+             echo password\nread -r line\necho \"$line\" >> \"$heard\"\nexit 0",
+        );
+        assert!(matches!(session.next(), News::Lost { .. }));
+        let News::Ask(Question::Text { reason, .. }) = session.next() else {
+            panic!("no question")
+        };
+        assert!(reason.unwrap().contains("did not answer"));
+        assert_eq!(session.heard(), "answer kept\n");
+        assert_eq!(session.seen(), ["sending"]);
+    }
+
+    #[test]
+    fn nothing_that_it_says_is_in_a_log_or_a_reason() {
+        const MARK: &str = "PRIVATE-CONTENT";
+        for script in [
+            "echo ready\necho log $m",
+            "echo ready\necho log fault $m",
+            "echo ready\necho log answer $m",
+            "echo ready\necho $m",
+            "echo ready\necho detail $m\necho ended failed\nexit 0",
+            "echo ready\necho detail $m\necho ended $m\nexit 0",
+            "echo ready\necho detail $m\necho ended port\nexit 0",
+            "echo ready\necho why $m\necho detail $m\necho ended certificate\nexit 0",
+            "echo log $m\necho ready\necho nonsense",
+        ] {
+            let session = Setup::default().start(&format!("m={MARK}\n{script}"));
+            let news = session.next();
+            assert!(!format!("{news:?}").contains(MARK), "{script}: {news:?}");
+            let log = session.log.lock().unwrap().join("\n");
+            assert!(!log.contains(MARK), "{script}: {log}");
+        }
+    }
+
+    #[test]
     fn no_word_fills_the_log() {
         for script in [
-            "while echo log more; do :; done",
+            "while echo log answer 200; do :; done",
             "echo ready\nwhile echo nonsense; do :; done",
             "echo ready\nwhile echo signed-in; do :; done",
         ] {

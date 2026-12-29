@@ -63,6 +63,8 @@ A file can name several servers, also in `<connection>` blocks and with UDP and 
 
 A setting that this program does not know is named and left out. When it matters for safety, the file is refused: `tap`, a static key, compression that is not known, or a check of the server that cannot be done. Ciphers are AES in GCM or CBC and ChaCha20. TLS is 1.2 or newer, and certificates need RSA with 2048 bits or a curve, and SHA-256. [What is checked, and by which test](docs/openvpn-conformance.md) is in a table.
 
+Next to another VPN that carries everything, networks and domains that the server names wait until you agree once: `tunnelrow status` says so, and `tunnelrow answer` shows them. Until then the other VPN carries them. What the file itself names is taken without a question. After an update from a version without this question it comes once for a VPN that you had already.
+
 What an OpenVPN server says is read by a process of its own for each VPN. It runs as a user that owns nothing, without a network, files or the right to start anything, so a mistake in it does not reach your other VPNs or your machine.
 
 ### L2TP over IPsec
@@ -131,7 +133,7 @@ tunnelrow add fortigate work --server vpn.example.com --user eva
 tunnelrow on work
 ```
 
-`on` asks for what it needs: whether an unknown certificate is right, the password, a code. From a script, `tunnelrow answer work` takes one answer from standard input. An unknown certificate is shown with its SHA-256 before anything is sent, and one that changed is asked about again. On macOS the system judges it, with the authorities that you or your company added. On Linux the list of the system does, and a server that forgets to send a certificate in between is asked about too. A certificate that the system vouches for is taken without a question, also in place of one that you trusted. A password and a code are sent once. When the server refuses the password it says why and asks again, and only a wrong password is no longer kept. A kept one that got no answer, because the service or the machine stopped, is asked about too; after a refused code, and when the session of the server runs out, only `tunnelrow on work` starts again.
+`on` asks for what it needs: whether an unknown certificate is right, the password, a code. From a script, `tunnelrow answer work` takes one answer from standard input. An unknown certificate is shown with its SHA-256 before anything is sent, and one that changed is asked about again. On macOS the system judges it, with the authorities that you or your company added. On Linux the list of the system does, and a server that forgets to send a certificate in between is asked about too. A certificate that the system vouches for is taken without a question, also in place of one that you trusted. A password and a code are sent once. When the server refuses the password it asks again, and only a wrong password is no longer kept. A password that went out and got no answer is never sent again by itself, also not after `off` and `on` or a new start of the machine: it is asked for. After a refused password the reason is shown; after a refused code, and when the session of the server runs out, only `tunnelrow on work` starts again.
 
 | Option of `add fortigate` | |
 |---|---|
@@ -152,7 +154,7 @@ It works with rules, next to other VPNs and behind one, like a VPN from a file.
 - What belongs in the VPN is known once the server has said it. Before the first connection nothing is held back.
 - Whether a certificate was revoked is not asked on Linux. On macOS that is up to the system.
 - A connection that breaks before the password is tried again for some minutes. One that breaks right after it ends the VPN, because the password is not sent twice.
-- On macOS the system itself looks for cache servers of Apple under each domain of a VPN now and then, outside of it. Whoever answers questions for names there learns the domain, and no other name.
+- On a Mac [the domain of your company can be seen](#when-a-vpn-drops), as with every kind of VPN.
 - On Linux it needs a kernel from 5.9 on, which can say that the program is in its cage.
 - On Linux, names of single domains are only asked inside where systemd-resolved runs.
 
@@ -160,7 +162,7 @@ A program of its own, `tunnelrow-openconnect`, speaks the protocol. It runs as a
 
 ### When a VPN drops
 
-What belongs in a VPN that is on does not leave in another way. That holds when its server disappears, when the service crashes, stops or is updated, for IPv6 and for the DNS. The traffic waits until the VPN is back, or until you switch it off. Your own local network stays reachable. On Linux and macOS a test captures the packets on the wire for each of these.
+What belongs in a VPN that is on does not leave in another way. That holds when its server disappears, when the service crashes, stops or is updated, for IPv6 and for the DNS, with one exception on a Mac: see the domain of your company below. The traffic waits until the VPN is back, or until you switch it off. Your own local network stays reachable. On Linux and macOS a test captures the packets on the wire for each of these.
 
 The system starts the service again after a crash. When it cannot read its own files, or they are gone, it does not know what may leave: everything stays stopped, and `tunnelrow status` says why.
 
@@ -185,6 +187,8 @@ sudo tunnelrow service open
 That stops the service and switches every VPN off. `service repair` only puts the network as it was and leaves the VPNs on for later: the service stays stopped until the machine starts again or you run `service install`. Both look at the system itself, so they also work when files of tunnelrow are lost, and fail and name what is left if anything is.
 
 **The name of a VPN server can be seen** by the network that you are on. When a file names its server by a name and not by an address, somebody has to say what the address is before there is a VPN. The service asks the DNS server of your network for that one name, only while that VPN connects. No other program can use that way out.
+
+**On a Mac, the domain of your company can be seen** by whoever answers questions for names on the network that you are on. When a VPN of any kind names a domain such as `corp.example`, macOS itself now and then asks there for services under it, for example `_aaplcache._tcp.corp.example`. It does that past every VPN. The names of machines are not in it, and neither is anything that you open. The reason is that the domain also completes short names: `intranet` becomes `intranet.corp.example`. What helps is a VPN without a domain: leave `--domain` or the line out where you can, and write names in full. A choice for each VPN is [planned](https://github.com/umpty/tunnelrow/issues/27).
 
 **When the machine starts**, there is no protection until the service runs. On Linux the system waits for it before it brings up the network, when that is done by a program that keeps to `network-pre.target`, as NetworkManager and systemd-networkd do. On macOS nothing guarantees that order, so programs that start early may send something in the open.
 

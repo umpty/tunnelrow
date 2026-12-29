@@ -75,6 +75,10 @@ pub struct Known {
     /// The texts that the server refused the last time. They are not used by themselves.
     #[serde(default)]
     pub refused: std::collections::BTreeSet<Purpose>,
+    /// The texts that went out and did not work so far. Switching the VPN on again does not change that, unlike with
+    /// the refused ones: only an answer of the user that works does.
+    #[serde(default)]
+    pub sent: std::collections::BTreeSet<Purpose>,
 }
 
 /// Which text of the user is asked for. A text that is kept is found again under this name.

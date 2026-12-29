@@ -19,6 +19,8 @@ const IP: u16 = 0x0021;
 const MAGIC: u16 = 0x5050;
 const TURN: Duration = Duration::from_millis(5);
 const LARGEST: usize = 1 << 16;
+/// Stands for the traffic of the user. It is in what the server sends by itself.
+pub const MARK: &str = "PRIVATE-CONTENT-OF-THE-USER";
 
 /// How a second step is asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +47,25 @@ pub enum Trick {
     ScriptInCircles,
     EndlessHead,
     EndlessBody,
+}
+
+/// A place where the traffic of the user could get into an error. Each happens in the first tunnel only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// Packets of data before the tunnel is agreed on, so many bytes of them.
+    Early(usize),
+    /// Data in place of a packet.
+    Garbage,
+    /// A length that is not that of the packet.
+    WrongLength,
+    /// A protocol that nobody knows.
+    Strange,
+    /// The tunnel ends with a text.
+    Ends,
+    /// An answer of a web server in place of the tunnel.
+    Page,
+    /// The line breaks in the middle of a packet.
+    Half,
 }
 
 /// What the server does. A test changes it while it runs.
@@ -92,6 +113,8 @@ pub struct Manner {
     pub for_clients: bool,
     /// Why it refuses a password.
     pub refusal: &'static str,
+    /// What it does with [`MARK`] in it.
+    pub fault: Option<Fault>,
     /// Writes what it was told into its answers, where a log could hold it.
     pub repeats: bool,
 }
@@ -126,6 +149,7 @@ impl Default for Manner {
             stalled: false,
             for_clients: false,
             refusal: "sslvpn_login_permission_denied",
+            fault: None,
             repeats: false,
         }
     }
@@ -389,6 +413,54 @@ struct Talk {
     known: bool,
     waiting: Vec<u8>,
     tunnel: bool,
+    /// The line is cut after what is said now.
+    over: bool,
+}
+
+/// What a server sends in place of a tunnel, or before it, and whether the line stays.
+fn broken(fault: Fault) -> (Vec<u8>, bool) {
+    let from = SocketAddr::from(([10, 9, 0, 7], 7));
+    let to = SocketAddr::from(([10, 9, 0, 2], 4000));
+    let text = MARK.repeat(1000 / MARK.len());
+    let packet = tunnelrow_core::packet::datagram(from, to, text.as_bytes()).unwrap_or_default();
+    let begin = frame(LCP, &message(1, 1, &[]));
+    match fault {
+        Fault::Early(bytes) => {
+            let mut early = Vec::new();
+            while early.len() < bytes {
+                early.extend(frame(IP, &packet));
+            }
+            (early.into_iter().chain(begin).collect(), true)
+        }
+        Fault::Garbage => (text.into_bytes(), true),
+        Fault::WrongLength => {
+            let mut wrong = frame(IP, &packet);
+            wrong[1] = wrong[1].wrapping_add(9);
+            ([begin, wrong].concat(), true)
+        }
+        Fault::Strange => (
+            [
+                begin,
+                frame(0x4021, text.as_bytes()),
+                frame(LCP, text.as_bytes()),
+            ]
+            .concat(),
+            true,
+        ),
+        Fault::Ends => (
+            [begin, frame(LCP, &message(5, 9, text.as_bytes()))].concat(),
+            true,
+        ),
+        Fault::Page => (
+            page(
+                &format!("200 {MARK}"),
+                &format!("X: {MARK}\r\n{MARK}\r\n"),
+                &text,
+            ),
+            false,
+        ),
+        Fault::Half => ([begin, frame(IP, &packet)[..500].to_vec()].concat(), false),
+    }
 }
 
 fn was_aborted(stream: &TcpStream) -> bool {
@@ -420,6 +492,7 @@ fn talk(
         known: false,
         waiting: Vec::new(),
         tunnel: false,
+        over: false,
     };
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
@@ -564,7 +637,7 @@ impl Talk {
         let mut answer = Vec::new();
         loop {
             if self.tunnel {
-                let going = self.packets(state, &mut answer);
+                let going = !self.over && self.packets(state, &mut answer);
                 if going {
                     for packet in state.world.tick() {
                         answer.extend(frame(IP, &packet));
@@ -689,6 +762,13 @@ impl Talk {
             ("GET", "/remote/sslvpn-tunnel") if valid => {
                 self.tunnel = true;
                 state.tunnels += 1;
+                if state.tunnels == 1
+                    && let Some(fault) = state.manner.fault
+                {
+                    let (answer, stays) = broken(fault);
+                    self.over = !stays;
+                    return Some(answer);
+                }
                 frame(LCP, &message(1, 1, &[]))
             }
             ("GET", "/remote/fortisslvpn_xml" | "/remote/sslvpn-tunnel" | "/") => to_login(),

@@ -244,8 +244,8 @@ ear.bind("/tmp/ear")
 ear.recv(9)' &
 ear=$!
 tr on work --no-wait > /dev/null 2>&1
-for _ in {1..100}; do line .problem | grep -q could && break; sleep 0.1; done
-is "there is nothing that it could do" "the server cannot be spoken to (it could: )" "$(line .problem)"
+for _ in {1..100}; do line .asked.question.certificate.subject | grep -q could && break; sleep 0.1; done
+is "there is nothing that it could do" "it could: " "$(line .asked.question.certificate.subject)"
 is "and nobody heard from it" yes "$(kill -0 "$ear" && echo yes)"
 kill "$ear"
 rm -f /tmp/ear
@@ -298,7 +298,47 @@ start
 until_it_is asks "killed before the answer, it asks after a new start"
 sleep 5
 is "and does not send it again" "$((before + 1))" "$(passwords)"
+for again in {1..3}; do
+  tr off work
+  tr on work --no-wait > /dev/null 2>&1
+  until_it_is asks "switched off and on, it asks ($again)"
+done
+is "with the reason" 1 "$(line .asked.question.text.reason | grep -c 'did not answer' || true)"
+sleep 3
+is "and still has sent it once" "$((before + 1))" "$(passwords)"
+answer "$password"
+for _ in {1..50}; do [ "$(passwords)" = "$((before + 1))" ] || break; done
+order cut
+until_it_is ended "a line that breaks before the answer ends it"
+for again in {1..3}; do
+  tr on work --no-wait > /dev/null 2>&1
+  until_it_is asks "switched on again, it asks ($again)"
+  tr off work
+done
+is "and one more went out, the one that was typed" "$((before + 2))" "$(passwords)"
 order fast
+tr on work --no-wait > /dev/null 2>&1
+until_it_is asks "it asks"
+answer "$password" --keep
+until_it_is on "the right one is taken"
+tr off work
+tr on work --no-wait > /dev/null 2>&1
+until_it_is on "and used again without a question"
+
+echo "== signing in while a download still comes"
+bad=0
+for _ in {1..8}; do
+  home curl --silent --max-time 20 --output /dev/null http://10.9.0.7/size/400000000 &
+  sleep 1
+  tr off work
+  tr on work --no-wait > /dev/null 2>&1
+  for _ in {1..150}; do [ "$(line .condition)" != on ] || break; sleep 0.1; done
+  [ "$(line .condition)" = on ] || { bad=$((bad + 1)); line .problem; tr on work --no-wait > /dev/null 2>&1; }
+done
+is "it signs in every time" 0 "$bad"
+wait_for_curl() { while pgrep -x curl > /dev/null; do sleep 0.5; done; }
+wait_for_curl
+is "nothing of the download is in the log" 0 "$(grep -c -i -E '(78 ?){4}|x{4}' "$work/log" || true)"
 tr off work
 
 echo "== a certificate that an authority of this machine vouches for"

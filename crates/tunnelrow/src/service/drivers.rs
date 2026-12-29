@@ -641,6 +641,7 @@ impl Service {
             }
             News::Worked(purpose) => self.learn(name, |known| {
                 known.refused.remove(&purpose);
+                known.sent.remove(&purpose);
             }),
             News::Mutual => self.learn(name, |known| known.mutual = true),
             News::Ended { reason } => self.end(name, &reason),
@@ -652,12 +653,8 @@ impl Service {
         let Some(name) = self.turned(turn) else {
             return;
         };
-        match self
-            .store
-            .learn(&name, |known| known.refused.extend([purpose]))
-        {
-            Ok(()) => drop(reply.send(())),
-            Err(error) => self.log(&error.to_string()),
+        if let Err(error) = self.store.sending(&name, purpose, reply) {
+            self.log(&error.to_string());
         }
     }
 

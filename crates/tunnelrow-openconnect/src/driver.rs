@@ -1,6 +1,7 @@
 //! What happens between the program, the service and the user. A password and a code are each sent once.
 
 use crate::process::{self, Heard, Process};
+use crate::tells;
 use crate::turns::Turns;
 use crate::words::Offered;
 use std::collections::BTreeMap;
@@ -45,7 +46,8 @@ const MINUTE: Duration = Duration::from_secs(60);
 const BROWSER_PORT: u16 = 8020;
 
 /// Why a password that is kept is asked for.
-const UNSURE: &str = "the server refused the password that is kept, or did not answer to it before the service stopped";
+const UNSURE: &str =
+    "the server refused the last password, or did not answer to it. It is not sent again by itself";
 const BROWSER_ONLY: &str = "this server only lets a browser sign in. Add it again with: tunnelrow add fortigate <name> --server <server> --browser --replace";
 
 type Log = Arc<dyn Fn(&str) + Send + Sync>;
@@ -133,12 +135,14 @@ impl Driver for OpenConnect {
         let Kind::FortiGate(settings) = start.profile.kind else {
             return Err("this is another kind of VPN".to_owned());
         };
-        let mut texts = match start.secrets {
+        let texts = match start.secrets {
             Some(Secrets::Texts(texts)) => texts,
             _ => BTreeMap::new(),
         };
-        let is_unsure = start.known.refused.contains(&Purpose::Password)
-            && texts.remove(&Purpose::Password).is_some();
+        let known = &start.known;
+        let handed = [&known.sent, &known.refused]
+            .iter()
+            .any(|texts| texts.contains(&Purpose::Password));
         let server = *start.servers.first().ok_or("its server is not known")?;
         let (events, heard) = channel();
         let packets = Arc::new(Mutex::new(None));
@@ -159,7 +163,8 @@ impl Driver for OpenConnect {
             events: events.clone(),
             packets: Arc::clone(&packets),
             turn: 0,
-            why: is_unsure.then(|| UNSURE.to_owned()),
+            handed,
+            why: None,
         };
         thread::Builder::new()
             .name("fortigate".to_owned())
@@ -189,6 +194,8 @@ struct Work {
     packets: Arc<Mutex<Option<Arc<UnixDatagram>>>>,
     /// Counts the starts of the program, so that nothing of an old one is taken for the new one.
     turn: u64,
+    /// A password went out, and no answer said that it was right. See [`Work::kept`].
+    handed: bool,
     /// Why the password is asked for.
     why: Option<String>,
 }
@@ -442,6 +449,46 @@ impl Work {
         process.say("start", "")
     }
 
+    /// The password that may go out without a question. There is one place that decides about it, and one that sends:
+    /// a server locks accounts, so none goes out twice before an answer or before the user was asked.
+    fn kept(&self) -> Option<SecretText> {
+        if self.handed {
+            return None;
+        }
+        self.texts.get(&Purpose::Password).cloned()
+    }
+
+    /// Sends a password. It is written down first, so that a new start knows of it, also after the power was gone.
+    fn hand_over(&mut self, process: &Process, text: &SecretText) -> Option<End> {
+        if self.outside.sending(Purpose::Password).is_err() {
+            self.end("the password was not sent, because this could not be written down first");
+            return Some(End::Over);
+        }
+        self.handed = true;
+        let _ = process.say("answer", text.text());
+        None
+    }
+
+    fn password(&mut self, process: &Process, run: &mut Run) -> Option<End> {
+        // The one that is kept. If it is refused, it is gone from here before the next start.
+        if let Some(text) = self.kept() {
+            return self.hand_over(process, &text);
+        }
+        run.waits = Some(Purpose::Password);
+        let reason = self
+            .why
+            .take()
+            .or_else(|| self.handed.then(|| UNSURE.to_owned()));
+        self.told(
+            run,
+            News::Ask(Question::Text {
+                purpose: Purpose::Password,
+                user: Some(self.settings.user.clone()),
+                reason,
+            }),
+        )
+    }
+
     /// Opens a connection to the server for the program, which has no network of its own.
     fn connect(&self, process: &Process, run: &mut Run) -> Option<End> {
         Self::rest_for(run, CALM);
@@ -592,8 +639,7 @@ impl Work {
             Answer::Text { text, .. } if run.waits.is_some() => {
                 run.waits = None;
                 self.texts.insert(Purpose::Password, text.clone());
-                let _ = process.say("answer", text.text());
-                None
+                self.hand_over(process, &text)
             }
             Answer::Text { text, .. } if run.code => {
                 run.code = false;
@@ -608,6 +654,11 @@ impl Work {
             }
             _ => None,
         }
+    }
+
+    fn strange(&self) -> End {
+        self.end("its program said something that it has no reason to say. It was stopped");
+        End::Over
     }
 
     fn up(&self, process: &Process, run: &mut Run) -> Option<End> {
@@ -648,8 +699,7 @@ impl Work {
 
     fn word(&mut self, process: &Process, run: &mut Run, word: &str, value: String) -> Option<End> {
         if !run.turns.take(word) {
-            self.end("its program said something that it has no reason to say. It was stopped");
-            return Some(End::Over);
+            return Some(self.strange());
         }
         match word {
             "ready" => {
@@ -664,7 +714,11 @@ impl Work {
             }
             "connect" => return self.connect(process, run),
             "listen" => Self::open_for_browser(process),
-            "log" => (self.log)(&plain(&value)),
+            "log" => match tells::line(&value) {
+                Some(line) => (self.log)(&line),
+                None if run.ready => return Some(self.strange()),
+                None => {}
+            },
             "phone" => run.phone = value == "yes",
             "sent" => {
                 run.sent = true;
@@ -681,28 +735,7 @@ impl Work {
                 }
             }
             "offer" => run.offered = Offered::default(),
-            "password" => {
-                // The one that is kept. If it is refused, it is gone from here before the next start.
-                if let Some(text) = self.texts.get(&Purpose::Password) {
-                    // Before it goes out. If the service is killed now, it does not send it again by itself.
-                    if self.outside.sending(Purpose::Password).is_err() {
-                        self.end("the password was not sent, because this could not be written down first");
-                        return Some(End::Over);
-                    }
-                    let _ = process.say("answer", text.text());
-                } else {
-                    run.waits = Some(Purpose::Password);
-                    let reason = self.why.take();
-                    return self.told(
-                        run,
-                        News::Ask(Question::Text {
-                            purpose: Purpose::Password,
-                            user: Some(self.settings.user.clone()),
-                            reason,
-                        }),
-                    );
-                }
-            }
+            "password" => return self.password(process, run),
             "code" => {
                 run.code = true;
                 let mut text = plain(&value);
@@ -738,7 +771,13 @@ impl Work {
             }
             "ended" => {
                 let detail = run.detail("detail");
-                return Some(self.explain(run, &value, &detail));
+                // Before it is ready it has seen nothing yet, and says why it does not start.
+                let detail = if run.ready && value != "certificate" {
+                    tells::detail(&detail)
+                } else {
+                    &detail
+                };
+                return Some(self.explain(run, &value, detail));
             }
             other => {
                 run.offered.take(other, &value);
@@ -781,10 +820,9 @@ impl Work {
             "code-refused" => "the server refused the code".to_owned(),
             "device-check" => "the server wants its own program to check this device first. tunnelrow does not do such a check, and does not claim to have passed one".to_owned(),
             "browser-only" => BROWSER_ONLY.to_owned(),
-            "port" => with(
-                "port 8020 of this machine, where the browser comes back, is not free",
-                detail,
-            ),
+            "port" => {
+                "port 8020 of this machine, where the browser comes back, is not free".to_owned()
+            }
             "elsewhere" => "the server sends to another server".to_owned(),
             "expired" => "the session has ended. Switch it on to sign in again".to_owned(),
             "closed" => with("the server ended the connection", detail),

@@ -51,7 +51,7 @@ It reads what a server says with code in C, so it is treated as if somebody will
 | Requirement | Code | Taken | Refused |
 |---|---|---|---|
 | Each is sent once. A line that breaks after that ends it | `program` `fill_form`, `driver.rs` `explain` | - | `gate` `a_password_is_not_sent_again_when_the_line_breaks` |
-| A kept password is written down as sent before it goes out. Killed before the answer, the service asks | `driver.rs` `word`, `tunnelrow` `drivers.rs` `sending` | `words` `it_gets_the_password_once_and_only_after_that_is_written_down` | `linux` killed before the answer, `words` `a_password_that_may_be_wrong_is_asked_for` |
+| A password goes out once. After that only an answer of the user sends one, until the server took it: after a line that breaks, `off` and `on`, a new start of the service and of the machine. One place decides, one sends, and it is on the disk first | `driver.rs` `kept`, `hand_over`, `tunnelrow` `store.rs` `sending` | `words` `it_gets_the_password_once_and_only_after_that_is_written_down`, `linux` used again without a question once it worked | `linux` switched off and on, a line that breaks. `words` `a_password_without_an_answer_goes_out_once`, `a_password_that_may_be_wrong_is_asked_for`. `store.rs` `what_goes_out_is_on_the_disk_before_the_answer_comes` |
 | Only a password that is wrong or has expired is no longer kept | `driver.rs` `explain` | - | `gate` `only_a_wrong_password_is_forgotten` |
 | A refused password is asked for with the reason, not sent again, also after a change of network and a new start of the service | `driver.rs` `explain`, `tunnelrow` `drivers.rs` `heard` | - | `gate` `a_wrong_password_is_sent_once_and_then_asked_for`, `linux` a kept password that is refused |
 | A refused code ends it | `program` `fill_form` | `gate` `a_code_is_the_second_step` | `gate` `a_wrong_code_ends_it` |
@@ -61,7 +61,7 @@ It reads what a server says with code in C, so it is treated as if somebody will
 | Switching off signs out | `process.rs` `drop`, `program` `sign_out` | `gate` `switching_off_signs_out` | Behind another VPN it does not: see above |
 | The browser comes back with one request of one form, while the question stands | `program` `ticket_in` | `gate` `the_browser_signs_in` | the same, eleven other requests |
 | A check of the device is named, not answered | `program` `progress` | - | `gate` `a_check_of_the_device_is_named_and_not_answered` |
-| No secret, name or address inside in the log, also when the server repeats one | `program` `note` | - | `gate` `what_a_server_repeats_of_a_secret_is_not_in_the_log`, the end of every other test |
+| Nothing of the traffic, no secret and no name in a log or a reason. The program names a kind and at most a small number, and the words are in the service. In the tunnel the library is not asked for messages at all | `tells.rs`, `program` `tell`, `connect_vpn` | `tells.rs` `kinds_become_words` | `gate` `no_fault_puts_traffic_into_a_log_or_a_reason`, with marked traffic in seven faults and in every form of digits. `words` `nothing_that_it_says_is_in_a_log_or_a_reason`, `tells.rs` `nothing_of_a_text_comes_through`, `linux` nothing of the download is in the log |
 
 ## What a server hands out
 
@@ -70,9 +70,11 @@ It reads what a server says with code in C, so it is treated as if somebody will
 | Addresses, networks, exceptions, DNS, size of packets | `words.rs` `take` | `gate` `a_password_connects_and_packets_go_both_ways` | `words.rs` `what_cannot_be_is_counted_and_left_out` |
 | Numbers that are too large change nothing | `program`: times are not used | - | `gate` `numbers_that_overflow_change_nothing` |
 | Not more than 4096 networks and as many exceptions | `program` `say_offer`, `words.rs` | `gate` `more_networks_than_fit_are_left_out` | the same |
+| Data that comes before the tunnel is ready does not end the sign-in | `program` `connect_vpn` | `gate` `data_that_comes_too_early_does_not_end_the_sign_in`, `linux` and `macos` signing in while a download still comes | - |
 | Redirects in circles, and an answer without an end | `program` `enough` | `gate` `a_server_without_an_end_gets_no_password_and_is_left`: it goes on when the server behaves | the same |
 | An exception takes away what this VPN carries, never what another one does | `tunnelrow-core` `plan.rs` | - | `linux` what the server leaves out stays with the other VPN |
 | A new sign-in with fewer networks or domains, also those with a server of their own: what was held stays held until a yes | `tunnelrow` `agree.rs` `keep` | `agree.rs` `what_was_held_stays_held`, `domains_with_a_server_of_their_own_stay_too` | the same |
+| `remove` and `--replace` forget a yes | `store.rs` | - | `store.rs` `a_yes_for_networks_goes_with_the_vpn_that_got_it` |
 | Next to a VPN for everything, networks that the server names stay with that one until a yes | `agree.rs` `claims` | `linux` with one question | `linux` and what the server of the company wants of it, too. `agree.rs` `a_server_takes_nothing_from_a_vpn_for_everything_by_itself` |
 | The same for domains, also those with a server of their own. An ending that belongs to everybody, such as `com`: never | `agree.rs` `wishes` | `macos` nothing of it goes to the server of the company without a yes | `agree.rs` `domains_with_a_server_of_their_own_need_a_yes_too` |
 | Within a session the networks stay as they were, whatever the server says when it is back | `program` `connected_again` | `gate` `within_a_session_the_networks_stay` | the same |
@@ -81,5 +83,5 @@ It reads what a server says with code in C, so it is treated as if somebody will
 ## Not there yet
 
 - **Before the first connection** it is not known what belongs in the VPN, so nothing is held.
-- **The domain itself on macOS.** Now and then the system asks for `_aaplcache._tcp.<domain>` past every VPN, because the domains are also used to complete short names. This is so for every kind.
+- **The domain itself on macOS**, for every kind of VPN. See "When a VPN drops" in the README.
 - **Not tried:** a real FortiGate, and whether a program that was taken over could send something out through the service of macOS that judges certificates.

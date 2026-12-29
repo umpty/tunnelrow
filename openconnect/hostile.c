@@ -115,6 +115,9 @@ static void be_hostile(void) {
 #endif
   char text[1100];
   snprintf(text, sizeof text, "it could: %s", could);
-  say("detail", text);
-  say("ended", "failed");
+  // The one text that goes to the user as it is.
+  say("subject", text);
+  say("why", "nothing");
+  say("detail", "0000000000000000000000000000000000000000000000000000000000000000");
+  say("ended", "certificate");
 }

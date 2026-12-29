@@ -89,7 +89,8 @@ static int signed_out, sent, device_check, up, forms, codes, told_again, reached
 static int browser_page, requests;
 static size_t heard_bytes;
 static const char *ended;
-static char detail[256], last_error[200];
+static char detail[256];
+static const char *last_error = "";
 static const char *file_text;
 static int file_place = -1;
 #ifndef __APPLE__
@@ -152,86 +153,93 @@ static void say_number(const char *word, long long value) {
   say(word, text);
 }
 
-static void hide(char *text, const char *secret, const char *instead) {
-  size_t length = secret ? strlen(secret) : 0;
-  if (length < 3)
-    return;
-  for (char *at = text; (at = strstr(at, secret));) {
-    size_t new_length = strlen(instead);
-    if (new_length > length)
-      new_length = length;
-    memcpy(at, instead, new_length);
-    memmove(at + new_length, at + length, strlen(at + length) + 1);
-    at += new_length;
-  }
+// The words for a log and for a reason are with the program that started this one. Nothing of a text goes there: what
+// comes through here is the traffic of the user.
+static void tell(const char *kind, int number) {
+  char text[48];
+  snprintf(text, sizeof text, "%s %d", kind, number);
+  say("log", text);
 }
 
-// Writes over everything that looks like an address: the log does not say what is inside a network.
-static void hide_addresses(char *text) {
-  for (char *at = text; *at;) {
-    size_t length = strspn(at, "0123456789abcdefABCDEF.:");
-    size_t digits = strspn(at, "0123456789.");
-    int dots = 0, colons = 0;
-    for (size_t i = 0; i < length; i++) {
-      dots += i < digits && at[i] == '.';
-      colons += at[i] == ':';
-    }
-    int word = at > text && isalnum((unsigned char)at[-1]);
-    if (!word && (dots == 3 || colons >= 2)) {
-      size_t end = colons >= 2 ? length : digits;
-      memset(at, '*', end);
-      at += end;
-    } else {
-      at += length ? length : 1;
-    }
+static void tell_fault(const char *word) {
+  static const char *before = "";
+  // One that comes with every packet is said once.
+  if (strcmp(word, before)) {
+    char text[48];
+    snprintf(text, sizeof text, "fault %s", word);
+    say("log", text);
   }
+  before = word;
 }
 
-// What the library says apart from errors goes on only when it is known to be harmless.
-static int harmless(const char *format) {
-  static const char *const known[] = {
-      "%s https://%s",           "SSL negotiation with ",      "Connected to HTTPS on ",
-      "Got HTTP response: ",
-      "Requesting calculated MTU", "Server reports that ",     "Idle timeout is ",
-      "Received split routes",   "No split routes received",   "Retrying failed ",
-      "sleep %ds",               "Logout ",                    "Failed to connect to ",
-      "Caller paused",
+// Which fault an error of the library is, by the beginning of its unchanging part.
+static const char *fault_of(const char *format, const char *line) {
+  static const struct {
+    const char *begins, *word;
+  } known[] = {
+      {"SSL connection failure", "greeting"},
+      {"SSL certificate authentication failed", "client-refused"},
+      {"Read error on ", "line-broke"},
+      {"Write error on ", "line-broke"},
+      {"Detected dead peer", "silent"},
+      {"Failed to parse HTTP response", "not-http"},
+      {"Ignoring unknown HTTP", "not-http"},
+      {"Got unexpected HTTP", "no-tunnel"},
+      {"Received HTTP response", "no-tunnel"},
+      {"Error reading HTTP", "answer-broke"},
+      {"Error fetching ", "answer-broke"},
+      {"Error in chunked", "not-http"},
+      {"Unexpected empty response", "empty"},
+      {"Unexpected %d result", "refused-page"},
+      {"Cannot follow redirection", "redirect"},
+      {"Failed to parse redirected", "redirect"},
+      {"Failed to parse Fortinet", "bad-settings"},
+      {"Failed to find VPN options", "bad-settings"},
+      {"Fortinet server is rejecting", "session-refused"},
+      {"Cookie is no longer", "session-over"},
+      {"Logout failed", "not-signed-out"},
+      {"Server terminates", "server-ends"},
+      {"Server rejected", "address-refused"},
+      {"Reconnect failed", "no-way-back"},
+      {"Failed to reconnect", "no-way-back"},
+      {"PPP reconnect", "no-way-back"},
+      {"PPP TLS connect", "no-way-back"},
+      {"Establishing PPP", "no-tunnel"},
+      {"Failed to establish PPP", "no-tunnel"},
+      {"PPP ", "bad-tunnel"},
+      {"HDLC ", "bad-tunnel"},
+      {"Invalid PPP", "bad-tunnel"},
+      {"Invalid encapsulation", "bad-tunnel"},
+      {"Payload exceeds", "bad-tunnel"},
+      {"Unexpected pre-PPP", "bad-tunnel"},
   };
+  // The errors of OpenSSL come as a text of their own.
+  if (!strncmp(format, "%s", 2))
+    return strstr(line, "wrong version number") || strstr(line, "packet length too long") ? "not-tls"
+           : strstr(line, " alert ")                                                     ? "tls-alert"
+                                                                                         : "tls";
   for (size_t i = 0; i < sizeof known / sizeof *known; i++)
-    if (!strncmp(format, known[i], strlen(known[i])))
-      return 1;
-  return 0;
+    if (!strncmp(format, known[i].begins, strlen(known[i].begins)))
+      return known[i].word;
+  return "other";
 }
 
-static void note(const char *text, int wrong) {
-  char line[512];
-  snprintf(line, sizeof line, "%s", text);
-  // Words of the server could be anything that it was told. The library puts them in quotes, or behind the number of an
-  // answer.
-  for (char *from = strchr(line, '\''); from;) {
-    char *to = strchr(from + 1, '\'');
-    size_t length = to ? (size_t)(to - from) - 1 : strlen(from + 1);
-    memset(from + 1, '*', length);
-    from = to ? strchr(to + 1, '\'') : NULL;
-  }
-  char *answer = strstr(line, "HTTP response: HTTP/");
-  if (answer && (answer = strchr(answer + 15, ' ')))
-    answer[1 + strspn(answer + 1, "0123456789")] = 0;
-  hide(line, wanted.user, "(user)");
-  hide(line, wanted.server, "(server)");
-  for (int i = 0; i < wanted.count; i++)
-    hide(line, wanted.addresses[i], "(server)");
-  hide(line, wanted.path, "(realm)");
-  hide_addresses(line);
-  for (char *at = line; *at; at++) {
-    if (*at == '?' && at > line)
-      *at = 0;
-  }
-  line[strcspn(line, "\r\n")] = 0;
-  if (*line && wrong)
-    memcpy(last_error, line, sizeof last_error - 1);
-  if (*line)
-    say("log", line);
+// Errors that are said already, or that say nothing about this server.
+static int is_known_already(const char *format, const char *line) {
+  return strstr(format, "split-DNS") || strstr(format, "tun-connect-without-reauth") ||
+         strstr(format, "without reauthentication") || strstr(line, "TCP_NODELAY") ||
+         !strncmp(format, "Failed to open HTTPS", 20);
+}
+
+static int page_in(const char *line) {
+  static const char *const pages[] = {"/remote/login", "/remote/logincheck", "/remote/logout", "/remote/fortisslvpn",
+                                      "/remote/sslvpn-tunnel", "/remote/saml", "/remote/hostcheck"};
+  int found = 0;
+  // The longer of two that begin alike comes later.
+  for (size_t i = 0; i < sizeof pages / sizeof *pages; i++)
+    if (strstr(line, pages[i]))
+      found = (int)i + 1;
+  return found;
 }
 
 static void end_with(const char *reason, const char *more) {
@@ -379,6 +387,7 @@ static void *listen_control(void *nothing) {
       stopping = 1;
       pthread_cond_signal(&heard);
       pthread_mutex_unlock(&lock);
+      vpn->verbose = PRG_INFO;
       command(OC_CMD_CANCEL);
       // Whoever started this one ends it when signing out takes too long.
       continue;
@@ -400,7 +409,7 @@ static void *listen_control(void *nothing) {
     } else if (!strcmp(line, "listener")) {
       browsers = take_hand();
       if (browsers < 0)
-        end_with("port", value);
+        end_with("port", NULL);
     }
     pthread_cond_signal(&heard);
     pthread_mutex_unlock(&lock);
@@ -631,7 +640,7 @@ static int check_certificate(void *nothing, const char *reason) {
   int length = openconnect_get_peer_cert_DER(vpn, &der);
   refused_certificate = 1;
   if (length <= 0 || !EVP_Digest(der, (size_t)length, digest, &size, EVP_sha256(), NULL)) {
-    end_with("failed", "the certificate cannot be read");
+    end_with("failed", "no-certificate");
   } else {
     for (unsigned int i = 0; i < size; i++)
       snprintf(fingerprint + 2 * i, 3, "%02x", digest[i]);
@@ -639,14 +648,14 @@ static int check_certificate(void *nothing, const char *reason) {
       if (!strcmp(wanted.trusted[i], fingerprint))
         refused_certificate = 0;
     if (!refused_certificate && X509_cmp_current_time(X509_get0_notAfter(vpn->peer_cert)) < 0)
-      say("log", "the certificate that the user trusts has run out");
+      tell("certificate", 2);
   }
   static char answer_of_system[256];
   if (refused_certificate && *fingerprint) {
     refused_certificate = !system_trusts(answer_of_system, sizeof answer_of_system);
     reason = answer_of_system;
   }
-  say("log", refused_certificate ? "nobody vouches for the certificate" : "the certificate is trusted");
+  tell("certificate", !refused_certificate);
   if (refused_certificate && *fingerprint) {
     const unsigned char *at = der;
     X509 *certificate = d2i_X509(NULL, &at, length);
@@ -719,22 +728,32 @@ static void __attribute__((format(printf, 3, 4))) progress(void *nothing, int le
     device_check = 1;
   if (request && strstr(line, "/remote/saml"))
     browser_page = 1;
-  if (!stopping && (!up || told_again)) {
+  int dump = !strcmp(format, "%c %s\n");
+  if (!stopping) {
     requests += request;
     heard_bytes += (size_t)length;
     if (requests > MOST_REQUESTS)
-      enough("it sends in circles");
+      enough("circles");
     else if (heard_bytes > MOST_HEARD)
-      enough("it sends without an end");
+      enough("endless");
   }
-  if (level == PRG_DEBUG && !strcmp(format, "%c %s\n")) {
-    if (line[0] == '<')
+  if (dump) {
+    if (level == PRG_DEBUG && line[0] == '<')
       keep_line(line + 2);
-    else
+    else if (level == PRG_DEBUG)
       forget_body();
-  } else if (level == PRG_ERR ? !strstr(format, "split-DNS") && !strstr(line, "TCP_NODELAY") : level == PRG_INFO && harmless(format)) {
-    // That it failed is known. What failed was said before.
-    note(line, level == PRG_ERR && strncmp(format, "Failed to open HTTPS", 20));
+  } else if (level == PRG_ERR && !is_known_already(format, line)) {
+    last_error = fault_of(format, line);
+    tell_fault(last_error);
+  } else if (request) {
+    tell("request", page_in(line));
+  } else if (level == PRG_INFO && !strncmp(format, "Got HTTP response: ", 19)) {
+    const char *number = strchr(line + 19, ' ');
+    tell("answer", number ? atoi(number) : 0);
+  } else if (level == PRG_INFO && !strncmp(format, "Connected to HTTPS on ", 22)) {
+    tell("encrypted", strstr(line, "TLSv1.3") ? 13 : 12);
+  } else if (level == PRG_INFO && !strncmp(format, "Logout successful", 17)) {
+    tell("signed-out", 1);
   }
   OPENSSL_cleanse(line, (size_t)length);
   free(line);
@@ -751,7 +770,6 @@ static void word_after(const char *mark, char *word, size_t room) {
     memcpy(word, at, length);
   }
   word[length] = 0;
-  hide(word, password, "");
 }
 
 static void explain_refusal(int after_code) {
@@ -773,7 +791,7 @@ static int fill_form(void *nothing, struct oc_auth_form *form) {
   int second_step = form->auth_id && strcmp(form->auth_id, "_login");
   if (!first && !body.text && !form->message) {
     // No answer came at all. Whether the server took what was sent is not known.
-    end_with("failed", *last_error ? last_error : NULL);
+    end_with("failed", last_error);
     return OC_FORM_RESULT_CANCELLED;
   }
   if (!first && !second_step) {
@@ -1021,8 +1039,6 @@ static void connected(void *nothing) {
 
 static void connected_again(void *nothing) {
   told_again = 0;
-  requests = 0;
-  heard_bytes = 0;
   say("up", NULL);
 }
 
@@ -1069,6 +1085,9 @@ static int connect_vpn(void) {
   result = openconnect_make_cstp_connection(vpn);
   if (result)
     return result;
+  // From here on the traffic of the user comes through, and the library writes out packets that it does not expect. So
+  // it is not asked about anything any more, also not about errors, until it signs out.
+  openconnect_set_loglevel(vpn, PRG_ERR - 1);
   for (;;) {
     result = openconnect_mainloop(vpn, PATIENCE, FIRST_PAUSE);
     if (result || stopping)
@@ -1079,7 +1098,10 @@ static int connect_vpn(void) {
 }
 
 static void explain(int result) {
-  const char *why = *last_error ? last_error : strerror(result < 0 ? -result : EPROTO);
+  // Its reason can come from the server, so only what is known by its words counts.
+  const char *quit = vpn->quit_reason ? fault_of(vpn->quit_reason, "") : last_error;
+  if (!strcmp(quit, "other"))
+    quit = last_error;
   if (stopping)
     end_with("stopped", NULL);
   if (refused_certificate)
@@ -1089,13 +1111,13 @@ static void explain(int result) {
   if (!up && device_check)
     end_with("device-check", NULL);
   if (up)
-    end_with(result == -EPERM ? "expired" : "closed", vpn->quit_reason);
+    end_with(result == -EPERM ? "expired" : "closed", quit);
   else if (reached && vpn->quit_reason && !strncmp(vpn->quit_reason, "Received HTTP response", 22))
     end_with("no-tunnel", NULL);
   else if (reached)
-    end_with(result == -EPERM ? "no-tunnel" : "failed", vpn->quit_reason);
+    end_with(result == -EPERM ? "no-tunnel" : "failed", quit);
   else
-    end_with(vpn->ssl_fd < 0 && !vpn->peer_addr ? "no-server" : "failed", why);
+    end_with(vpn->ssl_fd < 0 && !vpn->peer_addr ? "no-server" : "failed", last_error);
 }
 
 #ifdef HOSTILE
@@ -1224,7 +1246,7 @@ int main(void) {
     openconnect_set_reqmtu(vpn, (int)strtol(wanted.mtu, NULL, 10));
   int result = -EINVAL;
   if (pipe_end < 0 || pthread_create(&listener, NULL, listen_control, NULL)) {
-    end_with("failed", "no thread");
+    end_with("failed", "no-thread");
   } else if (use_client_certificate()) {
     end_with("client-certificate", NULL);
   } else {
