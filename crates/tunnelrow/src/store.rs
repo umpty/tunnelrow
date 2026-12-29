@@ -818,7 +818,7 @@ mod tests {
             assert_eq!(again.agreed_networks(&name), nets);
             if !replaces {
                 store.remove(&name).unwrap();
-                assert!(store.agreed_networks(&name).is_empty());
+                assert_eq!(store.agreed_networks(&name), []);
             }
             let (profile, secrets) = vpn("a");
             store.add(profile, secrets, replaces).unwrap();
