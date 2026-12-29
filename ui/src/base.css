@@ -23,6 +23,7 @@ html {
   user-select: none;
   -webkit-user-select: none;
   cursor: default;
+  accent-color: var(--accent);
 }
 
 [hidden][hidden][hidden] {

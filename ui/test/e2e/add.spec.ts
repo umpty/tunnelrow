@@ -272,7 +272,7 @@ test('a VPN that works is never red', async ({ page }) => {
     Object.assign(Object(window).made.lines[0], { unasked: true, problem: 'something small' }),
   );
   const main = page.getByRole('main');
-  await expect(main).toContainText('Names inside work are not found. Add its domain');
+  await expect(main).toContainText('Names inside work are not found');
   await expect(main).toContainText('Something small');
   const red = await main.evaluate((element) => {
     const probe = document.createElement('p');
@@ -287,6 +287,6 @@ test('a VPN that works is never red', async ({ page }) => {
   expect(red).toBe(0);
   await expect(page.locator('.notes')).toBeEmpty();
   await accessible(page);
-  await page.getByRole('button', { name: 'Add domain' }).click();
+  await page.getByRole('button', { name: 'Add its domain' }).click();
   await expect(page.getByRole('dialog', { name: 'Change work' })).toBeVisible();
 });

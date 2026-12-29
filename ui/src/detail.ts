@@ -201,17 +201,18 @@ function path(desk: Desk, line: Line): HTMLElement {
 
 /** Nobody asks its DNS servers, because it does not say for which names. */
 function unasked(desk: Desk, line: Line): HTMLElement {
-  return el(
-    'div',
-    { class: 'remark' },
-    el('p', { class: 'muted' }, `Names inside ${line.name} are not found. Add its domain`),
-    canChange(desk, line.kind)
-      ? named(
-          button('Add domain', () => void change(desk, line.name, true)),
+  const missing = `Names inside ${line.name} are not found`;
+  return canChange(desk, line.kind)
+    ? el(
+        'div',
+        { class: 'remark' },
+        el('p', { class: 'muted' }, missing),
+        named(
+          button('Add its domain', () => void change(desk, line.name, true)),
           'domain',
-        )
-      : undefined,
-  );
+        ),
+      )
+    : el('p', { class: 'muted' }, `${missing}. Its file has to name its domain`);
 }
 
 function fact(name: string, value: HTMLElement): readonly [HTMLElement, HTMLElement] {
