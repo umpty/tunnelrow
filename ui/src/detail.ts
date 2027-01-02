@@ -1,3 +1,4 @@
+import { canChange, change } from './add.ts';
 import { core, type Line } from './core.ts';
 import { arrange, type Desk, named } from './desk.ts';
 import { ask, under } from './dialog.ts';
@@ -9,8 +10,10 @@ import {
   condition,
   guard,
   guards,
+  hosts,
   isBroken,
   moved,
+  sentence,
   speed,
   warnings,
   withChain,
@@ -30,16 +33,23 @@ export type Detail = {
 };
 
 async function remove(desk: Desk, line: Line): Promise<void> {
+  const isOn = line.condition !== 'off';
   const sure = await ask({
     title: `Remove ${line.name}?`,
     body: [],
-    action: 'Remove',
+    action: isOn ? 'Switch off and remove' : 'Remove',
     kind: 'danger',
     accept: () => true,
   });
-  if (sure && line.hops.length > 0) {
+  if (!sure) {
+    return;
+  }
+  if (isOn) {
+    await desk.act(() => core.turnOff(line.name));
+  }
+  if (line.hops.length > 0) {
     await arrange(desk, (settings) => withoutChain(settings, line.name));
-  } else if (sure) {
+  } else {
     await desk.act(() => core.remove(line.name));
   }
 }
@@ -64,7 +74,13 @@ function head(desk: Desk, line: Line, now: HTMLElement): HTMLElement {
   const more = named(
     button(
       `More about ${line.name}`,
-      () => under(more, [{ name: 'Remove', isOff: isOn, choose: () => void remove(desk, line) }]),
+      () =>
+        under(more, [
+          ...(canChange(desk, line.kind)
+            ? [{ name: 'Change', choose: () => void change(desk, line.name, isOn) }]
+            : []),
+          { name: 'Remove', choose: () => void remove(desk, line) },
+        ]),
       { icon: 'more', isBare: true, kind: 'plain' },
     ),
     'more',
@@ -77,7 +93,9 @@ function head(desk: Desk, line: Line, now: HTMLElement): HTMLElement {
       {},
       el('h1', {}, line.name),
       now,
-      ...warnings(line).map((what) => el('p', { class: 'state lost' }, what)),
+      ...warnings(line).map((what) =>
+        el('p', { class: 'state warned', with: { role: 'note' } }, what),
+      ),
     ),
     el('span', { class: 'gap' }),
     more,
@@ -181,6 +199,22 @@ function path(desk: Desk, line: Line): HTMLElement {
   );
 }
 
+/** Nobody asks its DNS servers, because it does not say for which names. */
+function unasked(desk: Desk, line: Line): HTMLElement {
+  const missing = `Names inside ${line.name} are not found`;
+  return canChange(desk, line.kind)
+    ? el(
+        'div',
+        { class: 'remark' },
+        el('p', { class: 'muted' }, missing),
+        named(
+          button('Add its domain', () => void change(desk, line.name, true)),
+          'domain',
+        ),
+      )
+    : el('p', { class: 'muted' }, `${missing}. Its file has to name its domain`);
+}
+
 function fact(name: string, value: HTMLElement): readonly [HTMLElement, HTMLElement] {
   return [el('dt', {}, name), el('dd', {}, value)];
 }
@@ -271,12 +305,16 @@ export function detail(desk: Desk, line: Line): Detail {
     'div',
     { class: 'detail' },
     head(desk, line, now),
-    line.problem === undefined ? undefined : el('p', { class: 'trouble' }, line.problem),
+    // One that works is never red.
+    line.problem === undefined
+      ? undefined
+      : el('p', { class: line.condition === 'on' ? 'muted' : 'trouble' }, sentence(line.problem)),
+    line.unasked ? unasked(desk, line) : undefined,
     line.open
       ? el(
           'p',
           { class: 'state lost', with: { role: 'note' } },
-          'Traffic goes directly until it is known what this one carries',
+          'Traffic still goes around this VPN',
         )
       : undefined,
     waiting(desk, line),
@@ -288,7 +326,7 @@ export function detail(desk: Desk, line: Line): Detail {
       ...(isOn ? [...fact('In', inside), ...fact('Out', outside)] : []),
       ...fact('DNS', el('span', { class: 'number' }, line.dns.join(', ') || 'None')),
       ...(line.servers.length > 0
-        ? fact('Server', el('span', { class: 'number' }, line.servers.join(', ')))
+        ? fact('Server', el('span', { class: 'number' }, hosts(line.servers)))
         : []),
       ...(line.proved === undefined
         ? []

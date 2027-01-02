@@ -44,7 +44,7 @@ hdiutil attach -quiet -nobrowse -mountpoint "$mount" "$package"
 cp -R "$mount/tunnelrow.app" /Applications/
 hdiutil detach -quiet "$mount"
 codesign --verify --strict "$app"
-is "the program has both parts" "tunnelrow tunnelrow-app" "$(ls "$app/Contents/MacOS" | xargs)"
+is "the program has all its parts" "tunnelrow tunnelrow-app tunnelrow-openconnect" "$(ls "$app/Contents/MacOS" | xargs)"
 
 # The first picture can make the system ask whether pictures are allowed, over everything else. A person clicks Allow.
 picture first
@@ -98,7 +98,6 @@ echo "== L2TP by its form"
 type() { osascript -e 'on run argv' -e 'tell application "System Events" to keystroke (item 1 of argv)' -e 'end run' "$1"; }
 key() { osascript -e "tell application \"System Events\" to key code $1"; }
 dark() { osascript -e "tell application \"System Events\" to tell appearance preferences to set dark mode to $1"; sleep 2; }
-condition() { tr --json status | python3 -c 'import json, sys; print([line["condition"] for line in json.load(sys.stdin)["lines"] if line["name"] == "branch"][0])'; }
 tr off --all
 osascript -e 'tell application "System Events" to set frontmost of process "tunnelrow-app" to true'
 # The four VPNs, the rules, and then the button.
@@ -120,7 +119,11 @@ key 36
 sleep 3
 is "the form makes the VPN" 1 "$(tr --json status | grep -c '"name": "branch"')"
 picture added-dark
-tr on branch --no-wait
+shift_tab() { osascript -e 'tell application "System Events" to key code 48 using shift down'; }
+line() { tr --json status | python3 -c 'import json, sys
+print([line.get(sys.argv[1]) for line in json.load(sys.stdin)["lines"] if line["name"] == "branch"])' "$1"; }
+# The switch of the new one has the focus.
+key 49
 sleep 3
 picture secret-dark
 type "$SECRET"
@@ -132,15 +135,71 @@ sleep 4
 picture refused-dark
 dark false
 picture refused-light
-is "a wrong password is asked again" asks "$(condition)"
+is "a wrong password is asked again" "['asks']" "$(line condition)"
 type "$PASSWORD"
 key 36
 sleep 5
-is "the right one connects" on "$(condition)"
+is "the right one connects" "['on']" "$(line condition)"
 picture l2tp-light
-dark true
-picture l2tp-dark
 is "it carries its network" 203.0.116.1 "$(curl --silent --max-time 5 http://198.51.100.1/)"
+is "nothing is said against it" "[None]" "$(line warnings)"
+
+echo "== a server of long ago"
+echo old >&3
+# From the switch to the menu, where Change is the first. Then from the server to the two choices at the end.
+shift_tab
+key 36
+sleep 1
+picture menu-of-one
+key 36
+sleep 2
+for _ in {1..5}; do key 48; done
+key 49
+key 48
+key 49
+picture change-light
+dark true
+picture change-dark
+key 36
+sleep 3
+is "saving switches it off" "['off']" "$(line condition)"
+key 49
+sleep 3
+type "$SECRET"
+key 36
+sleep 3
+type "$PASSWORD"
+key 36
+sleep 5
+is "it works with old ciphers and a server that proves nothing" "['on'] [['weak', 'unproven']]" "$(line condition) $(line warnings)"
+picture weak-dark
+dark false
+picture weak-light
+
+echo "== removing"
+shift_tab
+key 36
+sleep 1
+key 125
+key 36
+sleep 1
+picture remove-light
+key 36
+sleep 2
+is "enter removes nothing" "['on']" "$(line condition)"
+# The focus is on the menu again.
+key 36
+sleep 1
+key 125
+key 36
+sleep 1
+key 48
+key 36
+sleep 3
+is "it is gone" "[]" "$(line condition)"
+is "and its secrets as well" 0 "$(sudo grep -c -e "$SECRET" -e "$PASSWORD" "/Library/Application Support/tunnelrow/keys.json" || true)"
+picture removed
+dark true
 tr off --all
 tr on quiet
 sleep 2

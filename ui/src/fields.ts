@@ -38,7 +38,7 @@ export function text(
 export type Check = { readonly element: HTMLLabelElement; readonly isOn: () => boolean };
 
 /** Something that is off until somebody wants it. */
-export function check(name: string, change: () => void = () => undefined): Check {
-  const input = el('input', { with: { type: 'checkbox' }, on: { change } });
+export function check(name: string, isOn: boolean, change: () => void = () => undefined): Check {
+  const input = el('input', { with: { type: 'checkbox', checked: isOn }, on: { change } });
   return { element: el('label', { class: 'check' }, input, name), isOn: () => input.checked };
 }

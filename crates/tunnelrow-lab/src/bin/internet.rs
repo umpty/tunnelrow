@@ -123,6 +123,7 @@ mod mac {
         match order.split_whitespace().collect::<Vec<_>>()[..] {
             ["off", server] => world.power(server, false),
             ["on", server] => world.power(server, true),
+            ["old"] => world.grows_old(),
             // Which names were looked up out here, since the last time.
             ["asked"] => {
                 for (name, server, _) in world.asked.drain(..) {

@@ -21,6 +21,7 @@ function door({ kind, question }: { kind: string; question: unknown }): void {
       ? []
       : [
           vpn('work', {
+            kind: 'l2tp',
             condition: 'on',
             since: 8040,
             networks: ['10.9.0.0/16'],
@@ -53,10 +54,28 @@ function door({ kind, question }: { kind: string; question: unknown }): void {
     held: kind === 'held',
     isEmpty: false,
     refuse,
+    /** What a VPN says about itself in its form, and how long the service thinks about a change. */
+    form: {
+      kind: 'l2tp',
+      name: 'work',
+      group: null,
+      says: {
+        server: 'vpn.example.com',
+        user: 'eva',
+        networks: ['10.9.0.0/16'],
+        domains: [],
+        local_name: 'laptop',
+        old_ciphers: false,
+        plain_password: true,
+      },
+      kept: ['password'],
+    },
+    slow: 0,
+    more: {},
     settings: { rules: [], otherwise: { target: null, guard: null }, chains: [], guards: {} },
   };
   const asked: unknown[] = [];
-  Object.assign(window, { asked, made: { lines, state } });
+  Object.assign(window, { asked, made: { lines, state, sample: vpn('') } });
   const chained = () =>
     Object(state.settings).chains.map(({ name, hops }: { name: string; hops: string[] }) =>
       vpn(name, {
@@ -81,6 +100,7 @@ function door({ kind, question }: { kind: string; question: unknown }): void {
         return {
           version: '1.0.0',
           trouble: null,
+          changes: ['l2tp'],
           kinds: kind === 'all' ? ['l2tp', 'fortigate', 'later'] : ['l2tp'],
           held: state.held,
           status: state.missing
@@ -92,17 +112,29 @@ function door({ kind, question }: { kind: string; question: unknown }): void {
                 guarded: true,
                 dns_outside: false,
                 closed: kind === 'closed' && !state.isEmpty,
+                ...state.more,
                 problem: kind === 'closed' && !state.isEmpty ? 'state.json is damaged' : null,
               },
         };
       case 'settings':
         return { settings: state.settings, version: 1 };
       case 'add':
+        await new Promise((resolve) => setTimeout(resolve, state.slow));
         if (Object(input).name === 'work') {
           return Promise.reject('there is a VPN with this name already');
         }
         lines.push(vpn(Object(input).name, { networks: [], networks_in_all: 0, dns: [] }));
         return null;
+      case 'form':
+        return state.form;
+      case 'change':
+      case 'remove':
+        return null;
+      case 'bring':
+        return Object(input).paths.map((file: string) => {
+          lines.push(vpn(file));
+          return { file, added: { name: file }, left_out: [] };
+        });
       case 'arrange':
         state.settings = settings;
         return null;
@@ -122,7 +154,7 @@ function door({ kind, question }: { kind: string; question: unknown }): void {
         }
         return null;
       case 'answer':
-        for (const line of lines.filter((other) => 'asked' in other)) {
+        for (const line of lines.filter((other) => other.name === Object(input).name)) {
           Object.assign(line, { asked: undefined, condition: 'connecting' });
         }
         return null;
@@ -139,6 +171,7 @@ function door({ kind, question }: { kind: string; question: unknown }): void {
       case 'exit':
         return { address: '203.0.113.1' };
       case 'paste':
+        lines.push(vpn('home'));
         return [
           {
             file: 'home',

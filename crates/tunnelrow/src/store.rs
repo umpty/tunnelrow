@@ -7,7 +7,7 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use tunnelrow_core::kind::{Fingerprint, Known, Purpose};
-use tunnelrow_core::profile::{MOST_VPNS, Offer, Profile, SecretText, Secrets};
+use tunnelrow_core::profile::{Kind, MOST_VPNS, Offer, Profile, SecretText, Secrets};
 use tunnelrow_core::settings::{BadSettings, Settings, Target, What};
 use tunnelrow_core::text::{Domain, Name};
 use tunnelrow_system::journal::write_whole;
@@ -71,6 +71,8 @@ pub(crate) enum StoreError {
     Unknown(Name),
     #[error("{0} is used by {1}")]
     Used(Name, String),
+    #[error("{0} came from a file. Import it again to change it")]
+    OfFile(Name),
     #[error("{0} is switched on")]
     On(Name),
     #[error("there are {MOST_VPNS} VPNs already")]
@@ -526,6 +528,51 @@ impl Store {
         self.save(kept)
     }
 
+    /// What somebody said about a VPN, and which secrets are kept for it.
+    pub(crate) fn form(&self, name: &Name) -> Result<(Profile, Vec<Purpose>), StoreError> {
+        let profile = self
+            .profile(name)
+            .ok_or_else(|| StoreError::Unknown(name.clone()))?;
+        if !matches!(profile.kind, Kind::L2tp(_)) {
+            return Err(StoreError::OfFile(name.clone()));
+        }
+        let kept = match self.secrets(name) {
+            Some(Secrets::Texts(texts)) => texts.keys().copied().collect(),
+            _ => Vec::new(),
+        };
+        Ok((profile.clone(), kept))
+    }
+
+    /// Another server never gets what was kept for this one, and another user never the password of this one.
+    pub(crate) fn change(&mut self, profile: Profile) -> Result<(), StoreError> {
+        let (before, _) = self.form(&profile.name)?;
+        let (Kind::L2tp(old), Kind::L2tp(new)) = (&before.kind, &profile.kind) else {
+            return Err(StoreError::OfFile(profile.name));
+        };
+        let same_server = old.server == new.server;
+        let same_user = same_server && old.user == new.user;
+        // Who allows a server to prove nothing from now on means the one that proved it before as well.
+        let same_proof = same_user && (old.plain_password || !new.plain_password);
+        let mut texts = match self.secrets(&profile.name) {
+            Some(Secrets::Texts(texts)) => texts.clone(),
+            _ => BTreeMap::new(),
+        };
+        texts.retain(|purpose, _| same_user || same_server && *purpose == Purpose::SharedSecret);
+        let known = self.known(&profile.name);
+        let name = profile.name.clone();
+        self.add(profile, Secrets::Texts(texts), true)?;
+        if same_user {
+            // All of it, because some of it says which text must not be sent again.
+            self.learn(&name, |now| {
+                *now = Known {
+                    mutual: known.mutual && same_proof,
+                    ..known.clone()
+                };
+            })?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn remove(&mut self, name: &Name) -> Result<(), StoreError> {
         let Some(at) = self
             .kept
@@ -875,6 +922,81 @@ mod tests {
         assert!(store.known(&name).refused.is_empty());
         store.worked(&name, given("newer", true)).unwrap();
         assert_eq!(kept(&store)[&Purpose::Password], text("newer"));
+    }
+
+    #[test]
+    fn what_is_kept_goes_to_nobody_else_when_a_vpn_changes() {
+        use tunnelrow_core::l2tp::L2tp;
+        let make = |server: &str, user: &str, networks: &str, plain: bool| {
+            let kind = Kind::L2tp(L2tp {
+                server: server.to_owned().try_into().unwrap(),
+                user: user.to_owned(),
+                local_name: None,
+                old_ciphers: false,
+                plain_password: plain,
+            });
+            let offer = Offer {
+                networks: vec![networks.parse().unwrap()],
+                ..Offer::default()
+            };
+            Profile::new(named("office"), None, offer, kind).unwrap()
+        };
+        let both = [Purpose::Password, Purpose::SharedSecret];
+        let one = [Purpose::SharedSecret];
+        let first = make("a.example:500", "eva", "10.0.0.0/8", false);
+        for (next, kept, mutual) in [
+            (
+                make("a.example:500", "eva", "10.1.0.0/16", false),
+                &both[..],
+                true,
+            ),
+            (
+                make("a.example:500", "eva", "10.0.0.0/8", true),
+                &both[..],
+                false,
+            ),
+            (
+                make("a.example:500", "adam", "10.0.0.0/8", false),
+                &one[..],
+                false,
+            ),
+            (
+                make("b.example:500", "eva", "10.0.0.0/8", false),
+                &[][..],
+                false,
+            ),
+        ] {
+            let (_place, mut store) = with(&["a"]);
+            let texts = both.map(|purpose| (purpose, SecretText::new("x".to_owned())));
+            store
+                .add(first.clone(), Secrets::Texts(texts.into()), false)
+                .unwrap();
+            store
+                .learn(&named("office"), |known| {
+                    known.mutual = true;
+                    known.refused.insert(Purpose::Password);
+                })
+                .unwrap();
+            store.change(next.clone()).unwrap();
+            assert_eq!(store.form(&named("office")).unwrap(), (next, kept.to_vec()));
+            assert_eq!(store.known(&named("office")).mutual, mutual);
+            // A refused password that is still there is not sent again by itself.
+            let is_refused = !store.known(&named("office")).refused.is_empty();
+            assert_eq!(is_refused, kept.contains(&Purpose::Password));
+            store.switch(vec![named("office")]).unwrap();
+            assert!(matches!(
+                store.change(first.clone()),
+                Err(StoreError::On(_))
+            ));
+            assert!(matches!(
+                store.form(&named("a")),
+                Err(StoreError::OfFile(_))
+            ));
+            assert!(matches!(
+                store.form(&named("x")),
+                Err(StoreError::Unknown(_))
+            ));
+        }
     }
 
     #[test]

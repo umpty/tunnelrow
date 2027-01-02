@@ -2,15 +2,18 @@ import { describe, expect, test } from 'vitest';
 import type { Line, News, Status } from '../../src/core.ts';
 import {
   amount,
+  arrived,
   carries,
   condition,
   groups,
   guard,
+  hosts,
   lasting,
   moved,
   networks,
   notes,
   report,
+  sentence,
   speed,
   state,
   target,
@@ -120,23 +123,37 @@ describe('notes', () => {
   const say = (news: News) => notes(news).map((note) => note.text);
 
   test('nothing when all is well', () => {
-    expect(say({ version: '1', status, trouble: null, held: false, kinds: [] })).toEqual([]);
+    expect(
+      say({ version: '1', status, trouble: null, held: false, kinds: [], changes: [] }),
+    ).toEqual([]);
   });
 
   test('a service that is not there or is old can be installed', () => {
-    const [gone] = notes({ version: '1', status: null, trouble: null, held: false, kinds: [] });
+    const [gone] = notes({
+      version: '1',
+      status: null,
+      trouble: null,
+      held: false,
+      kinds: [],
+      changes: [],
+    });
     expect(gone).toMatchObject({ isTrouble: true, action: 'install' });
-    const [old] = notes({ version: '2', status, trouble: null, held: false, kinds: [] });
+    const [old] = notes({
+      version: '2',
+      status,
+      trouble: null,
+      held: false,
+      kinds: [],
+      changes: [],
+    });
     expect(old).toMatchObject({ action: 'update' });
   });
 
   test('everything that is wrong', () => {
     const bad = { ...status, network: null, dns_outside: true, problem: 'no way' };
-    expect(say({ version: '1', status: bad, trouble: null, held: false, kinds: [] })).toEqual([
-      'no way',
-      'No network',
-      'DNS goes directly: the VPN names no server',
-    ]);
+    expect(
+      say({ version: '1', status: bad, trouble: null, held: false, kinds: [], changes: [] }),
+    ).toEqual(['no way', 'No network', 'Names are looked up outside the VPN']);
   });
 });
 
@@ -223,6 +240,27 @@ test('a VPN shows the rules through it, the rest, and its own networks', () => {
   expect(withGuard(settings, 'a', 'never').guards).toEqual({ a: 'never' });
 });
 
+const empty = { rules: [], otherwise: { target: null, guard: null }, chains: [], guards: {} };
+
+test('words of the service begin as a sentence, and names stay', () => {
+  expect(
+    ['its server is gone', 'work: connecting', 'one.example: no', 'No', 'home was added'].map(
+      sentence,
+    ),
+  ).toEqual(['Its server is gone', 'work: connecting', 'one.example: no', 'No', 'Home was added']);
+  expect(hosts(['203.0.113.1:500', '203.0.113.1:4500', '[fd00::1]:51820', 'a.example:1'])).toBe(
+    '203.0.113.1, fd00::1, a.example',
+  );
+  expect(
+    ['0.0.0.0/0', '::/0'].map((all) => carries(line('a', { networks: [all] }), empty)),
+  ).toEqual([[{ text: 'Everything' }], [{ text: 'Everything' }]]);
+  expect([[], ['a'], ['a', 'b']].map(arrived)).toEqual([
+    'Nothing was added',
+    'a was added',
+    '2 VPNs added',
+  ]);
+});
+
 test('a speed is only said when it was measured', () => {
   expect(speed(1000, 5000, 2)).toBe('2.0 kB/s');
   expect(speed(1000, 5000, 0)).toBe('');
@@ -240,11 +278,17 @@ test('says what holds the traffic, and what to do about it', () => {
     closed: true,
     problem: 'state.json is damaged',
   };
-  const list = notes({ version: '1.0.0', status, trouble: null, held: false, kinds: [] });
+  const list = notes({
+    version: '1.0.0',
+    status,
+    trouble: null,
+    held: false,
+    kinds: [],
+    changes: [],
+  });
   expect(list.map(({ text }) => text)).toEqual([
     'state.json is damaged',
-    'Another program took the guard away. It is back',
-    'The DNS servers of work are not asked',
+    'Another program switched the protection off. It is on again',
   ]);
   expect(list[0]?.action).toBe('empty');
 });

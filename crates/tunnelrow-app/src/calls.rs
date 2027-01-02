@@ -44,7 +44,18 @@ fn act(name: &str, input: &Value) -> anyhow::Result<Value> {
             names: serde_json::from_value(field("names"))?,
         }),
         "all-off" => done(&Request::AllOff {}),
-        "add" => done(&add::from_form(input)?),
+        "add" => done(&add::from_form(input, false)?),
+        "change" => done(&add::from_form(input, true)?),
+        "form" => match service::ask(&Request::Form {
+            name: text("name").parse()?,
+        })? {
+            Reply::Form { profile, kept } => {
+                let mut form = add::to_form(&profile)?;
+                form["kept"] = json!(kept);
+                Ok(form)
+            }
+            other => refused(other),
+        },
         "remove" => done(&Request::Remove {
             name: text("name").parse()?,
         }),
@@ -114,7 +125,7 @@ fn news() -> Value {
         Err(error) if service::missing(&error) => (None, None),
         Err(error) => (None, Some(format!("{error:#}"))),
     };
-    json!({ "version": env!("CARGO_PKG_VERSION"), "held": status.is_none() && service::holds(), "kinds": add::KINDS, "status": status, "trouble": trouble })
+    json!({ "version": env!("CARGO_PKG_VERSION"), "held": status.is_none() && service::holds(), "kinds": add::KINDS, "changes": add::CHANGES, "status": status, "trouble": trouble })
 }
 
 /// Reads what was dropped or chosen. A path that cannot be read is an outcome like the others.

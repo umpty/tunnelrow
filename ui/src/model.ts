@@ -110,7 +110,13 @@ const six = /^[\da-f:.]*:[\da-f:.]*(\/\d{1,3})?$/i;
 /** The networks in a text. Nothing when a part of it is not one: the service then has the last word on the rest. */
 export function networks(text: string): readonly string[] | undefined {
   const parts = text.split(/[\s,]+/).filter((part) => part !== '');
-  if (parts.length === 0 || !parts.every((part) => four.test(part) || six.test(part))) {
+  const fits = (part: string): boolean => {
+    const [address = '', length] = part.split('/');
+    const most = address.includes(':') ? 128 : 32;
+    const isSmall = address.includes(':') || address.split('.').every((byte) => Number(byte) < 256);
+    return (four.test(part) || six.test(part)) && isSmall && Number(length ?? 0) <= most;
+  };
+  if (parts.length === 0 || !parts.every(fits)) {
     return undefined;
   }
   return parts.map((part) =>
@@ -119,8 +125,8 @@ export function networks(text: string): readonly string[] | undefined {
 }
 
 const warned = new Map([
-  ['weak', 'Weak ciphers'],
-  ['unproven', 'Server not proven'],
+  ['weak', 'Weak encryption'],
+  ['unproven', 'Server could not be verified'],
   ['beside', 'Another program uses IPsec'],
   ['same-port', 'Shares its port with another program'],
 ]);
@@ -162,8 +168,25 @@ function why({ reason, network }: Answer): string {
 export type Note = {
   readonly text: string;
   readonly isTrouble: boolean;
-  readonly action?: 'install' | 'update' | 'empty' | 'open';
+  readonly action?: 'install' | 'update' | 'empty' | 'open' | 'close';
 };
+
+/** The time of the day that was so many seconds ago. */
+function clock(ago: number): string {
+  const at = new Date(Date.now() - ago * 1000);
+  return at.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+}
+
+/** Words of the service as a sentence. A name in front stays as it is. */
+export function sentence(text: string): string {
+  return /^[a-z]+[ ,]/.test(text) ? text.charAt(0).toUpperCase() + text.slice(1) : text;
+}
+
+/** The servers without their ports, each once. */
+export function hosts(servers: readonly string[]): string {
+  const bare = servers.map((server) => server.replace(/:\d+$/, '').replace(/^\[(.*)\]$/, '$1'));
+  return [...new Set(bare)].join(', ');
+}
 
 /** What has to be known at once, above everything else. */
 export function notes(news: News): readonly Note[] {
@@ -194,13 +217,15 @@ export function notes(news: News): readonly Note[] {
     list.push({ text: 'No network', isTrouble: false });
   }
   if (status.disturbed) {
-    list.push({ text: 'Another program took the guard away. It is back', isTrouble: true });
-  }
-  for (const line of status.lines.filter((other) => other.unasked)) {
-    list.push({ text: `The DNS servers of ${line.name} are not asked`, isTrouble: false });
+    const at = status.disturbed_ago === undefined ? '' : ` at ${clock(status.disturbed_ago)}`;
+    list.push({
+      text: `Another program switched the protection off${at}. It is on again`,
+      isTrouble: false,
+      action: 'close',
+    });
   }
   if (status.dns_outside) {
-    list.push({ text: 'DNS goes directly: the VPN names no server', isTrouble: false });
+    list.push({ text: 'Names are looked up outside the VPN', isTrouble: false });
   }
   return list;
 }
@@ -219,6 +244,14 @@ export function report(outcomes: readonly Outcome[]): readonly string[] {
         return `${outcome.file}: ${what}, line ${left.line} (${left.key})`;
       }),
   ]);
+}
+
+/** How many came in, for the title of that. */
+export function arrived(names: readonly string[]): string {
+  if (names.length === 0) {
+    return 'Nothing was added';
+  }
+  return names.length === 1 ? `${names[0]} was added` : `${names.length} VPNs added`;
 }
 
 export function withChain(settings: Settings, name: string, hops: readonly string[]): Settings {
@@ -278,7 +311,9 @@ export function carries(line: Line, settings: Settings): readonly Carried[] {
   }
   const more = line.networks_in_all - line.networks.length;
   const own = [...line.networks, ...(more > 0 ? [`${more} more`] : [])].join(', ');
-  if (own !== '') {
+  if (line.networks.some((network) => /^(0\.0\.0\.0|::)\/0$/.test(network))) {
+    list.push({ text: 'Everything' });
+  } else if (own !== '') {
     list.push({ text: `Its own networks: ${own}` });
   }
   return list;

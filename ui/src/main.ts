@@ -5,8 +5,8 @@ import { type Detail, detail } from './detail.ts';
 import { ask, tell } from './dialog.ts';
 import { button, el, fill } from './dom.ts';
 import { choice, field, text } from './fields.ts';
-import { type Note, notes, report } from './model.ts';
-import { answer } from './questions.ts';
+import { arrived, type Note, notes, report, sentence } from './model.ts';
+import { answer, forget } from './questions.ts';
 import { rules } from './rules.ts';
 import { side } from './side.ts';
 
@@ -22,7 +22,9 @@ let missed: string | undefined;
 let trouble: { readonly text: string; readonly at: string } | undefined;
 let shown = '';
 let open: Detail | undefined;
-let put: number | undefined;
+const put = new Set<number>();
+/** When the user closed the notice about another program. */
+let closed = 0;
 
 const left = el('nav', { class: 'left', with: { 'aria-label': 'VPNs and rules' } });
 const top = el('div', { class: 'notes', with: { role: 'status' } });
@@ -47,11 +49,20 @@ const desk: Desk = {
   kept: () => kept,
   bring: () => void bring(() => core.choose()),
   kinds: () => news?.kinds ?? [],
+  changes: () => news?.changes ?? [],
   open: (next) => {
     page = next;
     isChosen = true;
     trouble = undefined;
     draw(true);
+  },
+  present: (name) => {
+    desk.open({ name });
+    const [here, flip] = ['.item[aria-current]', '.switch'].map((what) =>
+      document.querySelector<HTMLElement>(what),
+    );
+    here?.scrollIntoView({ block: 'nearest' });
+    flip?.focus();
   },
 };
 
@@ -67,12 +78,19 @@ function moment(): string {
 }
 
 async function bring(work: () => Promise<readonly Outcome[]>): Promise<void> {
+  let outcomes: readonly Outcome[] = [];
   await desk.act(async () => {
-    const lines = report(await work());
-    if (lines.length > 0) {
-      await tell('Import', el('ul', {}, ...lines.map((line) => el('li', {}, line))));
-    }
+    outcomes = await work();
   });
+  const names = outcomes.flatMap((outcome) => (outcome.added ? [outcome.added.name] : []));
+  const lines = report(outcomes);
+  if (lines.length > 0 || names.length > 1) {
+    await tell(arrived(names), el('ul', {}, ...lines.map((line) => el('li', {}, line))));
+  }
+  const [first] = names;
+  if (first !== undefined) {
+    desk.present(first);
+  }
 }
 
 const actions = {
@@ -80,6 +98,7 @@ const actions = {
   update: 'Update service',
   empty: 'Begin empty',
   open: 'Open the internet again',
+  close: 'Close',
 } as const;
 
 /** The old files are kept, but nothing in the window can bring them back. */
@@ -104,12 +123,21 @@ function note({ text: what, isTrouble, action }: Note): HTMLElement {
       () =>
         void (action === 'empty'
           ? empties()
-          : desk.act(action === 'open' ? core.openInternet : core.install)),
+          : action === 'close'
+            ? desk.act(async () => {
+                closed = Date.now();
+              })
+            : desk.act(action === 'open' ? core.openInternet : core.install)),
     );
   if (install) {
     install.dataset['name'] = 'install';
   }
-  return el('div', { class: `note ${isTrouble ? 'trouble' : ''}` }, el('p', {}, what), install);
+  return el(
+    'div',
+    { class: `note ${isTrouble ? 'trouble' : ''}` },
+    el('p', {}, sentence(what)),
+    install,
+  );
 }
 
 /** The page for a window that is too narrow for the list on the left. */
@@ -193,7 +221,10 @@ function draw(isAsked: boolean): void {
   }
   const before = document.activeElement;
   const focused = before instanceof HTMLElement ? before.dataset['name'] : undefined;
-  const list = notes(news);
+  const ago = news.status?.disturbed_ago ?? 0;
+  // One that was closed stays closed until it happens again.
+  const isNew = Date.now() - ago * 1000 > closed;
+  const list = notes(news).filter((one) => one.action !== 'close' || isNew);
   const first = [missed, trouble?.text].flatMap((what) =>
     what === undefined ? [] : [{ text: what, isTrouble: true }],
   );
@@ -210,12 +241,14 @@ function draw(isAsked: boolean): void {
   }
 }
 
-/** Puts a new question before the user once. After that the page of the VPN has a button for it. */
+/** Puts each new question before the user once. After that the page of the VPN has a button for it. */
 function question(): void {
-  const asked = news?.status?.lines.map((line) => line.asked).find((one) => one !== undefined);
-  if (asked && asked.number !== put && !document.querySelector('dialog, .menu')) {
-    put = asked.number;
-    void answer(desk, asked);
+  const all = (news?.status?.lines ?? []).flatMap((line) => (line.asked ? [line.asked] : []));
+  forget(all.map((one) => one.number));
+  const next = all.find((one) => !put.has(one.number));
+  if (next && !document.querySelector('dialog, .menu')) {
+    put.add(next.number);
+    void answer(desk, next);
   }
 }
 

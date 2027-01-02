@@ -43,7 +43,9 @@ test('says what is wrong with a VPN in words', async ({ page }) => {
   await open(page);
   await expect(item(page, 'se-sto-wg-204')).toContainText('No answer');
   await item(page, 'se-sto-wg-204').click();
-  await expect(page.getByText('no answer from the DNS server')).toBeVisible();
+  await expect(page.getByText('No answer from the DNS server')).toBeVisible();
+  await page.evaluate(() => Object.assign(Object(window).made.lines[2], { open: true }));
+  await expect(page.getByText('Traffic still goes around this VPN')).toBeVisible();
 });
 
 test('offers the service when it is not there', async ({ page }) => {
@@ -139,7 +141,7 @@ test('says where an address goes, and shows what the service refuses', async ({ 
   await expect(page.getByText('Through work, network 10.9.0.0/16 of work')).toBeVisible();
   await page.getByLabel('Where does this address go?').fill('nonsense');
   await page.getByRole('button', { name: 'Look' }).click();
-  await expect(page.getByText('this is not an address')).toBeVisible();
+  await expect(page.getByText('This is not an address')).toBeVisible();
 });
 
 test('takes a pasted file and names the script in it', async ({ page }) => {
@@ -151,7 +153,9 @@ test('takes a pasted file and names the script in it', async ({ page }) => {
   });
   await page.getByLabel('Name').fill('home');
   await page.getByRole('dialog').getByRole('button', { name: 'Import' }).click();
-  await expect(page.getByText('home: script left out, line 4 (PostUp)')).toBeVisible();
+  await expect(page.getByRole('dialog', { name: 'home was added' })).toContainText(
+    'home: script left out, line 4 (PostUp)',
+  );
 });
 
 test('asks for the exit address only when told to, and before it removes', async ({ page }) => {
@@ -159,14 +163,28 @@ test('asks for the exit address only when told to, and before it removes', async
   expect(await asked(page)).toEqual([]);
   await page.getByRole('button', { name: 'Ask' }).click();
   await expect(page.getByText('203.0.113.1')).toBeVisible();
-  await page.getByRole('button', { name: 'More about work' }).click();
-  await expect(page.getByRole('menuitem', { name: 'Remove' })).toBeDisabled();
-  await page.keyboard.press('Escape');
   await item(page, 'nl-ams-wg-001').click();
   await page.getByRole('button', { name: 'More about nl-ams-wg-001' }).click();
   await page.getByRole('menuitem', { name: 'Remove' }).click();
   await page.keyboard.press('Escape');
   expect(await asked(page)).toEqual([['exit', { name: 'work' }]]);
+  await page.getByRole('button', { name: 'More about nl-ams-wg-001' }).click();
+  await page.getByRole('menuitem', { name: 'Remove' }).click();
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('dialog')).toBeHidden();
+  expect(await asked(page)).toEqual([['exit', { name: 'work' }]]);
+  await item(page, 'work').click();
+  await page.getByRole('button', { name: 'More about work' }).click();
+  await page.getByRole('menuitem', { name: 'Remove' }).click();
+  await page.getByRole('button', { name: 'Switch off and remove' }).click();
+  await expect(page.getByRole('switch', { name: 'work' })).not.toBeChecked();
+  // The address of before is not shown for the next time.
+  await expect(page.getByText('203.0.113.1')).toBeHidden();
+  expect(await asked(page)).toEqual([
+    ['exit', { name: 'work' }],
+    ['off', { names: ['work'] }],
+    ['remove', { name: 'work' }],
+  ]);
 });
 
 for (const width of [320, 390, 1024, 1440]) {
@@ -233,22 +251,22 @@ test('a red line goes when it is not true any more', async ({ page }) => {
   const refuse = (what: Record<string, string>): Promise<void> =>
     page.evaluate((said) => Object.assign(Object(window).made.state.refuse, said), what);
   await refuse({ settings: 'the service does not answer' });
-  await expect(top).toHaveText('the service does not answer');
+  await expect(top).toHaveText('The service does not answer');
   await expect(top).toBeEmpty();
 
   const flip = page.getByRole('switch');
   await refuse({ off: 'it cannot be switched off' });
   await flip.click();
-  await expect(top).toHaveText('it cannot be switched off');
+  await expect(top).toHaveText('It cannot be switched off');
   await page.waitForTimeout(2500);
-  await expect(top).toHaveText('it cannot be switched off');
+  await expect(top).toHaveText('It cannot be switched off');
   await page.getByRole('button', { name: /^nl-ams/ }).click();
   await expect(top).toBeEmpty();
 
   await page.getByRole('button', { name: /^work/ }).click();
   await refuse({ off: 'it cannot be switched off' });
   await flip.click();
-  await expect(top).toHaveText('it cannot be switched off');
+  await expect(top).toHaveText('It cannot be switched off');
   await page.evaluate(() => Object.assign(Object(window).made.lines[0], { condition: 'lost' }));
   await expect(top).toBeEmpty();
 });
@@ -259,7 +277,7 @@ test('a refused installation is forgotten once the service is there', async ({ p
     Object.assign(Object(window).made.state.refuse, { install: 'the service was not installed' }),
   );
   await page.getByRole('button', { name: 'Install service' }).click();
-  await expect(page.locator('.notes')).toContainText('the service was not installed');
+  await expect(page.locator('.notes')).toContainText('The service was not installed');
   await page.evaluate(() => Object.assign(Object(window).made.state, { missing: false }));
   await expect(page.locator('.notes')).toBeEmpty();
 });
@@ -294,4 +312,34 @@ test('the switch keeps its form next to a long name', async ({ page }) => {
     expect(await look()).toMatchObject({ width: 36, isFilled: false, at: 'none' });
     expect(on).not.toMatchObject({ at: 'none' });
   }
+});
+
+test('what another program did is a notice that can be closed', async ({ page }) => {
+  await open(page);
+  await page.evaluate(() =>
+    Object.assign(Object(window).made.state, { more: { disturbed: true, disturbed_ago: 60 } }),
+  );
+  const note = page.getByText(
+    /^Another program switched the protection off at .*\. It is on again$/,
+  );
+  await expect(note).toBeVisible();
+  await expect(page.locator('.note.trouble')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Close' }).click();
+  await expect(note).toBeHidden();
+  await page.waitForTimeout(1500);
+  await expect(note).toBeHidden();
+  await page.evaluate(() =>
+    Object.assign(Object(window).made.state, { more: { disturbed: true, disturbed_ago: 0 } }),
+  );
+  await expect(note).toBeVisible();
+});
+
+test('a look at the service does not disturb what somebody types', async ({ page }) => {
+  await open(page);
+  await item(page, 'Rules').click();
+  await page.getByLabel('Where does this address go?').pressSequentially('10.9');
+  await page.evaluate(() => Object.assign(Object(window).made.lines[0], { condition: 'lost' }));
+  await page.waitForTimeout(1500);
+  await expect(page.getByLabel('Where does this address go?')).toHaveValue('10.9');
+  await expect(page.getByLabel('Where does this address go?')).toBeFocused();
 });

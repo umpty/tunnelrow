@@ -122,6 +122,23 @@ dialog h2 {
   font-weight: var(--weight-strong);
 }
 
+.state.warned {
+  color: var(--warning);
+  font-weight: var(--weight-strong);
+}
+
+.remark {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+}
+
+.facts.kept {
+  border-block-start: 0;
+  padding-block-start: 0;
+}
+
 .path {
   display: flex;
   flex-wrap: wrap;

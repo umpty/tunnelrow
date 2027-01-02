@@ -3,6 +3,7 @@ import { type Desk, named } from './desk.ts';
 import { ask } from './dialog.ts';
 import { button, el } from './dom.ts';
 import { field, text } from './fields.ts';
+import { sentence } from './model.ts';
 
 const MOST = 8;
 
@@ -20,18 +21,29 @@ function secret(): HTMLInputElement {
   return input;
 }
 
+/** The question that is open, and how it is closed when nobody asks it any more. */
+let open: { readonly number: number; readonly over: AbortController } | undefined;
+
+export function forget(asked: readonly number[]): void {
+  if (open && !asked.includes(open.number)) {
+    open.over.abort();
+  }
+}
+
 /** What the user answers. `undefined` leaves the question standing. */
-function dialog(name: string, question: Question): Promise<Reply | undefined> {
+function dialog(name: string, question: Question, over: AbortSignal): Promise<Reply | undefined> {
   if ('text' in question) {
     const { purpose, user, reason } = question.text;
     const input = purpose === 'user' ? text() : secret();
     input.required = true;
     const keep = el('input', { with: { type: 'checkbox' } });
     return ask({
-      title: `Sign in to ${name}`,
-      action: 'Sign in',
+      over,
+      // A password comes after the shared secret.
+      title: purpose === 'shared-secret' ? `Shared secret of ${name}` : `Sign in to ${name}`,
+      action: purpose === 'shared-secret' ? 'Next' : 'Sign in',
       body: [
-        reason === undefined ? undefined : el('p', { class: 'told' }, reason),
+        reason === undefined ? undefined : el('p', { class: 'told' }, sentence(reason)),
         user === null ? undefined : el('p', {}, user),
         field(purposes[purpose], input),
         el('label', { class: 'check' }, keep, 'Keep it on this computer'),
@@ -44,6 +56,7 @@ function dialog(name: string, question: Question): Promise<Reply | undefined> {
     input.required = true;
     input.autocomplete = 'one-time-code';
     return ask({
+      over,
       title: `Sign in to ${name}`,
       action: 'Sign in',
       body: [el('p', { class: 'told' }, question.code.text), field('Code', input)],
@@ -53,6 +66,7 @@ function dialog(name: string, question: Question): Promise<Reply | undefined> {
   if ('certificate' in question) {
     const { fingerprint, subject, issuer, problem } = question.certificate;
     return ask({
+      over,
       title: `Is this the server of ${name}?`,
       action: 'Trust it',
       kind: 'danger',
@@ -90,6 +104,7 @@ function dialog(name: string, question: Question): Promise<Reply | undefined> {
     const row = (what: string, isAsked: boolean, value: string): HTMLElement[] =>
       isAsked ? [el('dt', {}, what), el('dd', { class: 'told' }, value)] : [];
     return ask({
+      over,
       title: `The server of ${name} wants a change`,
       action: 'Allow',
       kind: 'danger',
@@ -108,6 +123,7 @@ function dialog(name: string, question: Question): Promise<Reply | undefined> {
     });
   }
   return ask({
+    over,
     title: `Sign in to ${name}`,
     action: 'Open the browser',
     body: [el('p', { class: 'told' }, new URL(question.browser.address).host)],
@@ -116,7 +132,10 @@ function dialog(name: string, question: Question): Promise<Reply | undefined> {
 }
 
 export async function answer(desk: Desk, { name, number, question }: Asked): Promise<void> {
-  const reply = await dialog(name, question);
+  const over = new AbortController();
+  open = { number, over };
+  const reply = await dialog(name, question, over.signal);
+  open = undefined;
   if (reply === undefined) {
     return;
   }

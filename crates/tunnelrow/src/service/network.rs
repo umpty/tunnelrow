@@ -212,7 +212,7 @@ impl Service {
         self.ask_changes();
         self.engine.arrange(table.clone(), names, resolvers);
         if table.entries().iter().all(|entry| entry.way == Way::Direct) && self.nodes.is_empty() {
-            self.disturbed = false;
+            self.disturbed = None;
             return self.leave(false);
         }
         let mtu = self
@@ -324,7 +324,9 @@ impl Service {
         match again {
             Ok(()) => {
                 // Only this one could let something out.
-                self.disturbed |= holds == Holds::Open;
+                if holds == Holds::Open {
+                    self.disturbed = Some(Instant::now());
+                }
                 self.log(&format!("another program changed {what}. It is put back"));
             }
             Err(problem) => self.log(&format!(

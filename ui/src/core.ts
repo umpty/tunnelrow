@@ -64,6 +64,7 @@ const line = z.object({
   group: z.string().optional(),
   hops: z.array(z.object({ name: z.string(), condition })),
   servers: z.array(z.string()),
+  kind: z.string().optional(),
   condition,
   networks: z.array(z.string()),
   networks_in_all: z.number(),
@@ -90,6 +91,7 @@ const status = z.object({
   guarded: z.boolean(),
   dns_outside: z.boolean(),
   disturbed: z.boolean().default(false),
+  disturbed_ago: z.number().optional(),
   closed: z.boolean().default(false),
   problem: z.string().nullable(),
 });
@@ -104,6 +106,8 @@ const news = z.object({
   trouble: z.string().nullable(),
   /** What can be added without a file. */
   kinds: z.array(z.string()).default([]),
+  /** What of that can be changed later. */
+  changes: z.array(z.string()).default([]),
 });
 export type News = z.infer<typeof news>;
 
@@ -163,6 +167,23 @@ const outcome = z.object({
 });
 export type Outcome = z.infer<typeof outcome>;
 
+/** What somebody said about a VPN that no file describes. */
+export type Described = {
+  readonly kind: string;
+  readonly name: string;
+  readonly group?: string | null;
+  readonly says: Readonly<Record<string, unknown>>;
+};
+
+const form = z.object({
+  kind: z.string(),
+  name: z.string(),
+  group: z.string().nullable(),
+  says: z.record(z.string(), z.unknown()),
+  kept: z.array(z.string()),
+});
+export type Form = z.infer<typeof form>;
+
 /** What went wrong, in the words of the service. */
 class Trouble extends Error {}
 
@@ -189,8 +210,10 @@ export const core = {
   /** Opens the address of a question in the browser. The program looks it up itself. */
   browse: (name: string, number: number) => call(nothing, 'browse', { name, number }),
   allOff: () => call(nothing, 'all-off'),
-  add: (input: { kind: string; name: string; says: Record<string, unknown> }) =>
-    call(nothing, 'add', input),
+  add: (input: Described) => call(nothing, 'add', input),
+  /** Puts another description in the place of one that is there. */
+  change: (input: Described) => call(nothing, 'change', input),
+  form: (name: string) => call(form, 'form', { name }),
   remove: (name: string) => call(nothing, 'remove', { name }),
   which: (address: string) => call(answer, 'which', { address }),
   exit: (name: string) => call(z.object({ address: z.string() }), 'exit', { name }),

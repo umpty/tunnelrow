@@ -1,6 +1,6 @@
 //! What the command line and the window say to the service, and what it answers. One line of JSON each.
 
-use crate::kind::{self, Question};
+use crate::kind::{self, Purpose, Question};
 use crate::plan::{Reason, Way};
 use crate::profile::{Profile, Secrets};
 use crate::settings::{Guard, Settings};
@@ -20,6 +20,14 @@ pub enum Request {
         profile: Box<Profile>,
         secrets: Secrets,
         replace: bool,
+    },
+    /// What somebody said about a VPN that no file describes, to change it.
+    Form {
+        name: Name,
+    },
+    /// Puts another description in the place of one. What is kept for its server stays when that is still the same.
+    Change {
+        profile: Box<Profile>,
     },
     Remove {
         name: Name,
@@ -57,11 +65,23 @@ pub enum Request {
 #[serde(rename_all = "kebab-case")]
 pub enum Reply {
     Done {},
-    Refused { reason: String },
+    Refused {
+        reason: String,
+    },
     Status(Box<Status>),
-    Settings { settings: Settings, version: u64 },
+    Settings {
+        settings: Settings,
+        version: u64,
+    },
     Which(Answer),
-    Exit { address: IpAddr },
+    Exit {
+        address: IpAddr,
+    },
+    /// Never with a secret, only which ones are kept.
+    Form {
+        profile: Box<Profile>,
+        kept: Vec<Purpose>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,6 +195,9 @@ pub struct Status {
     /// Another program took the guard away since it was switched on. It is back.
     #[serde(default)]
     pub disturbed: bool,
+    /// How many seconds ago that was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disturbed_ago: Option<u64>,
     /// The files of the service cannot be read. Everything stays stopped until somebody begins empty.
     #[serde(default)]
     pub closed: bool,

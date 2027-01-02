@@ -204,7 +204,7 @@ pub(crate) struct Service {
     /// The guard was there when this service came. Only of interest while the store cannot be read.
     held: bool,
     /// Another program took the guard away since it was switched on.
-    disturbed: bool,
+    disturbed: Option<Instant>,
     checked: Instant,
     events: SyncSender<Event>,
     index: u32,
@@ -254,7 +254,7 @@ impl Service {
             refused: BTreeMap::new(),
             guarded: false,
             held: false,
-            disturbed: false,
+            disturbed: None,
             checked: Instant::now(),
             events,
             index: 0,
@@ -457,6 +457,14 @@ impl Service {
                 secrets,
                 replace,
             } => self.store.add(*profile, secrets, replace).map_err(failed),
+            Request::Form { name } => match self.store.form(&name) {
+                Ok((profile, kept)) => {
+                    let profile = Box::new(profile);
+                    return Reply::Form { profile, kept };
+                }
+                Err(error) => Err(failed(error)),
+            },
+            Request::Change { profile } => self.store.change(*profile).map_err(failed),
             Request::Remove { name } => self.store.remove(&name).map_err(failed),
             Request::Answer {
                 name,

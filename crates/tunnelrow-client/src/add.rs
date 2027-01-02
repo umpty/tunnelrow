@@ -2,7 +2,7 @@
 
 use anyhow::{Context, anyhow, bail};
 use ipnet::IpNet;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use tunnelrow_core::control::Request;
@@ -13,11 +13,13 @@ use tunnelrow_core::text::{Domain, Name};
 
 /// The kinds that this program can add, for the window.
 pub const KINDS: &[&str] = &["l2tp", "fortigate"];
+/// Those of them that can be changed later.
+pub const CHANGES: &[&str] = &["l2tp"];
 
 const HTTPS: u16 = 443;
 
 /// L2TP over `IPsec`. It asks for the shared secret and the password once it is switched on.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Office {
     pub server: String,
@@ -62,7 +64,7 @@ fn server(text: &str) -> anyhow::Result<Endpoint> {
     let plain = text.strip_prefix("https://").unwrap_or(text);
     let plain = plain.strip_suffix('/').unwrap_or(plain);
     if plain.contains('/') {
-        bail!("a server is a name or an address. What comes after / is given with --realm");
+        bail!("a server is a name or an address. What comes after the / is the realm");
     }
     if let Ok(endpoint) = Endpoint::try_from(plain.to_owned()) {
         return Ok(endpoint);
@@ -112,19 +114,47 @@ impl Gate {
     }
 }
 
-/// What the form of the window says.
-pub fn from_form(form: &serde_json::Value) -> anyhow::Result<Request> {
+/// What the form of the window says. `change` puts it in the place of what is there.
+pub fn from_form(form: &serde_json::Value, change: bool) -> anyhow::Result<Request> {
     let name = form["name"].as_str().unwrap_or_default().trim();
     let name: Name = name.parse().context("this cannot be a name")?;
     let says = form["says"].clone();
-    match form["kind"].as_str() {
-        Some("l2tp") => serde_json::from_value::<Office>(says)?.named(name, None, false),
+    let group = form["group"].as_str().map(str::parse).transpose()?;
+    let request = match form["kind"].as_str() {
+        Some("l2tp") => serde_json::from_value::<Office>(says)?.named(name, group, false)?,
         Some("fortigate") => {
             let gate = serde_json::from_value::<Gate>(says)?;
-            gate.named(name, None, false, None, BTreeMap::new())
+            gate.named(name, group, false, None, BTreeMap::new())?
         }
-        _ => Err(anyhow!("this program does not know that kind of VPN")),
-    }
+        _ => return Err(anyhow!("this program does not know that kind of VPN")),
+    };
+    Ok(match request {
+        Request::Add { profile, .. } if change => Request::Change { profile },
+        other => other,
+    })
+}
+
+/// The same form, filled in with what is there.
+pub fn to_form(profile: &Profile) -> anyhow::Result<serde_json::Value> {
+    let Kind::L2tp(l2tp) = &profile.kind else {
+        return Err(anyhow!("{} came from a file", profile.name));
+    };
+    let server = match &l2tp.server {
+        Endpoint::Address(address) => address.ip().to_string(),
+        Endpoint::Name(name, _) => name.to_string(),
+    };
+    let says = Office {
+        server,
+        user: l2tp.user.clone(),
+        networks: profile.offer.networks.clone(),
+        domains: profile.offer.domains.clone(),
+        local_name: l2tp.local_name.clone(),
+        old_ciphers: l2tp.old_ciphers,
+        plain_password: l2tp.plain_password,
+    };
+    Ok(
+        serde_json::json!({ "kind": "l2tp", "name": profile.name, "group": profile.group, "says": says }),
+    )
 }
 
 #[cfg(test)]
@@ -138,7 +168,7 @@ mod tests {
             "server": "vpn.example.com ", "user": "eva", "networks": ["10.20.0.0/16"], "domains": ["office.example"] } });
         let Request::Add {
             profile, replace, ..
-        } = from_form(&form).unwrap()
+        } = from_form(&form, false).unwrap()
         else {
             panic!("another request")
         };
@@ -148,6 +178,13 @@ mod tests {
         };
         assert_eq!(kind.server.to_string(), "vpn.example.com:500");
         assert!(!kind.old_ciphers && !kind.plain_password);
+        // What comes out of the form that is filled in is the same VPN.
+        let filled = to_form(&profile).unwrap();
+        assert_eq!(filled["says"]["server"], "vpn.example.com");
+        let Request::Change { profile: again } = from_form(&filled, true).unwrap() else {
+            panic!("another request")
+        };
+        assert_eq!(again, profile);
         for (field, value) in [
             ("server", json!("vpn.example.com:99")),
             ("server", json!("")),
@@ -159,12 +196,12 @@ mod tests {
         ] {
             let mut bad = form.clone();
             bad["says"][field] = value;
-            assert!(from_form(&bad).is_err(), "{field}");
+            assert!(from_form(&bad, false).is_err(), "{field}");
         }
         for (field, value) in [("kind", "x"), ("name", "-x"), ("name", "")] {
             let mut bad = form.clone();
             bad[field] = json!(value);
-            assert!(from_form(&bad).is_err(), "{field}");
+            assert!(from_form(&bad, false).is_err(), "{field}");
         }
     }
 
@@ -172,7 +209,7 @@ mod tests {
     fn the_form_of_a_fortigate_makes_one() {
         let form = json!({ "kind": "fortigate", "name": "branch", "says": {
             "server": "vpn.example.com", "user": "eva", "realm": null, "browser": false, "domains": ["office.example"] } });
-        let Request::Add { profile, .. } = from_form(&form).unwrap() else {
+        let Request::Add { profile, .. } = from_form(&form, false).unwrap() else {
             panic!("another request")
         };
         let Kind::FortiGate(kind) = &profile.kind else {
@@ -183,7 +220,7 @@ mod tests {
         let mut browser = form.clone();
         browser["says"]["user"] = json!("");
         browser["says"]["browser"] = json!(true);
-        from_form(&browser).unwrap();
+        from_form(&browser, false).unwrap();
         for (field, value) in [
             ("server", json!("")),
             ("server", json!("vpn.example.com/staff")),
@@ -195,7 +232,7 @@ mod tests {
         ] {
             let mut bad = form.clone();
             bad["says"][field] = value;
-            assert!(from_form(&bad).is_err(), "{field}");
+            assert!(from_form(&bad, false).is_err(), "{field}");
         }
     }
 
