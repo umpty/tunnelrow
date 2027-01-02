@@ -413,10 +413,7 @@ impl Store {
                 // What was kept before is wrong now, and would be sent again after a restart.
                 self.keep(name, purpose, keep.then_some(text))?;
             }
-            self.learn(name, |known| {
-                known.refused.remove(&purpose);
-                known.sent.remove(&purpose);
-            })?;
+            self.learn(name, |known| known.worked(purpose))?;
         }
         Ok(())
     }

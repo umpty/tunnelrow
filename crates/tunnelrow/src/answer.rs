@@ -147,10 +147,15 @@ pub(crate) fn answer(asked: Asked, keep: bool) -> anyhow::Result<()> {
                 None => Answer::Cancel {},
             }
         }
-        Question::Code { text: told } => match text(&format!("{name}: {} ", shown(told)), false)? {
-            Some(text) => Answer::Text { text, keep: false },
-            None => Answer::Cancel {},
-        },
+        Question::Code { text: told, reason } => {
+            if let Some(reason) = reason {
+                ask(&format!("{name}: {}\n", shown(reason)))?;
+            }
+            match text(&format!("{name}: {} ", shown(told)), false)? {
+                Some(text) => Answer::Text { text, keep: false },
+                None => Answer::Cancel {},
+            }
+        }
         Question::Certificate {
             fingerprint,
             subject,

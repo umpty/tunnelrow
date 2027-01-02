@@ -608,8 +608,8 @@ impl Service {
                     self.turn += 1;
                     let number = self.turn;
                     if let Some(node) = self.nodes.get_mut(name) {
-                        if let Question::Text { reason, .. } = &question {
-                            node.problem.clone_from(reason);
+                        if matches!(question, Question::Text { .. } | Question::Code { .. }) {
+                            node.problem = question.reason().map(str::to_owned);
                         }
                         node.asked = Some((number, question));
                     }
@@ -639,10 +639,7 @@ impl Service {
                     known.refused.insert(purpose);
                 });
             }
-            News::Worked(purpose) => self.learn(name, |known| {
-                known.refused.remove(&purpose);
-                known.sent.remove(&purpose);
-            }),
+            News::Worked(purpose) => self.learn(name, |known| known.worked(purpose)),
             News::Mutual => self.learn(name, |known| known.mutual = true),
             News::Ended { reason } => self.end(name, &reason),
         }

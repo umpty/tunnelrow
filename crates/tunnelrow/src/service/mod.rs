@@ -27,7 +27,7 @@ use tunnelrow_core::apart::Order;
 use tunnelrow_core::control::{Answer, Condition, Line, Reply, Request, Status};
 use tunnelrow_core::dns;
 use tunnelrow_core::engine::{DNS4, DNS6, Engine, Id, Output, Resolver};
-use tunnelrow_core::kind::{News, Protocol, Purpose, Question, Running, Server};
+use tunnelrow_core::kind::{Known, News, Protocol, Purpose, Question, Running, Server};
 use tunnelrow_core::plan::{Active, Table, Way, plan};
 use tunnelrow_core::profile::{Endpoint, Kind, Offer, SecretText, Secrets};
 use tunnelrow_core::settings::{Guard, Target};
@@ -468,7 +468,7 @@ impl Service {
                     for hop in self.store.hops(name).unwrap_or_default() {
                         // Whoever switches it on wants the texts to be used that are kept.
                         if self.nodes.get(&hop).is_none_or(|node| node.ended) {
-                            self.learn(&hop, |known| known.refused.clear());
+                            self.learn(&hop, Known::switched_on);
                         }
                         if let Err(reason) = self.revive(&hop) {
                             return Reply::Refused { reason };
@@ -759,6 +759,7 @@ mod tests {
     fn a_refusal_overtakes_an_offer_that_waits() {
         let question = Question::Code {
             text: String::new(),
+            reason: None,
         };
         for (news, stays) in [
             (News::Refused(Purpose::Password), false),

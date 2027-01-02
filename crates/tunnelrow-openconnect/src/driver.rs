@@ -48,6 +48,10 @@ const BROWSER_PORT: u16 = 8020;
 /// Why a password that is kept is asked for.
 const UNSURE: &str =
     "the server refused the last password, or did not answer to it. It is not sent again by itself";
+const REFUSED_CODE: &str = "the server refused the code";
+const REFUSED_CODES: &str =
+    "the server refused two codes. It wants the password again, which may be the wrong one";
+const LOCKED: &str = "the server refused the code, and then the password that it took before. It may have locked this user for a while";
 const BROWSER_ONLY: &str = "this server only lets a browser sign in. Add it again with: tunnelrow add fortigate <name> --server <server> --browser --replace";
 
 type Log = Arc<dyn Fn(&str) + Send + Sync>;
@@ -164,6 +168,8 @@ impl Driver for OpenConnect {
             packets: Arc::clone(&packets),
             turn: 0,
             handed,
+            refused_codes: 0,
+            why_code: None,
             why: None,
         };
         thread::Builder::new()
@@ -196,6 +202,10 @@ struct Work {
     turn: u64,
     /// A password went out, and no answer said that it was right. See [`Work::kept`].
     handed: bool,
+    /// How many codes the server refused in a row since somebody gave the password, or since the start.
+    refused_codes: u32,
+    /// Why the code is asked for again.
+    why_code: Option<String>,
     /// Why the password is asked for.
     why: Option<String>,
 }
@@ -221,6 +231,8 @@ struct Run {
     /// What the program waits for.
     waits: Option<Purpose>,
     code: bool,
+    /// A code went out.
+    coded: bool,
     browser: bool,
     phone: bool,
     sent: bool,
@@ -247,6 +259,7 @@ impl Run {
             turns: Turns::new(browser),
             waits: None,
             code: false,
+            coded: false,
             browser: false,
             phone: false,
             sent: false,
@@ -271,6 +284,14 @@ impl Run {
 /// Text of a server, short enough and without anything that changes what is around it.
 fn plain(text: &str) -> String {
     shown(&text.chars().take(LONGEST_REASON).collect::<String>())
+}
+
+/// Some servers want a second code after a right one, for a new PIN. Only their words tell that from a refusal.
+fn sounds_refused(text: &str) -> bool {
+    let text = text.to_lowercase();
+    ["try again", "invalid", "incorrect", "wrong", "failed"]
+        .iter()
+        .any(|word| text.contains(word))
 }
 
 fn with(reason: &str, detail: &str) -> String {
@@ -638,11 +659,13 @@ impl Work {
         match answer {
             Answer::Text { text, .. } if run.waits.is_some() => {
                 run.waits = None;
+                self.refused_codes = 0;
                 self.texts.insert(Purpose::Password, text.clone());
                 self.hand_over(process, &text)
             }
             Answer::Text { text, .. } if run.code => {
                 run.code = false;
+                run.coded = true;
                 // To the server that means a code without anything in it.
                 let phone = run.phone && text.text().eq_ignore_ascii_case("phone");
                 let _ = process.say("answer", if phone { "" } else { text.text() });
@@ -662,7 +685,7 @@ impl Work {
     }
 
     fn up(&self, process: &Process, run: &mut Run) -> Option<End> {
-        let is_first = !std::mem::replace(&mut run.connected, true);
+        run.connected = true;
         run.again = None;
         run.lost = false;
         *self.packets.lock().unwrap_or_else(PoisonError::into_inner) =
@@ -690,11 +713,7 @@ impl Work {
             );
         }
         run.offered = offered;
-        let end = self.told(run, News::Offer(offer));
-        if is_first && !self.settings.browser {
-            self.news.tell(News::Worked(Purpose::Password));
-        }
-        end
+        self.told(run, News::Offer(offer))
     }
 
     fn word(&mut self, process: &Process, run: &mut Run, word: &str, value: String) -> Option<End> {
@@ -728,6 +747,7 @@ impl Work {
             }
             "signed-in" => {
                 (self.log)("signed in");
+                self.took_password();
                 if self.hidden.is_none()
                     && let Ok(socket) = self.outside.later(self.server)
                 {
@@ -738,7 +758,14 @@ impl Work {
             "password" => return self.password(process, run),
             "code" => {
                 run.code = true;
+                // It goes on with the next step, so this was the answer to the password.
+                self.took_password();
                 let mut text = plain(&value);
+                let is_refusal = run.coded && sounds_refused(&text);
+                let reason = self
+                    .why_code
+                    .take()
+                    .or_else(|| is_refusal.then(|| REFUSED_CODE.to_owned()));
                 if run.phone {
                     text.push_str(" (or write phone to approve it there)");
                 }
@@ -746,6 +773,7 @@ impl Work {
                     run,
                     News::Ask(Question::Code {
                         text: text.trim().to_owned(),
+                        reason,
                     }),
                 );
             }
@@ -796,10 +824,12 @@ impl Work {
                 let why = with("the server refused the password", detail);
                 (self.log)(&why);
                 // Other words are about the account, the group or the server. The password may be right.
-                let is_wrong = matches!(
-                    detail,
-                    "sslvpn_login_permission_denied" | "sslvpn_login_password_expired"
-                );
+                // One that it took a moment ago is not wrong either. Many lock a user for a while after wrong codes.
+                let is_wrong = self.refused_codes == 0
+                    && matches!(
+                        detail,
+                        "sslvpn_login_permission_denied" | "sslvpn_login_password_expired"
+                    );
                 let news = if is_wrong {
                     News::Refused(Purpose::Password)
                 } else {
@@ -811,13 +841,17 @@ impl Work {
                 match detail {
                     "sslvpn_login_password_expired" => "the password has expired".to_owned(),
                     "" | "sslvpn_login_permission_denied" => {
-                        self.why = Some(why);
+                        self.why = Some(if self.refused_codes == 0 {
+                            why
+                        } else {
+                            LOCKED.to_owned()
+                        });
                         return End::Again;
                     }
                     other => with("the server refused to let this user in", other),
                 }
             }
-            "code-refused" => "the server refused the code".to_owned(),
+            "code-refused" => return self.refused_code(detail),
             "device-check" => "the server wants its own program to check this device first. tunnelrow does not do such a check, and does not claim to have passed one".to_owned(),
             "browser-only" => BROWSER_ONLY.to_owned(),
             "port" => {
@@ -843,6 +877,33 @@ impl Work {
         };
         self.end(&reason);
         End::Over
+    }
+
+    fn took_password(&self) {
+        if !self.settings.browser {
+            self.news.tell(News::Worked(Purpose::Password));
+        }
+    }
+
+    /// The server ended the sign-in because of a code, so it wants the password again before it takes another one. That
+    /// goes out by itself once. Some servers ask for a code after a wrong password too, and only refuse then.
+    fn refused_code(&mut self, detail: &str) -> End {
+        (self.log)(&with(REFUSED_CODE, detail));
+        if !matches!(detail, "" | "sslvpn_login_permission_denied") {
+            self.end(&with("the server refused to let this user in", detail));
+            return End::Over;
+        }
+        self.refused_codes += 1;
+        if self.refused_codes == 1 {
+            self.handed = false;
+            self.why_code = Some(REFUSED_CODE.to_owned());
+        } else {
+            if !self.news.tell(News::Doubted(Purpose::Password)) {
+                return End::Over;
+            }
+            self.why = Some(REFUSED_CODES.to_owned());
+        }
+        End::Again
     }
 
     fn ask_about(&mut self, run: &Run, fingerprint: &str) -> End {

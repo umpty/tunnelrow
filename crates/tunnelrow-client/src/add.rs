@@ -62,7 +62,7 @@ fn server(text: &str) -> anyhow::Result<Endpoint> {
     let plain = text.strip_prefix("https://").unwrap_or(text);
     let plain = plain.strip_suffix('/').unwrap_or(plain);
     if plain.contains('/') {
-        bail!("a server is a name or an address. What comes after / is given with --realm");
+        bail!("a server is a name or an address. What comes after / is its realm");
     }
     if let Ok(endpoint) = Endpoint::try_from(plain.to_owned()) {
         return Ok(endpoint);
@@ -172,9 +172,13 @@ mod tests {
     fn the_form_of_a_fortigate_makes_one() {
         let form = json!({ "kind": "fortigate", "name": "branch", "says": {
             "server": "vpn.example.com", "user": "eva", "realm": null, "browser": false, "domains": ["office.example"] } });
-        let Request::Add { profile, .. } = from_form(&form).unwrap() else {
+        let Request::Add {
+            profile, replace, ..
+        } = from_form(&form).unwrap()
+        else {
             panic!("another request")
         };
+        assert!(!replace);
         let Kind::FortiGate(kind) = &profile.kind else {
             panic!("another kind")
         };

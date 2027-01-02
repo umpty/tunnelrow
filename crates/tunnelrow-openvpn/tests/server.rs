@@ -257,7 +257,10 @@ mod server {
         );
         lab.settle();
         let text = "Code of your phone: now".to_owned();
-        assert_eq!(lab.told.last(), Some(&News::Ask(Question::Code { text })));
+        assert_eq!(
+            lab.told.last(),
+            Some(&News::Ask(Question::Code { text, reason: None }))
+        );
         lab.answer("123");
         assert_eq!(lab.server.said[2], "CRV1::number::123");
     }
@@ -887,7 +890,10 @@ mod server {
         );
         lab.settle();
         let text = "Which floor?".to_owned();
-        assert_eq!(lab.told.last(), Some(&News::Ask(Question::Code { text })));
+        assert_eq!(
+            lab.told.last(),
+            Some(&News::Ask(Question::Code { text, reason: None }))
+        );
         lab.answer("third");
         lab.pass(3);
         assert!(

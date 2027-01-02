@@ -85,7 +85,7 @@ static atomic_int stopping;
 static atomic_int renewing;
 
 static struct place body, settings;
-static int signed_out, sent, device_check, up, forms, codes, told_again, reached, refused_certificate, elsewhere;
+static int last_answer, signed_out, sent, device_check, up, forms, codes, told_again, reached, refused_certificate, elsewhere;
 static int browser_page, requests;
 static size_t heard_bytes;
 static const char *ended;
@@ -749,7 +749,8 @@ static void __attribute__((format(printf, 3, 4))) progress(void *nothing, int le
     tell("request", page_in(line));
   } else if (level == PRG_INFO && !strncmp(format, "Got HTTP response: ", 19)) {
     const char *number = strchr(line + 19, ' ');
-    tell("answer", number ? atoi(number) : 0);
+    last_answer = number ? atoi(number) : 0;
+    tell("answer", last_answer);
   } else if (level == PRG_INFO && !strncmp(format, "Connected to HTTPS on ", 22)) {
     tell("encrypted", strstr(line, "TLSv1.3") ? 13 : 12);
   } else if (level == PRG_INFO && !strncmp(format, "Logout successful", 17)) {
@@ -781,6 +782,12 @@ static void explain_refusal(int after_code) {
     end_with(after_code ? "code-refused" : "refused", word);
 }
 
+// After a code the library shows its old form again, also when the server ended the sign-in. Only a new question of the
+// server is one: a code that goes out without it is a guess.
+static int asks_for_another(void) {
+  return last_answer == 401 || (body.text && !strncmp(body.text, "ret=", 4) && says(",tokeninfo="));
+}
+
 static int fill_form(void *nothing, struct oc_auth_form *form) {
   // The library would go on for ever. Each secret is sent once: a server locks accounts that try again.
   if (form->auth_id && !strncmp(form->auth_id, "openssl_", 8)) {
@@ -789,12 +796,12 @@ static int fill_form(void *nothing, struct oc_auth_form *form) {
   }
   int first = forms++ == 0;
   int second_step = form->auth_id && strcmp(form->auth_id, "_login");
-  if (!first && !body.text && !form->message) {
+  if (!first && !body.text && (codes ? !last_answer : !form->message)) {
     // No answer came at all. Whether the server took what was sent is not known.
     end_with("failed", last_error);
     return OC_FORM_RESULT_CANCELLED;
   }
-  if (!first && !second_step) {
+  if (!first && (codes ? !asks_for_another() : !second_step)) {
     explain_refusal(codes > 0);
     return OC_FORM_RESULT_CANCELLED;
   }
@@ -802,13 +809,6 @@ static int fill_form(void *nothing, struct oc_auth_form *form) {
   if (first && says("saml") && !says("logincheck") && !says("credential")) {
     end_with("browser-only", NULL);
     return OC_FORM_RESULT_CANCELLED;
-  }
-  if (!first && codes > 0) {
-    // Some servers want a second code after a right one, for a new PIN. They say so in words.
-    if (form->message && strstr(form->message, "try again")) {
-      end_with("code-refused", NULL);
-      return OC_FORM_RESULT_CANCELLED;
-    }
   }
   for (struct oc_form_opt *option = form->opts; option; option = option->next) {
     if (option->type == OC_FORM_OPT_HIDDEN)
@@ -835,6 +835,8 @@ static int fill_form(void *nothing, struct oc_auth_form *form) {
     }
   }
   forget_body();
+  // The library does not tell of every answer, so an old one must not count for the next.
+  last_answer = 0;
   // On an old connection the library sends a request again when no answer came. On a new one it does not.
   openconnect_close_https(vpn, 0);
   sent = 1;

@@ -81,6 +81,19 @@ pub struct Known {
     pub sent: std::collections::BTreeSet<Purpose>,
 }
 
+impl Known {
+    /// The user switched it on, and wants the texts that are kept to be used. One without an answer is not.
+    pub fn switched_on(&mut self) {
+        self.refused.clear();
+    }
+
+    /// The server took this text.
+    pub fn worked(&mut self, purpose: Purpose) {
+        self.refused.remove(&purpose);
+        self.sent.remove(&purpose);
+    }
+}
+
 /// Which text of the user is asked for. A text that is kept is found again under this name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -110,7 +123,12 @@ pub enum Question {
         reason: Option<String>,
     },
     /// A code that works once, with what the server says about it.
-    Code { text: String },
+    Code {
+        text: String,
+        /// Why it is asked again.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     /// Whether this is really the server. `problem` is why nobody vouches for it.
     Certificate {
         fingerprint: Fingerprint,
@@ -143,7 +161,7 @@ impl Question {
     /// What was wrong with the last answer.
     pub fn reason(&self) -> Option<&str> {
         match self {
-            Self::Text { reason, .. } => reason.as_deref(),
+            Self::Text { reason, .. } | Self::Code { reason, .. } => reason.as_deref(),
             _ => None,
         }
     }
@@ -161,7 +179,10 @@ impl Question {
                 user: user.map(short),
                 reason: reason.map(short),
             },
-            Self::Code { text } => Self::Code { text: short(text) },
+            Self::Code { text, reason } => Self::Code {
+                text: short(text),
+                reason: reason.map(short),
+            },
             Self::Certificate {
                 fingerprint,
                 subject,
@@ -411,9 +432,25 @@ mod tests {
     }
 
     #[test]
+    fn only_a_text_that_works_may_go_out_by_itself_again() {
+        let mut known = Known::default();
+        known.sent.insert(Purpose::Password);
+        known.sent.insert(Purpose::Passphrase);
+        known.refused.insert(Purpose::Password);
+        known.switched_on();
+        assert!(known.refused.is_empty());
+        assert!(known.sent.contains(&Purpose::Password));
+        known.refused.insert(Purpose::Password);
+        known.worked(Purpose::Password);
+        assert!(known.refused.is_empty());
+        assert_eq!(known.sent, [Purpose::Passphrase].into());
+    }
+
+    #[test]
     fn text_of_a_server_has_an_end() {
-        let Ok(Question::Code { text }) = (Question::Code {
+        let Ok(Question::Code { text, .. }) = (Question::Code {
             text: "x".repeat(LONGEST_TEXT * 2),
+            reason: None,
         })
         .checked() else {
             panic!("a code")
